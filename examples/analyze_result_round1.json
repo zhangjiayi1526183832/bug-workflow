@@ -1,0 +1,25 @@
+{
+  "root_cause": "TC 报文处理路径上没有重启 forward delay 计时器，导致端口从 blocking 转 forwarding 时直接使用了已过期的剩余时间。",
+  "confidence": 0.82,
+  "needs_repro": true,
+  "conclusive": false,
+  "repro_steps": [
+    "在 SW1 和 SW2 之间建立 RSTP 邻接",
+    "在 SW1 的 te-1/1/2 上执行 shutdown，制造拓扑变更",
+    "用 tcpdump 抓 SW1 te-1/1/1，确认收到 TC",
+    "show spanning-tree interface 反复采样，记录 forward delay 计时器值",
+    "测量从拓扑变更到端口进入 forwarding 的耗时"
+  ],
+  "repro_device": "SW1",
+  "suspected_files": [
+    "pica/sif/stp/port.cc",
+    "pica/sif/stp/tc.cc"
+  ],
+  "suspected_functions": [
+    "StpPort::handle_tc",
+    "StpPort::restart_forward_delay"
+  ],
+  "expected_behavior": "收到 TC 后立即重启 forward delay 计时器，收敛耗时不超过 30s。",
+  "evidence_refs": [],
+  "notes": "从抓包和 CLI 采样看是计时器没重启，但需要上机采样确认计时器的实际值再下结论。"
+}

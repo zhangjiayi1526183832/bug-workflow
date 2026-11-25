@@ -1,0 +1,67 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "plan_fix 节点的 Agent 结果",
+  "description": "修复方案的结构化契约。设计要求：每个改动点都要说明依据与影响面（V1 §4：协议行为变化必须给出改前/改后对照）。",
+  "type": "object",
+  "required": ["changes", "rationale"],
+  "properties": {
+    "rationale": {
+      "type": "string",
+      "minLength": 1,
+      "description": "为什么这样改能修掉根因。要能和 analyze.root_cause 对上。"
+    },
+    "changes": {
+      "type": "array",
+      "minItems": 1,
+      "description": "逐条改动计划",
+      "items": {
+        "type": "object",
+        "required": ["file", "intent"],
+        "properties": {
+          "file": {
+            "type": "string",
+            "description": "仓库相对路径"
+          },
+          "function": {
+            "type": "string",
+            "description": "函数/类/method，便于精确修改"
+          },
+          "intent": {
+            "type": "string",
+            "description": "改什么、为什么改"
+          },
+          "before": {
+            "type": "string",
+            "description": "改前行为（协议行为变化时必须给）"
+          },
+          "after": {
+            "type": "string",
+            "description": "改后行为"
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "affected_modules": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "受影响的模块，例如 Recovery Procedures / CLI-aes256 / Ping / L2 trace / NQM / MPLS"
+    },
+    "risk": {
+      "type": "string",
+      "enum": ["low", "medium", "high"],
+      "description": "改动风险等级"
+    },
+    "regression_scope": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "建议回归覆盖的场景。为空表示未评估，回归节点会用默认 smoke。"
+    },
+    "alternatives_rejected": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "考虑过但否决的方案及否决理由"
+    }
+  },
+  "additionalProperties": true
+}

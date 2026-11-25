@@ -1,0 +1,117 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "bug_fix 工作流输入",
+  "description": "Harness 用既有 Skill 取到 Bugzilla 信息后，规范成这个结构提交给平台。设计依据：V1 §3（平台不接 Bugzilla）。",
+  "type": "object",
+  "required": [
+    "bug_id",
+    "title"
+  ],
+  "properties": {
+    "bug_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Bugzilla 缺陷号，例如 \"22012\""
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "description": "缺陷标题"
+    },
+    "description": {
+      "type": "string",
+      "description": "缺陷描述正文"
+    },
+    "product": {
+      "type": "string"
+    },
+    "component": {
+      "type": "string",
+      "description": "Bugzilla Component，用于路由到负责模块"
+    },
+    "severity": {
+      "type": "string"
+    },
+    "priority": {
+      "type": "string"
+    },
+    "version": {
+      "type": "string",
+      "description": "软件版本，影响复现环境搭建"
+    },
+    "status": {
+      "type": "string"
+    },
+    "reporter": {
+      "type": "string"
+    },
+    "assignee": {
+      "type": "string"
+    },
+    "comments": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "缺陷评论，按时间正序"
+    },
+    "repo": {
+      "type": "string",
+      "description": "代码仓库路径（远程 Linux 侧）。缺省时 git.prepare_workspace 会失败并转人工。"
+    },
+    "base_ref": {
+      "type": "string",
+      "description": "基于哪个 ref 建 worktree，例如 \"origin/main\""
+    },
+    "device": {
+      "type": "string",
+      "description": "复现/验证用的实验室交换机标识，例如 \"lab-sw-01\""
+    },
+    "build_command": {
+      "type": "string",
+      "description": "编译命令。不硬编码，必须由输入或定义提供（设计 §1.7）。"
+    },
+    "build_artifact_globs": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "编译产物的 glob，例如 [\"build/*.bin\"]"
+    },
+    "deploy_method": {
+      "type": "string",
+      "enum": [
+        "tftp",
+        "scp",
+        "manual"
+      ],
+      "default": "tftp"
+    },
+    "verify_suite": {
+      "type": "string",
+      "description": "验证修复用的测试套件/TCL 脚本"
+    },
+    "regression_suite": {
+      "type": "string",
+      "default": "smoke",
+      "description": "回归测试套件"
+    },
+    "extra": {
+      "type": "object",
+      "description": "调用方附加的自由字段，原样透传给能力层"
+    },
+    "device_host": {
+      "type": "string",
+      "description": "设备管理 IP 或主机名（ssh/tftp 目标）"
+    },
+    "deploy_verify_cmd": {
+      "type": "string",
+      "description": "部署后回读版本的命令，例如 'show version'。不提供则部署判为 unverified（不算成功）。"
+    },
+    "expect_version": {
+      "type": "string",
+      "description": "期望部署上去的版本串。devops 侧回读输出里必须包含它，否则版本不匹配。"
+    }
+  },
+  "additionalProperties": true
+}

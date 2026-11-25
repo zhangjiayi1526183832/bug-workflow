@@ -1,0 +1,269 @@
+# Bug Fix 工作流 V1 定义
+#
+# 设计依据：Bug_Fix工作流_V1.1_设计补全.md §6.1
+#
+# 与设计文档示例的两处**刻意偏离**（都在下方就地注明原因）：
+#   1. nodes 用「映射 + order」而不是列表。loader.py 需要 order 来显式表达
+#      执行顺序，且能静态校验「order 覆盖全部节点」。
+#   2. 挂在能力节点上的门禁（build_result / deploy_result / fix_verification /
+#      regression）对「自身输出」的引用方式分两种：
+#        · build/deploy 没有 verdict 概念 → require_verdict: false，用
+#          accept_when 表达成败（"nodes.build.output.exit_code == 0"）；
+#        · verify_fix/regression 用三值 verdict → accept_when 留空，
+#          verdict 由引擎通过 verdict_value 显式传入。
+#      引擎 _check_attached_gate 会把本节点「待写回的输出」临时注入求值 scope，
+#      所以 accept_when 引用自身输出是有效的（早前版本不注入，会恒为假）。
+
+id: bug_fix
+version: 1
+
+inputs_schema: schemas/bug_fix_input.json
+
+defaults:
+  node_timeout_sec: 1800
+  max_attempts: 2
+  backoff_sec: [5, 30]
+  on_exhausted: pause_for_human
+  agent_lease_sec: 1800
+  device_lock_ttl_sec: 1800
+
+agent_defaults:
+  claim_lease_sec: 1800
+  max_lease_expiries: 3
+
+targets:
+  # 用户代码在远程 Linux（V1 §8：不在 WSL），构建/部署都在这台机器上跑
+  code_linux:
+    kind: ssh
+    # 占位符：换成你自己的构建机。host 建议写成 ~/.ssh/config 里的别名，
+    # 平台不存任何凭据（设计 §1.6），只按别名让系统 ssh 自己取密钥。
+    host: build-host.example.internal
+    user: dev
+    workdir: /home/dev/repos
+  # 控制端本地（交换机操作从本机发起，本机能连实验室 PICOS）
+  control_local:
+    kind: local
+
+loops:
+  # D1：分析 ↔ 复现循环。用户明确要求「上机复现后拿到结果再让 agent 分析，
+  # 如此循环，但必须设上限避免死循环」。
+  analysis_repro:
+    entry: analyze
+    max_rounds: 3
+    on_exhausted: pause_for_human
+
+order:
+  - intake
+  - prepare_repo
+  - analyze
+  - reproduce
+  - plan_fix
+  - apply_fix
+  - collect_diff
+  - build
+  - deploy
+  - verify_fix
+  - regression
+  - report
+  - handoff
+
+nodes:
+  # 1. 接收：Harness 已用既有 Skill 取到 bug 信息后提交，这里只做规范化
+  intake:
+    type: capability
+    capability: intake.normalize
+    params:
+      bug: "{{ inputs }}"
+
+  # 2. 准备代码环境：worktree，不碰用户当前工作区（设计 §1.5）
+  prepare_repo:
+    type: capability
+    capability: git.prepare_workspace
+    params:
+      target: code_linux
+      repo: "{{ inputs.repo }}"
+      base_ref: "{{ inputs.base_ref }}"
+      run_id: "{{ run.id }}"
+
+  # 3. 分析（Agent）。loop 标记让它成为循环入口，轮次上限由 loop 守卫管
+  analyze:
+    type: agent
+    task: bug.analyze
+    loop: analysis_repro
+    result_schema: schemas/analyze_result.json
+    timeout_sec: 2400
+    instructions: |
+      分析这个 bug 的根因。如果你判断需要上机复现才能确认，把 needs_repro
+      置为 true 并在 repro_steps 里写清具体命令序列；引擎会去执行复现，
+      然后把观察结果作为 repro_evidence 交回给你。轮次有上限，请优先
+      用已有证据收敛，不要为了凑轮次而反复要求复现。
+    inputs:
+      bug: "{{ inputs }}"
+      workspace: "{{ nodes.prepare_repo.output.workspace }}"
+      repro_evidence: "{{ nodes.reproduce.output }}"
+
+  # 4. 上机复现（可选）。只有 analyze 要求时才跑；needs_repro=false 时被跳过，
+  #    跳过即退出循环，直接进 plan_fix。
+  reproduce:
+    type: capability
+    capability: repro.run
+    loop: analysis_repro
+    when: "nodes.analyze.output.needs_repro == true"
+    params:
+      target: control_local
+      device: "{{ inputs.device }}"
+      steps: "{{ nodes.analyze.output.repro_steps }}"
+      capture: [log, cli_output, packet]
+
+  # 5. 制定修复方案（Agent）
+  plan_fix:
+    type: agent
+    task: bug.plan_fix
+    result_schema: schemas/plan_fix_result.json
+    timeout_sec: 1800
+    inputs:
+      bug: "{{ inputs }}"
+      analysis: "{{ nodes.analyze.output }}"
+      repro_evidence: "{{ nodes.reproduce.output }}"
+      workspace: "{{ nodes.prepare_repo.output.workspace }}"
+
+  # 6. 代码修改（Harness 直接改工作区文件；平台只发任务、收结果）
+  apply_fix:
+    type: agent
+    task: bug.apply_fix
+    result_schema: schemas/apply_fix_result.json
+    timeout_sec: 3600
+    inputs:
+      plan: "{{ nodes.plan_fix.output }}"
+      workspace: "{{ nodes.prepare_repo.output.workspace }}"
+
+  # 7. Git 实算改动（V1 §11-7：代码改动由 Harness 完成，Diff 由 Git 算）。
+  #    apply_fix 的结果是 Agent 自述；这里用 git diff 拿确定性证据，
+  #    报告 §6 优先展示这一份，Agent 自述只作补充。
+  collect_diff:
+    type: capability
+    capability: git.diff
+    timeout_sec: 300
+    params:
+      target: code_linux
+      workspace: "{{ nodes.prepare_repo.output.workspace }}"
+      since: "{{ nodes.prepare_repo.output.base_commit }}"
+
+  # 8. 编译。命令来自 params，不硬编码（设计 §1.7）
+  build:
+    type: capability
+    capability: build.run
+    gate: build_result
+    timeout_sec: 3600
+    params:
+      target: code_linux
+      workdir: "{{ nodes.prepare_repo.output.workspace }}"
+      command: "{{ inputs.build_command }}"
+      artifact_globs: "{{ inputs.build_artifact_globs }}"
+
+  # 9. 部署。失败不自动重试（设计 §1.10：部署 0 次重试）
+  deploy:
+    type: capability
+    capability: deploy.run
+    gate: deploy_result
+    timeout_sec: 1800
+    # 设计 §1.10：部署失败不自动重试（重试可能把设备留在半新半旧状态）
+    max_attempts: 1
+    params:
+      target: control_local
+      device: "{{ inputs.device }}"
+      device_host: "{{ inputs.device_host }}"
+      artifact: "{{ nodes.build.output.artifacts }}"
+      method: "{{ inputs.deploy_method }}"
+      # 部署后必须回读版本，否则无法确认设备真的在跑新版本（设计 §8.3）
+      verify_cmd: "{{ inputs.deploy_verify_cmd }}"
+      expect_version: "{{ inputs.expect_version }}"
+
+  # 10. 修复验证。必须过门禁（V1 §4：验证节点不可省）
+  verify_fix:
+    type: capability
+    capability: test.run
+    gate: fix_verification
+    timeout_sec: 2400
+    params:
+      target: control_local
+      device: "{{ inputs.device }}"
+      suite: "{{ inputs.verify_suite }}"
+      expect: "{{ nodes.analyze.output.expected_behavior }}"
+
+  # 11. 回归。必须过门禁（V1 §4：回归节点不可省）
+  regression:
+    type: capability
+    capability: test.run
+    gate: regression
+    timeout_sec: 2400
+    params:
+      target: control_local
+      device: "{{ inputs.device }}"
+      suite: "{{ inputs.regression_suite }}"
+
+  # 12. 生成报告
+  report:
+    type: capability
+    capability: report.generate
+    params:
+      template: report/bug_fix.md
+      bindings:
+        inputs: "{{ inputs }}"
+        analysis: "{{ nodes.analyze.output }}"
+        plan: "{{ nodes.plan_fix.output }}"
+        applied: "{{ nodes.apply_fix.output }}"
+        diff: "{{ nodes.collect_diff.output }}"
+        build: "{{ nodes.build.output }}"
+        deploy: "{{ nodes.deploy.output }}"
+        verify: "{{ nodes.verify_fix.output }}"
+        regression: "{{ nodes.regression.output }}"
+        repro: "{{ nodes.reproduce.output }}"
+
+  # 13. 交付：保留修改，不 commit / 不 push / 不 merge（V1 §4、§14）
+  #     这是 noop 节点，它的存在让 _finalize 时 current_node 落在明确的交付点上。
+  handoff:
+    type: noop
+    params:
+      note: "改动保留在 worktree 内，未提交。等待人工审查。"
+
+final_status: WAITING_FOR_REVIEW
+
+gates:
+  # 三重校验由 engine/gates.py 统一执行：verdict==pass + 证据非空且 sha256 一致
+  # + 必需证据类型齐全。缺一即 undetermined，不得进入 WAITING_FOR_REVIEW。
+  # accept_when 留空的原因见文件头注释第 2 条。
+
+  # 编译门禁（设计 §9.3：exit_code == 0 且产物存在）。
+  # require_verdict=false：build.run 没有 verdict 概念，成败由 exit_code 表达。
+  # 硬要求 verdict 会把「编译器退出 0」这件明确的事写成「证据不足」。
+  build_result:
+    required: true
+    required_evidence_types: [log]
+    require_verdict: false
+    accept_when:
+      - "nodes.build.output.exit_code == 0"
+    on_fail: pause_for_human
+
+  # 部署门禁（设计 §9.3：部署后校验命令成功且版本比对一致）。
+  deploy_result:
+    required: true
+    required_evidence_types: [log]
+    require_verdict: false
+    accept_when:
+      - "nodes.deploy.output.status == 'success'"
+    on_fail: pause_for_human
+
+  fix_verification:
+    required: true
+    required_evidence_types: [test_report, log]
+    on_fail: pause_for_human
+
+  regression:
+    required: true
+    required_evidence_types: [test_report, log]
+    # 设计 §9.3：regression 除了三重校验，还要求「跳过用例必须有 reason」。
+    # 回归是最后一道防线，跳过一条等于少验证一块功能；不写原因就无法区分
+    # 「本来就不适用」和「跑挂了被藏起来」。不满足按 undetermined 处理（补原因）。
+    require_skip_reason: true
+    on_fail: pause_for_human

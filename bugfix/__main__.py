@@ -1,0 +1,114 @@
+"""``python -m bugfix`` 进程入口。
+
+设计依据：Bug_Fix工作流_V1.1_设计补全.md §1.3 —— 单进程部署，
+uvicorn 同时托管 FastAPI（``/api/*`` + Web UI）与 MCP Server（``/mcp``）。
+
+本入口只负责「解析参数 → 装配 Runtime → 交给 uvicorn」，
+不承载任何业务逻辑；MCP 路由由调用方按需 conftable 注入（见 ``bugfix.mcp``）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+from pathlib import Path
+
+import uvicorn
+
+from .api.app import build_runtime, create_app
+
+__all__ = ["build_parser", "main"]
+
+log = logging.getLogger("bugfix")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """构造命令行参数解析器（单测可复用，避免 main() 里解析真实 sys.argv）。"""
+    p = argparse.ArgumentParser(
+        prog="python -m bugfix",
+        description="Bug Fix 工作流 —— 单进程 HTTP API + Web UI + MCP + Scheduler",
+    )
+    p.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="监听地址（默认 127.0.0.1；对外暴露请显式改成 0.0.0.0 并自行加鉴权）",
+    )
+    p.add_argument("--port", type=int, default=8080, help="监听端口（默认 8080）")
+    p.add_argument("--db", default="./bugfix.db", help="SQLite 数据库路径（默认 ./bugfix.db）")
+    p.add_argument(
+        "--definitions",
+        default="./definitions",
+        help="工作流定义（YAML）目录（默认 ./definitions）",
+    )
+    p.add_argument(
+        "--artifacts",
+        default="./artifacts",
+        help="产物根目录（默认 ./artifacts）",
+    )
+    p.add_argument(
+        "--default-definition",
+        default=None,
+        help="创建运行时的默认工作流定义 id（缺省取定义目录中的第一个）",
+    )
+    p.add_argument(
+        "--scheduler-interval",
+        type=float,
+        default=5.0,
+        help="后台 Scheduler 心跳间隔秒数（默认 5；<=0 表示关闭）",
+    )
+    p.add_argument(
+        "--log-level",
+        default="info",
+        choices=["critical", "error", "warning", "info", "debug", "trace"],
+        help="uvicorn 日志级别（默认 info）",
+    )
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    """进程主入口。返回退出码而非直接 sys.exit，便于测试。"""
+    args = build_parser().parse_args(argv)
+
+    logging.basicConfig(
+        level=getattr(logging, args.log_level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)-7s %(name)s | %(message)s",
+    )
+
+    db_path = Path(args.db).expanduser()
+    defs_dir = Path(args.definitions).expanduser()
+    artifacts = Path(args.artifacts).expanduser()
+
+    # 目录缺失在这里直接提示，避免 uvicorn 起来后 404 一片却不知道原因
+    if not defs_dir.is_dir():
+        log.warning("定义目录不存在，将按空定义运行: %s", defs_dir.resolve())
+
+    runtime = build_runtime(db_path, defs_dir, artifacts, default_definition=args.default_definition)
+    log.info(
+        "启动 bugfix: db=%s definitions=%s artifacts=%s listen=%s:%d",
+        runtime.db_path,
+        runtime.definitions_dir,
+        runtime.artifact_root,
+        args.host,
+        args.port,
+    )
+
+    app = create_app(
+        runtime,
+        scheduler_interval=args.scheduler_interval,
+        close_runtime_on_shutdown=True,
+    )
+
+    uvicorn.run(
+        app,
+        host=args.host,
+        port=args.port,
+        log_level=args.log_level,
+        # 单用户本地工具，关闭 access log 噪音（业务日志走 bugfix.* logger）
+        access_log=False,
+    )
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())

@@ -1,0 +1,38 @@
+{
+  "bug_id": "22012",
+  "title": "[STP] TC 报文处理后 forward delay 计时器未重启，收敛耗时超过 30s",
+  "component": "L2 trace",
+  "severity": "major",
+  "priority": "P2",
+  "version": "PicOS 4.6.0",
+  "reporter": "qa.example",
+  "device": "SW1",
+  "description": "拓扑变更后 STP 收敛耗时 34.2s，超过规格的 30s 上限。抓包可见 TC 报文已正常收发，但端口 forward delay 计时器未按预期重启。",
+  "repo": "/home/dev/repos/your-repo",
+  "base_ref": "release/4.6",
+  "build_command": "make -j8 BUILD_VARIANT=release",
+  "build_artifact_globs": [
+    "build/release/bin/picos-*.bin"
+  ],
+  "deploy_method": "tftp",
+  "deploy_params": {
+    "tftp_server": "192.0.2.10",
+    "device": "SW1"
+  },
+  "verify_suite": "tests/stp/tc_forward_delay.tcl",
+  "regression_suite": "tests/stp/smoke.tcl",
+  "repro_config": [
+    "set protocols spanning-tree enable true",
+    "set protocols spanning-tree mode rstp",
+    "set interface gigabit-ethernet te-1/1/1 stp-enabled true",
+    "set interface gigabit-ethernet te-1/1/2 stp-enabled true"
+  ],
+  "extra": {
+    "topology": "SW1(te-1/1/1) --- SW2(te-1/1/1)",
+    "lab": "lab-stp",
+    "owner_team": "L2"
+  },
+  "device_host": "192.0.2.41",
+  "deploy_verify_cmd": "show version",
+  "expect_version": "4.6.2"
+}

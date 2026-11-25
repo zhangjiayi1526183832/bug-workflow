@@ -1,0 +1,46 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "apply_fix 节点的 Agent 结果",
+  "description": "代码修改节点的结构化契约。**注意：本工作流禁止 Agent 提交/推送/合并**（V1 §14）。这里只报告「改了什么」，改动本身留在 worktree 内由平台核对。",
+  "type": "object",
+  "required": ["applied", "files_changed"],
+  "properties": {
+    "applied": {
+      "type": "boolean",
+      "description": "是否真的完成了代码修改。false 表示没改成（原因写 reason），引擎会转人工。"
+    },
+    "reason": {
+      "type": "string",
+      "description": "applied=false 时的原因"
+    },
+    "files_changed": {
+      "type": "array",
+      "description": "实际改动的文件清单。路径相对于 worktree 根。",
+      "items": {
+        "type": "object",
+        "required": ["path"],
+        "properties": {
+          "path": { "type": "string" },
+          "summary": { "type": "string", "description": "这个文件里改了什么" },
+          "lines_added": { "type": "integer" },
+          "lines_removed": { "type": "integer" }
+        },
+        "additionalProperties": true
+      }
+    },
+    "diff_summary": {
+      "type": "string",
+      "description": "整体改动摘要，一段话讲清改了什么"
+    },
+    "committed": {
+      "type": "boolean",
+      "const": false,
+      "description": "恒为 false。V1 §14 禁止 commit/push/merge，这个字段是用来在协议层留痕的。"
+    },
+    "notes": {
+      "type": "string",
+      "description": "给审查者的备注，例如未改完的部分、TODO"
+    }
+  },
+  "additionalProperties": true
+}

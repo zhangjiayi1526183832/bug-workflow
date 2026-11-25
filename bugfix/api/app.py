@@ -1,0 +1,556 @@
+"""HTTP API + 静态页托管。
+
+设计依据：Bug_Fix工作流_V1.1_设计补全.md §1.3（单进程部署）、§1.12（静态页 + 原生 fetch）。
+
+分层约定：本模块**只**依赖 ``Runtime``（以及只读的 ``Store`` 查询方法），
+与 MCP 层共享同一份状态机，不重复实现业务规则。
+
+对外三块内容：
+  1. ``/api/*`` REST 接口：运行实例的增删改查、日志增量、产物下载、人工介入；
+  2. 挂载在 ``/`` 的单文件 Web UI（``static/index.html``）；
+  3. 进程内后台 Scheduler 线程，周期性调用 ``runtime.tick()``
+     （推进 RUNNING 的 run + 清理过期设备锁/租约）。
+
+路由顺序很重要：所有 ``/api`` 路由先注册，最后才 mount 静态目录，
+否则 StaticFiles 会抢先吃掉 ``/api`` 前缀。
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import logging
+import mimetypes
+import os
+import threading
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Iterator
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from ..contracts import RunStatus
+from ..db.store import InvalidTransition, StoreError
+from ..runtime import Runtime, RuntimeError_
+
+__all__ = [
+    "ACTION_MAP",
+    "DEFAULT_SCHEDULER_INTERVAL",
+    "SchedulerThread",
+    "build_runtime",
+    "collect_human_history",
+    "collect_pending_human",
+    "create_app",
+    "create_app_from_env",
+]
+
+log = logging.getLogger("bugfix.api")
+
+#: 默认调度心跳间隔（秒）。设计 §1.3 要求 Scheduler 与 API 同进程。
+DEFAULT_SCHEDULER_INTERVAL = 5.0
+
+#: 静态页目录（与 app.py 同级的 static/）。
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+#: §7.3 的人工动作枚举 → Runtime.submit_human_action 的 action。
+#:
+#: Runtime（冻结）只认 resume / retry / abort 三种，映射取舍：
+#:   approve      → resume  人工放行，继续跑
+#:   reject       → abort   人工否决，终止该 run（V1 无「已驳回」状态）
+#:   provide_info → resume  补充信息后继续（信息在 payload 里）
+#:   skip_node    → skip    把失败节点置 SKIPPED，从它的后继继续
+#:   retry_node   → retry   重跑当前失败节点
+ACTION_MAP: dict[str, str] = {
+    "approve": "resume",
+    "reject": "abort",
+    "provide_info": "resume",
+    "skip_node": "skip",
+    "retry_node": "retry",
+}
+
+#: 视为纯文本的产物后缀，用于给出可读的 Content-Type。
+_TEXT_SUFFIXES = {
+    ".log", ".txt", ".md", ".json", ".yaml", ".yml",
+    ".diff", ".patch", ".csv", ".xml", ".html", ".py", ".ini", ".cfg", ".conf",
+}
+
+
+# --------------------------------------------------------------------------
+# 请求/响应模型
+# --------------------------------------------------------------------------
+
+
+class CreateRunBody(BaseModel):
+    """创建运行实例的请求体。"""
+
+    bug_input: dict[str, Any] = Field(default_factory=dict, description="规范化后的 Bug 输入")
+    def_id: str | None = Field(default=None, description="工作流定义 id，缺省用默认定义")
+
+
+class HumanActionBody(BaseModel):
+    """人工介入请求体，action 枚举见 §7.3。"""
+
+    action: str = Field(..., description="approve/reject/provide_info/skip_node/retry_node")
+    reason: str = Field(default="", description="人工说明，进审计日志")
+    payload: dict[str, Any] | None = Field(default=None, description="补充信息")
+
+
+# --------------------------------------------------------------------------
+# Runtime 构造入口
+# --------------------------------------------------------------------------
+
+
+def build_runtime(
+    db_path: str | Path,
+    definitions_dir: str | Path,
+    artifact_root: str | Path,
+    *,
+    default_definition: str | None = None,
+) -> Runtime:
+    """从参数构造 Runtime。测试与 ``python -m bugfix`` 共用这一条路径。"""
+    return Runtime(
+        db_path,
+        definitions_dir,
+        artifact_root,
+        default_definition=default_definition,
+    )
+
+
+def create_app_from_env() -> FastAPI:
+    """从环境变量构造 app，供 ``uvicorn --factory`` 使用。
+
+    环境变量：``BUGFIX_DB`` / ``BUGFIX_DEFINITIONS`` / ``BUGFIX_ARTIFACTS`` /
+    ``BUGFIX_DEFAULT_DEF`` / ``BUGFIX_SCHEDULER_INTERVAL``。
+    """
+    runtime = build_runtime(
+        os.environ.get("BUGFIX_DB", "./bugfix.db"),
+        os.environ.get("BUGFIX_DEFINITIONS", "./definitions"),
+        os.environ.get("BUGFIX_ARTIFACTS", "./artifacts"),
+        default_definition=os.environ.get("BUGFIX_DEFAULT_DEF") or None,
+    )
+    interval = float(
+        os.environ.get("BUGFIX_SCHEDULER_INTERVAL", DEFAULT_SCHEDULER_INTERVAL)
+    )
+    return create_app(runtime, scheduler_interval=interval)
+
+
+# --------------------------------------------------------------------------
+# 后台调度线程
+# --------------------------------------------------------------------------
+
+
+class SchedulerThread(threading.Thread):
+    """周期性调用 ``runtime.tick()`` 的后台线程。
+
+    为什么用线程而不是 asyncio 任务：推进 run 会同步执行能力
+    （可能阻塞几分钟，见 engine 顶部注释），放进事件循环会卡住整个 HTTP 服务。
+    线程 + ``Event.wait`` 让 shutdown 能立刻打断等待并干净退出。
+    """
+
+    def __init__(self, runtime: Runtime, interval: float) -> None:
+        super().__init__(name="bugfix-scheduler", daemon=True)
+        self._runtime = runtime
+        self._interval = max(0.05, float(interval))
+        # 注意：属性名不能叫 _stop —— threading.Thread 内部有同名方法
+        # （join() 结束时会调 self._stop()），覆盖它会报
+        # TypeError: 'Event' object is not callable。这里用 _stop_event。
+        self._stop_event = threading.Event()
+
+    def run(self) -> None:  # pragma: no cover - 线程体，靠集成测试覆盖
+        log.info("调度线程启动，间隔 %.2fs", self._interval)
+        while not self._stop_event.wait(self._interval):
+            try:
+                self._runtime.tick()
+            except Exception:  # 单次调度失败不能打死线程
+                log.exception("调度心跳失败")
+        log.info("调度线程退出")
+
+    def stop(self, timeout: float = 5.0) -> None:
+        self._stop_event.set()
+        if self.is_alive():
+            self.join(timeout=timeout)
+
+
+# --------------------------------------------------------------------------
+# 工具
+# --------------------------------------------------------------------------
+
+
+def _outcome_dict(outcome: Any) -> dict[str, Any] | None:
+    if outcome is None:
+        return None
+    if dataclasses.is_dataclass(outcome):
+        return dataclasses.asdict(outcome)
+    return {"value": str(outcome)}
+
+
+def _require_run(runtime: Runtime, run_id: str) -> dict[str, Any]:
+    run = runtime.get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail=f"运行实例不存在: {run_id}")
+    return run
+
+
+def collect_pending_human(runtime: Runtime, run_id: str | None = None) -> list[dict[str, Any]]:
+    """收集「当前正在等人工处理」的动作。
+
+    语义由 ``Runtime.pending_human()`` 定义（只看 WAITING_FOR_HUMAN 的 run，
+    两条分支都带 ``run_id`` 键）。看历史动作用 ``Runtime.list_human_actions()``。
+    ``payload`` 已由 Store 层反序列化成对象，这里不再二次解码。
+    """
+    return [dict(r) for r in runtime.pending_human(run_id)]
+
+
+def collect_human_history(runtime: Runtime, run_id: str) -> list[dict[str, Any]]:
+    """收集某个 run 的人工动作历史（含已处理的）。"""
+    return [dict(r) for r in runtime.list_human_actions(run_id)]
+
+
+def _parse_status(value: str | None) -> RunStatus | None:
+    if value is None or value == "":
+        return None
+    try:
+        return RunStatus(value.upper())
+    except ValueError:
+        allowed = ", ".join(s.value for s in RunStatus)
+        raise HTTPException(
+            status_code=400, detail=f"非法状态 {value!r}，允许 {allowed}"
+        ) from None
+
+
+def _artifact_path(artifact_root: Path, rel_path: str) -> Path:
+    """把 ``rel_path`` 解析成 artifact_root 内的真实路径。
+
+    目录穿越防护（硬性要求）：拒绝绝对路径、``..`` 段，以及 resolve 之后
+    逃出 root 的符号链接/拼接结果。任何一条不满足都直接 4xx，不读文件。
+    """
+    if not rel_path or not isinstance(rel_path, str):
+        raise HTTPException(status_code=400, detail="产物相对路径为空")
+    raw = Path(rel_path.replace("\\", "/"))
+    if raw.is_absolute() or ".." in raw.parts:
+        raise HTTPException(status_code=400, detail="产物路径非法（含绝对路径或 ..）")
+    root = artifact_root.resolve()
+    try:
+        target = (root / raw).resolve(strict=False)
+    except OSError as e:  # pragma: no cover - 极端路径
+        raise HTTPException(status_code=400, detail=f"产物路径无法解析: {e}") from e
+    if not target.is_relative_to(root):
+        raise HTTPException(status_code=403, detail="产物路径越界，拒绝访问")
+    return target
+
+
+def _media_type(name: str, mime: str | None) -> str:
+    if mime:
+        return mime
+    suffix = Path(name).suffix.lower()
+    if suffix in _TEXT_SUFFIXES:
+        if suffix == ".json":
+            return "application/json; charset=utf-8"
+        if suffix == ".md":
+            return "text/markdown; charset=utf-8"
+        if suffix in (".yaml", ".yml"):
+            return "application/yaml; charset=utf-8"
+        return "text/plain; charset=utf-8"
+    guessed, _ = mimetypes.guess_type(name)
+    return guessed or "application/octet-stream"
+
+
+# --------------------------------------------------------------------------
+# 应用工厂
+# --------------------------------------------------------------------------
+
+
+def create_app(
+    runtime: Runtime,
+    *,
+    scheduler_interval: float | None = DEFAULT_SCHEDULER_INTERVAL,
+    close_runtime_on_shutdown: bool = True,
+    static_dir: str | Path | None = None,
+) -> FastAPI:
+    """构造 FastAPI 应用。
+
+    :param runtime: 已装配好的 Runtime（测试注入点）。
+    :param scheduler_interval: 后台 tick 间隔秒数；``None`` 或 ``<=0`` 表示不起线程
+        （单测里关掉，避免调度线程干扰状态断言）。
+    :param close_runtime_on_shutdown: lifespan 退出时是否关闭 Runtime。
+        进程入口用它做优雅收尾；测试里保留默认行为即可。
+    :param static_dir: 静态页目录，默认 ``bugfix/api/static``。
+    """
+
+    static_root = Path(static_dir) if static_dir else STATIC_DIR
+    scheduler: SchedulerThread | None = None
+    scheduler_lock = threading.Lock()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> Iterator[None]:
+        nonlocal scheduler
+        # 启动自愈：把上次进程遗留的 RUNNING 节点标失败、回收过期租约
+        try:
+            stats = runtime.recover()
+            log.info("启动恢复完成: %s", stats)
+        except Exception:  # 恢复失败不应阻止服务起来（至少 health 可用）
+            log.exception("启动恢复失败")
+        if scheduler_interval is not None and scheduler_interval > 0:
+            with scheduler_lock:
+                scheduler = SchedulerThread(runtime, scheduler_interval)
+                _app.state.scheduler = scheduler
+                scheduler.start()
+        try:
+            yield
+        finally:
+            with scheduler_lock:
+                if scheduler is not None:
+                    scheduler.stop()
+                    scheduler = None
+                _app.state.scheduler = None
+            if close_runtime_on_shutdown:
+                try:
+                    runtime.close()
+                except Exception:  # pragma: no cover - 关闭失败只记日志
+                    log.exception("Runtime 关闭失败")
+
+    app = FastAPI(
+        title="Bug Fix 工作流",
+        version="1.1",
+        description="Bug 修复工作流的 HTTP API（MCP 与 Web UI 共享同一 Runtime）",
+        lifespan=lifespan,
+    )
+    app.state.runtime = runtime
+    app.state.scheduler_interval = scheduler_interval
+
+    # ---------------------------------------------------------------- 异常映射
+
+    @app.exception_handler(RuntimeError_)
+    async def _runtime_error(_req: Request, exc: RuntimeError_) -> JSONResponse:
+        # Runtime 的异常绝大多数是「找不到」，细节放 detail 里便于排查
+        return JSONResponse(status_code=404, content={"detail": str(exc)})
+
+    @app.exception_handler(InvalidTransition)
+    async def _invalid_transition(_req: Request, exc: InvalidTransition) -> JSONResponse:
+        # store 抛出的消息本身已带「非法状态转移: ...」前缀，别再套一层
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+    @app.exception_handler(StoreError)
+    async def _store_error(_req: Request, exc: StoreError) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": f"存储层拒绝: {exc}"})
+
+    # ---------------------------------------------------------------- 健康检查
+
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        defs = []
+        try:
+            defs = runtime.list_definitions()
+        except Exception:  # 定义为空时不算不健康
+            log.exception("读取定义清单失败")
+        return {
+            "status": "ok",
+            "definitions": len(defs),
+            "runs_running": len(runtime.store.list_runs(status=RunStatus.RUNNING, limit=50)),
+            "pending_human": len(collect_pending_human(runtime)),
+            "db_path": str(runtime.db_path),
+            "artifact_root": str(runtime.artifact_root),
+            "scheduler_interval": app.state.scheduler_interval,
+        }
+
+    # ---------------------------------------------------------------- 运行列表/创建
+
+    @app.get("/api/runs")
+    def list_runs(
+        status: str | None = Query(default=None, description="按状态过滤，空表示全部"),
+        limit: int = Query(default=20, ge=1, le=200),
+    ) -> dict[str, Any]:
+        st = _parse_status(status)
+        runs = runtime.store.list_runs(status=st, limit=limit)
+        return {"runs": runs, "count": len(runs)}
+
+    @app.post("/api/runs", status_code=201)
+    def create_run(body: CreateRunBody) -> dict[str, Any]:
+        try:
+            run = runtime.create_run(body.bug_input, def_id=body.def_id)
+        except RuntimeError_ as e:
+            # 定义不存在属于请求问题，不是 404
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        return run
+
+    @app.get("/api/runs/{run_id}")
+    def get_run(run_id: str) -> dict[str, Any]:
+        run = _require_run(runtime, run_id)
+        # 补下载地址，前端不用自己拼
+        for art in run.get("artifacts") or []:
+            art["download_url"] = f"/api/runs/{run_id}/artifacts/{art['id']}"
+        return run
+
+    # ---------------------------------------------------------------- 生命周期控制
+
+    @app.post("/api/runs/{run_id}/start")
+    def start_run(run_id: str) -> dict[str, Any]:
+        _require_run(runtime, run_id)
+        outcome = runtime.start_run(run_id)
+        return {"outcome": _outcome_dict(outcome), "run": _require_run(runtime, run_id)}
+
+    @app.post("/api/runs/{run_id}/pause")
+    def pause_run(run_id: str, reason: str = Query(default="")) -> dict[str, Any]:
+        _require_run(runtime, run_id)
+        run = runtime.pause_run(run_id, reason=reason)
+        return {"run": run}
+
+    @app.post("/api/runs/{run_id}/resume")
+    def resume_run(run_id: str) -> dict[str, Any]:
+        _require_run(runtime, run_id)
+        outcome = runtime.resume_run(run_id)
+        return {"outcome": _outcome_dict(outcome), "run": _require_run(runtime, run_id)}
+
+    @app.post("/api/runs/{run_id}/cancel")
+    def cancel_run(run_id: str, reason: str = Query(default="")) -> dict[str, Any]:
+        _require_run(runtime, run_id)
+        run = runtime.cancel_run(run_id, reason=reason)
+        return {"run": run}
+
+    # ---------------------------------------------------------------- 日志增量
+
+    @app.get("/api/runs/{run_id}/logs")
+    def get_logs(
+        run_id: str,
+        since_seq: int = Query(default=0, ge=0),
+        limit: int = Query(default=200, ge=1, le=1000),
+    ) -> dict[str, Any]:
+        _require_run(runtime, run_id)
+        data = runtime.get_logs(run_id, since_seq=since_seq, limit=limit)
+        events = data.get("events") or []
+        cursor = int(data.get("cursor") or since_seq)
+        return {
+            "events": events,
+            "cursor": cursor,
+            # 显式给出「下次从哪开始」：空结果时前端不至于把游标归零而重复拉取
+            "next_since_seq": cursor,
+            "count": len(events),
+        }
+
+    # ---------------------------------------------------------------- 产物
+
+    @app.get("/api/runs/{run_id}/artifacts")
+    def list_artifacts(run_id: str) -> dict[str, Any]:
+        run = _require_run(runtime, run_id)
+        arts = run.get("artifacts") or []
+        for art in arts:
+            art["download_url"] = f"/api/runs/{run_id}/artifacts/{art['id']}"
+        return {"run_id": run_id, "artifacts": arts, "count": len(arts)}
+
+    @app.get("/api/runs/{run_id}/artifacts/{artifact_id}")
+    def download_artifact(run_id: str, artifact_id: str) -> FileResponse:
+        _require_run(runtime, run_id)
+        art = runtime.store.get_artifact(artifact_id)
+        if not art or art.get("run_id") != run_id:
+            raise HTTPException(status_code=404, detail=f"产物不存在: {artifact_id}")
+        path = _artifact_path(runtime.artifact_root, str(art.get("rel_path") or ""))
+        if not path.is_file():
+            raise HTTPException(
+                status_code=404, detail=f"产物文件缺失（记录存在但磁盘上没有）: {art.get('rel_path')}"
+            )
+        return FileResponse(
+            path,
+            media_type=_media_type(art.get("name") or path.name, art.get("mime")),
+            filename=art.get("name") or path.name,
+        )
+
+    # ---------------------------------------------------------------- 人工介入
+
+    @app.get("/api/pending-human")
+    def pending_human(
+        run_id: str | None = Query(default=None),
+        include_history: bool = Query(
+            default=False,
+            description="配合 run_id 使用：true 时返回该 run 的全部 human_action "
+            "历史（含已处理），默认只返回当前仍在等待人工的条目",
+        ),
+    ) -> dict[str, Any]:
+        # 语义：runtime.pending_human() 只覆盖 WAITING_FOR_HUMAN 的 run；
+        # 要看历史动作必须走 runtime.list_human_actions()（见 docs/ISSUES.md ISSUE-API-3）。
+        # include_history 只在指定了 run_id 时有意义：全局查询天然只含待处理项。
+        if include_history and run_id:
+            raw = collect_human_history(runtime, run_id)
+        else:
+            raw = collect_pending_human(runtime, run_id)
+            include_history = False
+
+        items: list[dict[str, Any]] = []
+        for it in raw:
+            rid = it.get("run_id") or run_id
+            if not rid:
+                continue
+            it["run_id"] = rid
+            run = runtime.store.get_run(rid)
+            if run is None:
+                continue
+            waiting = run["status"] == RunStatus.WAITING_FOR_HUMAN.value
+            if not waiting and not include_history:
+                continue
+            it["run_status"] = run["status"]
+            it["current_node"] = run["current_node"]
+            it["actions"] = sorted(ACTION_MAP)
+            items.append(it)
+        return {"items": items, "count": len(items)}
+
+    @app.post("/api/runs/{run_id}/human-action")
+    def human_action(run_id: str, body: HumanActionBody) -> dict[str, Any]:
+        run = _require_run(runtime, run_id)
+        action = body.action.strip().lower()
+        if action not in ACTION_MAP:
+            raise HTTPException(
+                status_code=400,
+                detail=f"非法 action {body.action!r}，允许 {sorted(ACTION_MAP)}",
+            )
+        mapped = ACTION_MAP[action]
+        payload = dict(body.payload or {})
+        # 保留调用方原始枚举，审计时能看出是 approve 还是 provide_info
+        payload["_requested_action"] = action
+
+        # §9.4：WAITING_FOR_REVIEW 下的 approve 只记动作，不改状态名（V1 无「已批准」状态）
+        if action == "approve" and run["status"] == RunStatus.WAITING_FOR_REVIEW.value:
+            runtime.store.add_human_action(
+                run_id, None, "approve", body.reason, payload, "human"
+            )
+            return {
+                "requested_action": action,
+                "mapped_action": "record_only",
+                "outcome": None,
+                "run": _require_run(runtime, run_id),
+            }
+
+        outcome = runtime.submit_human_action(
+            run_id, mapped, reason=body.reason, payload=payload, actor="human"
+        )
+        return {
+            "requested_action": action,
+            "mapped_action": mapped,
+            "outcome": _outcome_dict(outcome),
+            "run": _require_run(runtime, run_id),
+        }
+
+    # ---------------------------------------------------------------- 元信息
+
+    @app.get("/api/capabilities")
+    def capabilities() -> dict[str, Any]:
+        from ..capabilities import list_capabilities  # 延迟导入，避免与能力层循环依赖
+
+        names = list_capabilities()
+        return {"capabilities": names, "count": len(names)}
+
+    @app.get("/api/definitions")
+    def definitions() -> dict[str, Any]:
+        defs = runtime.list_definitions()
+        return {"definitions": defs, "count": len(defs)}
+
+    # ---------------------------------------------------------------- 静态页
+    # 必须放在所有 /api 路由之后：Starlette 按注册顺序匹配，
+    # 否则挂载在 "/" 的 StaticFiles 会先吃掉 /api 前缀。
+
+    if static_root.is_dir():
+        app.mount("/", StaticFiles(directory=str(static_root), html=True), name="static")
+    else:  # pragma: no cover - 部署缺目录时的兜底提示
+        log.warning("静态页目录不存在，Web UI 不可用: %s", static_root)
+
+    return app
