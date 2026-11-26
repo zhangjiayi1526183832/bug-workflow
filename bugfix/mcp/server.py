@@ -38,6 +38,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
+from starlette.routing import Route
 from starlette.types import ASGIApp
 
 from ..runtime import Runtime
@@ -211,6 +212,33 @@ def get_mcp_app(
     )
 
 
+class _ExactMCPMount:
+    """把 MCP 子应用挂到**精确路径**上的 ASGI 适配器。
+
+    为什么不用 ``app.mount(path, sub_app)``：Starlette 的 ``Mount`` 会把路径编译成
+    ``<path>/{path:path}``，**匹配不到不带结尾斜杠的 ``/mcp`` 本身**（只匹配
+    ``/mcp/``）。没挂静态目录时 ``Router.redirect_slashes`` 会用 307 把 ``/mcp``
+    重定向到 ``/mcp/``，看起来是好的；一旦 ``create_app`` 把 ``StaticFiles`` 挂到
+    ``/``（它有 ``/{path:path}`` 兜底），``POST /mcp`` 会先被静态目录吃掉并返回
+    ``405 Method Not Allowed``（ISSUE-MCP-MOUNT-1 的实测现象）。
+
+    所以这里用 ``Route(path, ...)`` 精确匹配，进入后再把 scope 的 ``path`` 改写成
+    子应用内部的 ``/``，并把 ``path`` 追加到 ``root_path``——子应用生成的绝对 URL
+    仍然指向 ``/mcp``。
+    """
+
+    def __init__(self, app: ASGIApp, mount_path: str) -> None:
+        self.app = app
+        self.mount_path = mount_path
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] in ("http", "websocket"):
+            scope = dict(scope)
+            scope["root_path"] = scope.get("root_path", "") + self.mount_path
+            scope["path"] = "/"
+        await self.app(scope, receive, send)
+
+
 def mount_mcp(
     app: ASGIApp,
     runtime: Runtime,
@@ -261,7 +289,12 @@ def mount_mcp(
                 yield state
 
     router.lifespan_context = combined_lifespan
-    app.mount(path, sub_app)  # type: ignore[attr-defined]
+    # 用精确路径 Route 而不是 app.mount(path, ...)：Mount 的路径正则带
+    # "/{path:path}"，匹配不到 /mcp 本身，会被 "/" 上的 StaticFiles 抢走。
+    # 详见 _ExactMCPMount 的说明。
+    router.routes.append(
+        Route(path, endpoint=_ExactMCPMount(sub_app, path), methods=None)
+    )
     log.info("MCP 已挂载到 %s（streamable-HTTP，json_response=%s）", path, json_response)
     return server
 

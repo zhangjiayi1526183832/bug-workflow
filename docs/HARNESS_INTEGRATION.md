@@ -13,7 +13,32 @@
 
 所以设计成**引擎把节点挂在 WAITING_FOR_AGENT，等人来领**。没人领就一直等，不会超时失败。
 
-## 三步接入
+## 0. 先把服务起来
+
+```bash
+python -m bugfix --port 8080 --mcp
+```
+
+`--mcp` 会把 MCP Server 挂在 `http://127.0.0.1:8080/mcp`（streamable-HTTP），
+和 HTTP API、Web UI **同端口**（设计 §1.3：单进程部署）。不给值默认就是 `/mcp`；
+整个参数缺省则只起 HTTP API + Web UI，不挂 MCP。
+
+用官方 SDK 的 Harness 这样连（`mcp >= 2.0`）：
+
+```python
+from mcp import Client
+from mcp.types import Implementation
+
+async with Client(
+    "http://127.0.0.1:8080/mcp",
+    client_info=Implementation(name="my-harness", version="0.1"),
+) as client:
+    tools = await client.list_tools()      # 14 个工具
+```
+
+> 不要用 `app.mount("/mcp", ...)` 自己挂：Starlette 的 `Mount` 匹配不到不带尾斜杠
+> 的 `/mcp`，而 `StaticFiles` 挂在 `/` 时会先把它吃掉，`POST /mcp` 直接 405。
+> `create_app(mcp_path="/mcp")` 已用精确路由处理（ISSUE-MCP-MOUNT-1）。
 
 ### 1. 建运行
 
@@ -61,6 +86,24 @@ bugfix_claim_agent_task({"worker_id": "harness-win-01"})
 
 `result_schema` 是这个任务要求的结果结构，**必须按它填**。不是建议，是校验。
 
+没有待办时工具返回 `null`，SDK 这边表现为**空 `content` 列表**（不是字符串 `"null"`），
+所以解包必须显式处理。两个实测过的坑：
+
+1. SDK 的 pydantic 模型字段是 **snake_case**（`is_error` / `structured_content`），
+   不是协议里的 camelCase。写 `result.isError` 会抛 `AttributeError`；
+   用 `getattr(result, "isError", False)` 更糟——永远拿到默认 `False`，错误检测静默失效。
+2. 本平台的工具走文本通道，`structured_content` 是 `None`，值都在 `content[0].text` 的 JSON 里。
+
+```python
+def payload(result):
+    if result.is_error:                      # snake_case！
+        raise RuntimeError(result.content[0].text)
+    return json.loads(result.content[0].text) if result.content else None
+```
+
+业务错误不会变成协议级异常：SDK 那边是 `is_error=True` + 文本 `"Error executing
+tool bugfix_get_run: RUN_NOT_FOUND: 运行实例不存在: <run_id>"`，错误码永远在文本里。
+
 ### 3. 回传结果
 
 ```python
@@ -76,7 +119,23 @@ bugfix_submit_agent_result({
 })
 ```
 
-过了 Schema 校验才算数。不过校验会返回具体哪个字段不合规。
+过了 Schema 校验才算数。**校验不过不抛异常**，返回带 `accepted: false` 的对象：
+
+```jsonc
+{"accepted": false, "lease_consumed": false, "task_id": "nr_a1b2c3",
+ "errors": [{"code": "INVALID_RESULT", "message": "结果不符合 result_schema: $.needs_repro: 缺少必填字段"}]}
+```
+
+`lease_consumed: false` 的意思是这个失败**不消耗租约**，你用同一个
+`claim_token` 就地改好再提一次即可，不用重新领任务。通过时返回：
+
+```jsonc
+{"accepted": true, "task_id": "nr_a1b2c3",
+ "next": {"run_id": "run_9f3a...", "status": "WAITING_FOR_AGENT",
+          "current_node": "plan", "stopped_at": null, "reason": "", "waiting_task_id": null}}
+```
+
+注意 `next` 是从这里读的：`submit` 的返回**没有**顶层 `status`。
 
 ## 断线怎么办
 

@@ -1225,6 +1225,172 @@ IP address:	192.0.2.16
 
 ---
 
+## ISSUE-MCP-MOUNT-1：MCP 端点与 StaticFiles 同进程时，`POST /mcp` 恒 405
+
+| 项目 | 内容 |
+| --- | --- |
+| 位置 | `bugfix/mcp/server.py` 的 `mount_mcp`；`bugfix/api/app.py` 的 `create_app`；`bugfix/__main__.py` 的 CLI |
+| 严重度 | 高（MCP 是 Harness 接入的唯一主通道，405 等于平台对外完全不可用） |
+| 发现者 | lead（2026-11-26，做 P0-2「真实 Harness」时） |
+| 状态 | **已由 lead 修复** |
+
+**现象**
+
+`python -m bugfix --port 18111` 起服务后：
+
+```
+GET  /api/health   -> 200 {"status":"ok","definitions":1,...}
+POST /mcp          -> 405 {"detail":"Method Not Allowed"}
+```
+
+两处独立原因叠加：
+
+1. **CLI 根本没挂 MCP**：`create_app()` 里没有任何 `mount_mcp` 调用（`grep -n "mcp" bugfix/api/app.py` 零命中），`--mcp` 参数也不存在。`mount_mcp` 只在 `tests/unit/test_mcp.py` 里被单独调用过，所以 14 个工具的端到端测试一直绿，真实进程却从未有过 `/mcp`。
+2. **即使挂上，`app.mount(path, sub_app)` 也接不到不带尾斜杠的 `/mcp`**。
+
+**原因（第二条是真正的坑）**
+
+Starlette 1.10.0 的 `Mount.__init__` 用 `self.path_regex = compile_path(self.path + "/{path:path}")`，`Mount.matches` 拿 `path_regex.match(route_path)` 判断。`/mcp/{path:path}` **匹配不到** `/mcp` 本身，只匹配 `/mcp/` 与 `/mcp/x`。
+
+没有 StaticFiles 时看不出问题：`Router.app` 的 `redirect_slashes` 逻辑会把 `/mcp` 补成 `/mcp/` 再匹配，返回 307 跳转，客户端跟随后就通了——这是**掩盖**，不是修复。一旦 `StaticFiles` 挂在 `""`（它的路由是 `/{path:path}`），它先拿到 `Match.FULL` 把 `POST /mcp` 吃掉，而 StaticFiles 不允许 POST，于是 405。
+
+隔离实验（决定性）：同一份 `create_app(..., mcp_path="/mcp")`
+
+```
+static_dir 指向不存在目录 -> POST /mcp = 200
+static_dir 指向生产目录   -> POST /mcp = 405
+```
+
+⇒ 与「挂载顺序」无关（顺序本来就在 StaticFiles 之前），纯粹是 Mount 的匹配缺陷。
+
+**修法**
+
+三处，全部只改平台侧：
+
+1. `bugfix/__main__.py`：`build_parser` 增加 `--mcp`，`nargs="?"`、`const=DEFAULT_MOUNT_PATH`、`default=None`（不给值用 `/mcp`，整个参数缺省则不挂载），并把 `mcp_path=args.mcp` 传给 `create_app`。
+2. `bugfix/api/app.py`：`create_app(..., mcp_path: str | None = None)`，在挂 `StaticFiles` **之前** `if mcp_path: from ..mcp.server import mount_mcp; mount_mcp(app, runtime, path=mcp_path)`（延迟导入避免循环依赖）。
+3. `bugfix/mcp/server.py`：新增 `_ExactMCPMount`（纯 ASGI 类，把 `scope["root_path"]` 拼上挂载前缀、`scope["path"]` 置 `"/"` 后转交子应用），`mount_mcp` 尾部从 `app.mount(path, sub_app)` 改为：
+
+   ```python
+   router.routes.append(
+       Route(path, endpoint=_ExactMCPMount(sub_app, path), methods=None)
+   )
+   ```
+
+   `methods=None` 让 `Route` 把它当 ASGI 类（`self.methods = None`，不限方法），因此**精确匹配 `/mcp`**、不再依赖 `/mcp/{path:path}`。
+
+**回归**
+
+- `tests/unit/test_mcp.py`（24 → 29）：`test_mount_mcp_uses_exact_route_not_mount`（路由表里没有 `/mcp` 的 Mount、只有精确 Route）、`test_mcp_post_works_with_static_files_at_root`（StaticFiles 挂 `/` 时 `POST /mcp` 仍 200 且有 `mcp-session-id`）、`test_create_app_mounts_mcp_before_static`、`test_create_app_without_mcp_path_has_no_mcp_route`、`test_cli_exposes_mcp_flag`。
+- `tests/integration/test_mcp_harness.py`（新增，3 条）：真 uvicorn 起在回环端口，用**官方 mcp 客户端 SDK**（`Client(url)` + streamable-HTTP）跑完 `create → claim → submit → WAITING_FOR_REVIEW`；同端口 `/api/health`、`/`、`POST /mcp` 三者都通；`result_schema` 不合规时返回 `accepted=false / lease_consumed=false` 而非抛异常。
+
+**变异验证（两次）**
+
+- 把 `Route(...)` 换回 `app.mount(path, sub_app)` → `tests/unit/test_mcp.py` 3 条红（`assert 405 == 200`）、`tests/integration/test_mcp_harness.py` **3 条全红**；恢复后全绿。
+- 把 `bugfix_claim_agent_task` 返回值里的 `result_schema` 置成 `None` → harness 集成测试报 `TypeError: 'NoneType' object is not subscriptable`（说明「schema 真的下发给 Harness」这条断言不是空转）。
+
+**真进程复验**
+
+```
+python -m bugfix --port 18114 --scheduler-interval 0 --mcp
+GET  /api/health -> 200
+GET  /            -> 200       # Web UI 没被 MCP 抢走
+POST /mcp initialize -> 200, mcp-session-id: eb2758f87c6644b4b8be03e3484fd456
+```
+
+外部 Harness 脚本（只走 MCP、不 import `bugfix.*`）跑出的实际轨迹：
+
+```
+[harness] 工具数=14
+[harness] create_run -> run_a3ac4d7d1262495f status=WAITING_FOR_AGENT
+[harness] claim -> analyze iteration=0 schema=有
+[harness] submit analyze -> accepted=True status=WAITING_FOR_AGENT current_node=plan
+[harness] claim -> plan iteration=0 schema=有
+[harness] submit plan -> accepted=True status=WAITING_FOR_REVIEW current_node=wrap_up
+[harness] 节点: [(intake, SUCCEEDED), (analyze, SUCCEEDED), (plan, SUCCEEDED), (wrap_up, SUCCEEDED)]
+[harness] OK
+```
+
+---
+
+## ISSUE-MCP-CLIENT-SHAPE-1：MCP 客户端的 `CallToolResult` 字段是 snake_case，按 camelCase 取会静默失败
+
+| 项目 | 内容 |
+| --- | --- |
+| 位置 | 文档 `docs/HARNESS_INTEGRATION.md`；测试 `tests/integration/test_mcp_harness.py` 的 `_payload` |
+| 严重度 | 中（不产出错误数据，但会让 Harness 侧的错误检测静默失效） |
+| 发现者 | lead（2026-11-26，写真实 Harness 联调脚本时） |
+| 状态 | **已由 lead 修正文档与回归** |
+
+**现象**
+
+按官方 SDK（`mcp` 2.3.0）写 Harness：
+
+```python
+if result.isError:                       # AttributeError: 'CallToolResult' object has no attribute 'isError'
+    raise RuntimeError(result.content[0].text)
+structured = getattr(result, "structuredContent", None)   # 永远是 None
+```
+
+`CallToolResult` 的 pydantic 字段实测是：
+
+```
+['meta', 'content', 'structured_content', 'is_error', 'result_type']
+```
+
+即 **snake_case**。协议线上是 camelCase（`isError` / `structuredContent`），但 SDK 在
+Python 侧用的是 snake_case —— 文档里照协议写就会踩到。
+
+**为什么严重度不低**
+
+`getattr(result, "isError", False)` **不报错**，永远拿默认 `False`。也就是说工具抛了
+业务错误（`RUN_NOT_FOUND`、`STALE_CLAIM`…），Harness 仍然当成成功继续往下走，
+最终报出来的是别处的 `KeyError`（实测就是这样：先在 `claimed["node_key"]` 上炸，
+完全看不出真实原因是「上一个工具返回了错误」）。
+
+**另一处形状差异**
+
+工具返回 `null`（比如没有待办任务）时，SDK 给的是**空 `content` 列表**，
+不是内容为 `"null"` 的文本。按 `json.loads(result.content[0].text)` 取会 `IndexError`。
+本平台所有工具走文本通道，`structured_content` 恒为 `None`，因此正确写法是：
+
+```python
+def payload(result):
+    if result.is_error:
+        raise RuntimeError(result.content[0].text)
+    return json.loads(result.content[0].text) if result.content else None
+```
+
+**修法**
+
+只改文档与测试辅助，不改 SDK、不改平台代码：
+
+1. `docs/HARNESS_INTEGRATION.md` 新增「0. 先把服务起来」（`python -m bugfix --mcp`、
+   `Client(url)` 用法、不要自己 `app.mount` 的理由），并在「2. 领任务」补上
+   null 返回值与 snake_case 两个坑，给出可直接抄的 `payload()`。
+2. 「3. 回传结果」补 `accepted=false / lease_consumed=false` 的实际返回形状，
+   并说明 `submit` 的返回**没有**顶层 `status`，要从 `next.status` 读。
+3. `tests/integration/test_mcp_harness.py` 的 `_payload` 用 `is_error` /
+   `structured_content`，两个坑的依据写进 docstring。
+
+**回归**
+
+`tests/integration/test_mcp_harness.py`：
+
+- `test_real_mcp_client_drives_workflow_to_final_state`（顺带断言 14 个工具、
+  `result_schema` 与 `instructions` 真的下发给 Harness）；
+- `test_result_schema_rejection_is_reported_not_raised`（`accepted=false`、
+  `lease_consumed=false`、错误码 `INVALID_RESULT`，且同一 `claim_token` 可重提成功；
+  末尾还断言 `bugfix_get_run` 的错误走 `is_error=True` + 文本含 `RUN_NOT_FOUND`）。
+
+**变异验证**
+
+把 `bugfix_claim_agent_task` 的「没有待办返回 `None`」改成返回 `{"dummy": True}` →
+`test_real_mcp_client_drives_workflow_to_final_state` 立刻红（`KeyError: 'node_key'`），
+说明 null 分支的断言真的在生效。恢复后全量 232 passed。
+
+---
+
 ## 仍未处理（记录在案，未纳入本轮）
 
 无。本轮清单已全部收口。

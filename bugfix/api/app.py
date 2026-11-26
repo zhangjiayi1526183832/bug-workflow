@@ -268,6 +268,7 @@ def create_app(
     scheduler_interval: float | None = DEFAULT_SCHEDULER_INTERVAL,
     close_runtime_on_shutdown: bool = True,
     static_dir: str | Path | None = None,
+    mcp_path: str | None = None,
 ) -> FastAPI:
     """构造 FastAPI 应用。
 
@@ -277,6 +278,9 @@ def create_app(
     :param close_runtime_on_shutdown: lifespan 退出时是否关闭 Runtime。
         进程入口用它做优雅收尾；测试里保留默认行为即可。
     :param static_dir: 静态页目录，默认 ``bugfix/api/static``。
+    :param mcp_path: 非空则在该路径挂载 MCP Server（streamable-HTTP）。
+        为了跟 ``/api`` 和 Web UI 同端口共存（设计 §1.3），必须在
+        ``StaticFiles`` 挂到 ``/`` 之前完成挂载，所以由本函数负责。
     """
 
     static_root = Path(static_dir) if static_dir else STATIC_DIR
@@ -543,6 +547,15 @@ def create_app(
     def definitions() -> dict[str, Any]:
         defs = runtime.list_definitions()
         return {"definitions": defs, "count": len(defs)}
+
+    # ---------------------------------------------------------------- MCP 挂载
+    # 必须在 StaticFiles 之前：Starlette 按注册顺序匹配，挂到 "/" 的 StaticFiles
+    # 会拦下 /mcp 的 POST（实测返回 405 Method Not Allowed）。
+    # 延迟导入避免 api ↔ mcp 的模块级循环依赖。
+    if mcp_path:
+        from ..mcp.server import mount_mcp
+
+        mount_mcp(app, runtime, path=mcp_path)
 
     # ---------------------------------------------------------------- 静态页
     # 必须放在所有 /api 路由之后：Starlette 按注册顺序匹配，

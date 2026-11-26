@@ -17,6 +17,7 @@ from pathlib import Path
 import uvicorn
 
 from .api.app import build_runtime, create_app
+from .mcp.server import DEFAULT_MOUNT_PATH
 
 __all__ = ["build_parser", "main"]
 
@@ -63,6 +64,18 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["critical", "error", "warning", "info", "debug", "trace"],
         help="uvicorn 日志级别（默认 info）",
     )
+    p.add_argument(
+        "--mcp",
+        nargs="?",
+        const=DEFAULT_MOUNT_PATH,
+        default=None,
+        metavar="PATH",
+        help=(
+            "把 MCP Server 挂到该路径（streamable-HTTP）。"
+            f"不给值用默认 {DEFAULT_MOUNT_PATH}；"
+            "整个参数缺省则不挂载（只用 /api 与 Web UI）"
+        ),
+    )
     return p
 
 
@@ -97,7 +110,12 @@ def main(argv: list[str] | None = None) -> int:
         runtime,
         scheduler_interval=args.scheduler_interval,
         close_runtime_on_shutdown=True,
+        # MCP 与 /api 共享同一 Runtime、同一端口（设计 §1.3）。
+        # 必须交给 create_app 在 StaticFiles 之前挂，晚挂会被 "/" 吞掉。
+        mcp_path=args.mcp,
     )
+    if args.mcp:
+        log.info("MCP streamable-HTTP 挂载在 %s", args.mcp)
 
     uvicorn.run(
         app,

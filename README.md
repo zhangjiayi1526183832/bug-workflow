@@ -20,10 +20,13 @@ uv venv .venv --python 3.12
 uv pip install --python .venv/Scripts/python.exe fastapi uvicorn pyyaml jinja2 httpx mcp pytest pytest-asyncio
 
 # 启动（Windows 本地）
-.venv/Scripts/python.exe -m bugfix --port 8080
+# --mcp 把 MCP Server 挂到 /mcp（Harness 走这个口），不给值默认 /mcp；
+# 整个参数缺省就只起 HTTP API + Web UI，不挂 MCP。
+.venv/Scripts/python.exe -m bugfix --port 8080 --mcp
 ```
 
-打开 <http://127.0.0.1:8080> 就是控制台。
+打开 <http://127.0.0.1:8080> 就是控制台，MCP 端点是
+<http://127.0.0.1:8080/mcp>（三者同端口，见设计 §1.3）。
 
 ```bash
 # 跑测试

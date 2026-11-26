@@ -687,3 +687,94 @@ def test_get_mcp_app_and_stdio_entrypoints_exist(runtime: Runtime) -> None:
     args = parser.parse_args(["--transport", "streamable-http", "--port", "9999"])
     assert args.transport == "streamable-http"
     assert args.port == 9999
+
+
+# --------------------------------------------------------------------------
+# 7. MCP 与 StaticFiles 同进程共存（ISSUE-MCP-MOUNT-1 回归）
+# --------------------------------------------------------------------------
+
+
+def _init_request() -> dict:
+    return {
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "pytest", "version": "0"},
+        },
+    }
+
+
+def test_mount_mcp_uses_exact_route_not_mount(runtime: Runtime) -> None:
+    """挂载方式必须是精确路径 Route。
+
+    ``app.mount("/mcp", sub_app)`` 编译出的正则是 ``/mcp/{path:path}``，它匹配
+    **不到**不带结尾斜杠的 ``/mcp``。没有 StaticFiles 时靠 307 重定向盖住；
+    一旦有静态目录挂在 ``/``，``/{path:path}`` 会先吃掉 ``POST /mcp`` 并返回 405。
+    """
+    from fastapi import FastAPI
+
+    app = FastAPI()
+    mcp_server.mount_mcp(app, runtime, path="/mcp")
+
+    mount_paths = [
+        r.path for r in app.routes if type(r).__name__ == "Mount"
+    ]
+    assert "/mcp" not in mount_paths
+    route_paths = [r.path for r in app.routes if type(r).__name__ == "Route"]
+    assert "/mcp" in route_paths
+
+
+def test_mcp_post_works_with_static_files_at_root(runtime: Runtime, tmp_path: Path) -> None:
+    """静态目录挂在 ``/`` 时，``POST /mcp`` 仍必须返回 200（实测曾 405）。"""
+    from fastapi import FastAPI
+    from fastapi.staticfiles import StaticFiles
+
+    static = tmp_path / "static"
+    static.mkdir()
+    (static / "index.html").write_text("<html><body>ui</body></html>", encoding="utf-8")
+
+    app = FastAPI()
+    mcp_server.mount_mcp(app, runtime, path="/mcp")
+    # 与生产顺序一致：静态目录最后挂
+    app.mount("/", StaticFiles(directory=str(static), html=True), name="static")
+
+    accept = {"accept": "application/json, text/event-stream"}
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        assert client.get("/").status_code == 200
+        resp = client.post("/mcp", json=_init_request(), headers=accept)
+        assert resp.status_code == 200, resp.text
+        assert resp.headers.get("mcp-session-id")
+
+
+def test_create_app_mounts_mcp_before_static(runtime: Runtime) -> None:
+    """``create_app(mcp_path=...)`` 要自己按正确顺序挂 MCP，调用方不用管顺序。"""
+    from bugfix.api.app import create_app
+
+    app = create_app(runtime, scheduler_interval=None, mcp_path="/mcp")
+
+    accept = {"accept": "application/json, text/event-stream"}
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        # 静态页用生产目录（存在），确认 /api 与 /mcp 都没被吃掉
+        assert client.get("/api/health").status_code == 200
+        resp = client.post("/mcp", json=_init_request(), headers=accept)
+        assert resp.status_code == 200, resp.text
+
+
+def test_create_app_without_mcp_path_has_no_mcp_route(runtime: Runtime) -> None:
+    """不给 ``mcp_path`` 时不应挂 MCP（只用 HTTP API 的部署形态）。"""
+    from bugfix.api.app import create_app
+
+    app = create_app(runtime, scheduler_interval=None)
+    paths = [getattr(r, "path", None) for r in app.routes]
+    assert "/mcp" not in paths
+
+
+def test_cli_exposes_mcp_flag() -> None:
+    """``python -m bugfix --mcp`` 要能开 MCP；不给值用默认 ``/mcp``。"""
+    from bugfix.__main__ import build_parser
+
+    parser = build_parser()
+    assert parser.parse_args([]).mcp is None
+    assert parser.parse_args(["--mcp"]).mcp == mcp_server.DEFAULT_MOUNT_PATH
+    assert parser.parse_args(["--mcp", "/rpc"]).mcp == "/rpc"
