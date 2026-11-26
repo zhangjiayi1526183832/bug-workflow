@@ -47,9 +47,11 @@ order: [intake, analyze, plan, wrap_up]
 final_status: WAITING_FOR_REVIEW
 nodes:
   intake:
-    type: noop
+    # 真实能力节点：让「MCP 驱动」这一路也走一遍能力层（不只是 agent 节点）
+    type: capability
+    capability: intake.normalize
     params:
-      note: "真实 Harness 联调用的最小编排"
+      bug: "{{ inputs }}"
   analyze:
     type: agent
     task: bug.analyze
@@ -206,6 +208,7 @@ async def _drive(url: str) -> dict[str, Any]:
                 facts["final_status"] = detail["status"]
                 facts["final_current_node"] = detail["current_node"]
                 facts["nodes"] = [(n["node_key"], n["status"]) for n in detail["nodes"]]
+                facts["artifacts"] = [(a["name"], a["rel_path"]) for a in detail["artifacts"]]
                 break
 
             node_key = claimed["node_key"]
@@ -252,6 +255,10 @@ def test_real_mcp_client_drives_workflow_to_final_state(
         ("plan", "SUCCEEDED"),
         ("wrap_up", "SUCCEEDED"),
     ]
+    # 能力层也真的在这条链路上跑了（intake.normalize 产出了归一化快照证据）
+    names = [name for name, _rel in facts["artifacts"]]
+    assert "bug_input_normalized.json" in names, names
+
     # 每个 agent 节点的 result_schema 都真的下发给 Harness 了（§11-5）
     assert set(facts["schemas"]) == {"analyze", "plan"}
     assert facts["schemas"]["analyze"]["required"] == ["summary", "needs_repro"]
