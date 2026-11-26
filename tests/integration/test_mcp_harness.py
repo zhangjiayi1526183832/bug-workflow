@@ -367,3 +367,80 @@ def test_result_schema_rejection_is_reported_not_raised(
     assert out["accepted"]["accepted"] is True
     assert out["bad_error_flag"] is True
     assert "RUN_NOT_FOUND" in out["bad_text"]
+
+
+def test_stale_claim_over_mcp_is_tool_error_not_protocol_error(
+    live_server: tuple[str, Runtime, str],
+) -> None:
+    """租约过期后迟到提交，经真实 MCP 传输必须是 ``is_error`` + ``STALE_CLAIM``。
+
+    这条与 ``tests/unit/test_mcp.py::test_stale_claim_after_lease_expiry`` 的区别：
+    那边直接调工具函数（``pytest.raises(MCPToolError)``），这边走完整 HTTP + SSE
+    传输，验证的是「错误被 SDK 正确翻成 ``is_error``、错误码留在文本里」——
+    也就是 Harness 实际能看到的样子。§5.3 把「迟到提交必须拒绝」列为分布式系统的
+    基本约束，所以两种层面都要钉住。
+    """
+    from mcp import Client
+    from mcp.types import Implementation
+
+    url, runtime, _base = live_server
+
+    async def scenario() -> dict[str, Any]:
+        async with Client(
+            url, client_info=Implementation(name="fake-harness", version="0.1")
+        ) as client:
+            await client.call_tool(
+                "bugfix_create_run",
+                {
+                    "bug_input": {"bug_id": "B-2", "title": "租约过期"},
+                    "workflow_id": "harness_demo",
+                },
+            )
+            first = _payload(
+                await client.call_tool(
+                    "bugfix_claim_agent_task", {"worker_id": "worker-old"}
+                )
+            )
+            # 模拟 30 分钟没人心跳：把租约打到过去（测试手段，生产由回收逻辑完成）
+            with runtime.store.tx() as cur:
+                cur.execute(
+                    "UPDATE node_run SET lease_expires_at = ? WHERE id = ?",
+                    ("2000-01-01T00:00:00Z", first["task_id"]),
+                )
+            second = _payload(
+                await client.call_tool(
+                    "bugfix_claim_agent_task", {"worker_id": "worker-new"}
+                )
+            )
+            late = await client.call_tool(
+                "bugfix_submit_agent_result",
+                {
+                    "task_id": first["task_id"],
+                    "claim_token": first["claim_token"],
+                    "result": RESULTS["analyze"],
+                },
+            )
+            good = _payload(
+                await client.call_tool(
+                    "bugfix_submit_agent_result",
+                    {
+                        "task_id": second["task_id"],
+                        "claim_token": second["claim_token"],
+                        "result": RESULTS["analyze"],
+                    },
+                )
+            )
+            return {
+                "reclaimed_same_task": second["task_id"] == first["task_id"],
+                "token_changed": second["claim_token"] != first["claim_token"],
+                "late_error": late.is_error,
+                "late_text": late.content[0].text,
+                "good": good,
+            }
+
+    out = asyncio.run(scenario())
+    assert out["reclaimed_same_task"] is True, "过期任务应被回收后重新派发"
+    assert out["token_changed"] is True
+    assert out["late_error"] is True
+    assert "STALE_CLAIM" in out["late_text"], out["late_text"]
+    assert out["good"]["accepted"] is True
