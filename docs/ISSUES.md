@@ -1138,6 +1138,91 @@ agent B 写、2 条由 lead 补）。
 的 `_ctx()` 把 `artifact_dir` 设为 `tmp_path/"artifacts_root"`，而调用门禁时
 显式传 `artifact_root=tmp_path`，属于用例写法，不是产品行为。
 
+## ISSUE-BUILD-MOTD-1：真机 SSH 登录 banner 被当成编译产物收进 artifacts
+
+| 项目 | 内容 |
+| --- | --- |
+| 位置 | `bugfix/capabilities/build.py` 的 `_collect_artifacts`（产物收集脚本与解析器） |
+| 严重度 | 高（真实链路首次跑就踩到，产物列表被垃圾污染，下游 deploy 会挑错文件） |
+| 发现者 | lead（2026-11-26，接 192.0.2.16 真机做 P0-1 验证时） |
+| 状态 | **已由 lead 修复** |
+
+**现象**
+
+用真实 `ShellRunner`（ssh target，host `192.0.2.16`）跑 `build.run`，`artifact_globs=["build/PicOS-*.bin"]`，`command` 只是 `echo` + `ls`。返回 `artifact_count=11`，其中 **10 条是登录 banner**：
+
+```
+{"name": "System information as of time:", "path": "System information as of time:", "size": null, "sha256": ""}
+{"name": "System load:", "path": "System load:", "size": null, "sha256": ""}
+{"name": "Processes:", "path": "Processes:", "size": 865, "sha256": ""}
+{"name": "Memory used:", ...}
+{"name": "Swap used:", ...}
+{"name": "Users online:", "size": 46, ...}
+{"name": "IP address:", ...}   # 共 4 条
+```
+
+真正产物那条在最后，内容完全正确（`path=build/PicOS-9.8.7-main-04385b2691-x86h.bin`、`size=327317797`、`sha256=548f310ac4bd...cf584`、`mtime=1795660993`）。但只要垃圾排在前面，`deploy.run` 的 `_first_source` 取第一个 `artifacts[*]["path"]` 就会拿到 `"System information as of time:"`，部署必失败。
+
+**原因**
+
+`bugfix/capabilities/_exec.py` 的 `ShellRunner._wrap` 在 ssh 分支用 `bash -lc`（**login shell**），远端 `/etc/profile` 把 MOTD 打到 stdout。MOTD 里这几行本身就含 tab：
+
+```
+System load:	2.29
+Processes:	864
+Users online:	46
+IP address:	192.0.2.16
+```
+
+而 `_collect_artifacts` 的解析器是「按 tab 拆、`len(parts) >= 2` 就算一条产物」，于是 `("System load:", "2.29")` 被当成 `path=System load:`、`size=None` 的 artifact。
+
+单测里的 `FakeRunner` 不会产 MOTD，所以这个缺陷在 222 条测试下**完全不可见**——只有真机才能暴露。
+
+**修法**
+
+给产物输出加一个不会出现在 MOTD 里的前缀，解析器只认带前缀的行：
+
+1. `build.py` 顶部新增常量：
+   ```python
+   _ARTIFACT_MARK = "@@ART@@"
+   ```
+2. 产物收集脚本的 printf 改为：
+   ```sh
+   printf "@@ART@@%s\t%s\t%s\t%s\n" "$f" "$sz" "$sh" "$mt"
+   ```
+3. 解析器入口过滤：
+   ```python
+   for line in r.stdout.splitlines():
+       if not line.startswith(_ARTIFACT_MARK):
+           continue          # 登录 banner、ld 警告等噪声一律跳过
+       line = line[len(_ARTIFACT_MARK):]
+       parts = line.split("\t")
+       ...
+   ```
+
+**为什么不改 `_exec.py`（更彻底的修法）**
+
+`bash -lc` 是 shell 初始化语义的一部分，很多构建脚本依赖 login shell 的 PATH（`build.sh` 自己就依赖容器里 `su -` 后的环境）。改成 `bash -c` 会改变真实执行的语义，风险大于收益；而且 MOTD 只是「stdout 有噪声」，在解析端过滤是更小的改动。`_exec.py` 属冻结层，改它影响所有能力。
+
+**回归**
+
+`tests/unit/test_capabilities_a.py`（36 → 38）：
+
+- `test_build_artifacts_ignores_login_banner_noise`：假 runner 返回 6 行 MOTD（含 `System load:\t2.29`）+ 1 行真产物，断言 `len(artifacts)==1`、`path=="build/PicOS-x86h.bin"`、`size==327317797`、`sha256=="548f310a"`、`artifact_count==1`。
+- `test_build_artifact_script_prefixes_every_output_line`：断言产物收集命令里含 `printf "@@ART@@`，防止有人把前缀删掉而前一条用例变成空转。
+- `test_build_artifacts_parse_tab_separated_output` 与 `test_build_artifact_script_uses_compgen_not_quoted_for_list` 的假输出/断言同步加上前缀。
+- `tests/integration/test_e2e.py` 的 FakeShell 的 `compgen -G` 分支返回值同样加前缀（否则 e2e 4 条全红）。
+
+**变异验证**
+
+把解析器的 `if not line.startswith(_ARTIFACT_MARK): continue` 两行注释掉 → `test_build_artifacts_ignores_login_banner_noise` 立刻变红（`assert 7 == 1`）。恢复后全量绿。
+
+**真机复验**
+
+修复后重跑同一个探针（`D:/dsh-workspace/bug-workflow/_probe_real_build.py`，真 ssh target + 真 `ShellRunner`）：10 条断言全过，`artifacts` 只有 1 条，`sha256` 与独立 `sha256sum` 一致（`548f310ac4bd20bd177665646d477264632c0ac1ad288560a5e1bf09f14cf584`），能力层证据 `build.log` 落盘且 sha256 复算 `MATCH`。
+
+---
+
 ---
 
 ## 仍未处理（记录在案，未纳入本轮）

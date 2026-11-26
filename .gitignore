@@ -44,3 +44,6 @@ logs/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# 内网标识扫描的站点规则（含本单位主机名/人员账号，不进仓库）
+.githooks/internal_ids.local

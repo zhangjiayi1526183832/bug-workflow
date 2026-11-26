@@ -1,0 +1,12 @@
+#!/bin/sh
+# 提交前跑内网标识扫描（见 tools/check_no_internal_ids.py 的说明）。
+# 启用方式（只需一次，本地生效，不随仓库分发）：
+#   git config core.hooksPath .githooks
+# 跳过本次检查（确实需要时）：
+#   git commit --no-verify
+python tools/check_no_internal_ids.py --staged || {
+    echo ""
+    echo "提交被拦下：暂存区里有内网标识/凭据。"
+    echo "改成占位符后重新 git add，或确属误报时用 git commit --no-verify。"
+    exit 1
+}

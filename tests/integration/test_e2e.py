@@ -236,7 +236,7 @@ def _make_fake_shell(state: dict[str, list], config: dict[str, Any]) -> type:
 
             # --- 3. build.run：先跑构建命令，再跑产物收集脚本
             if "compgen -G" in text:
-                return res(0, f"out.bin\t8\t{SHA_C}\t1700000000\n")
+                return res(0, f"@@ART@@out.bin\t8\t{SHA_C}\t1700000000\n")
             if "make" in text:
                 return res(0, "build ok\n")
 

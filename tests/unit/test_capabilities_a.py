@@ -415,7 +415,9 @@ def test_build_artifact_script_uses_compgen_not_quoted_for_list(tmp_path: Path) 
     # 缺陷形态：引号直接进入 for 的列表项
     assert "for f in '*.bin'" not in collect_script
     # 输出契约没变：四段 tab 分隔（路径 / 字节数 / sha256 / mtime）
-    assert 'printf "%s\\t%s\\t%s\\t%s\\n"' in collect_script
+    # 输出契约没变：四段 tab 分隔（路径 / 字节数 / sha256 / mtime），
+    # 但每行前面加了 @@ART@@ 标记，解析器只认带标记的行（ISSUE-BUILD-MOTD-1）。
+    assert 'printf "@@ART@@%s\\t%s\\t%s\\t%s\\n"' in collect_script
     assert result.outputs["artifacts"] == []
 
 
@@ -426,7 +428,8 @@ def test_build_artifacts_parse_tab_separated_output(tmp_path: Path) -> None:
     真实展开行为留给 Linux 目标机验证（见交付说明的【未验证】）。
     """
     ctx = _ctx(tmp_path)
-    line = "a.bin\t3\tabc123\t1700000000\n"
+    # 解析器只认 @@ART@@ 前缀行（见 ISSUE-BUILD-MOTD-1），假输出也要带前缀。
+    line = "@@ART@@a.bin\t3\tabc123\t1700000000\n"
     # 构建命令按精确文本匹配；产物收集脚本较长且不该被写死，用 default 兜底
     runner = FakeRunner(
         {"make -j8": _exec("make -j8", stdout="built ok\n")},
@@ -455,6 +458,75 @@ def test_build_artifacts_parse_tab_separated_output(tmp_path: Path) -> None:
         }
     ]
     assert result.outputs["artifact_count"] == 1
+
+
+def test_build_artifacts_ignores_login_banner_noise(tmp_path: Path) -> None:
+    """登录 banner 里带 tab 的行不能被当成产物（ISSUE-BUILD-MOTD-1）。
+
+    真机 SSH 走 ``bash -lc``（login shell），远端 /etc/profile 会把 MOTD 打到
+    stdout。MOTD 里 ``System load:\t2.29`` 这类行本身就含 tab，会被按 tab 拆行
+    的解析逻辑误收成 artifact。192.0.2.16 实测一次返回 11 条，其中 10 条是
+    banner 垃圾，真正的产物只有最后一条。
+    """
+    ctx = _ctx(tmp_path)
+    motd = (
+        "\n"
+        "System information as of time: \tThu Nov 26 11:04:57 AM CST 2026\n"
+        "System load: \t2.29\n"
+        "Processes: \t864\n"
+        "Memory used: \t13.2%\n"
+        "Users online: \t46\n"
+        "IP address: \t192.0.2.16\n"
+        "\n"
+    )
+    real = "@@ART@@build/PicOS-x86h.bin\t327317797\t548f310a\t1795660993\n"
+    runner = FakeRunner(
+        {"make -j8": _exec("make -j8", stdout="built ok\n")},
+        default=_exec("", stdout=motd + real),
+    )
+
+    result = build_cap.BuildRunCapability().run(
+        ctx,
+        {
+            "workdir": "/repo",
+            "command": "make -j8",
+            "artifact_globs": ["build/PicOS-*.bin"],
+            "__runner__": runner,
+        },
+    )
+
+    assert result.ok, result.summary
+    artifacts = result.outputs["artifacts"]
+    # banner 的 6 行一条都不能进来
+    assert len(artifacts) == 1, artifacts
+    assert artifacts[0]["path"] == "build/PicOS-x86h.bin"
+    assert artifacts[0]["size"] == 327317797
+    assert artifacts[0]["sha256"] == "548f310a"
+    assert result.outputs["artifact_count"] == 1
+
+
+def test_build_artifact_script_prefixes_every_output_line(tmp_path: Path) -> None:
+    """脚本必须在 printf 里打上标记，否则上一条用例只是空转。"""
+    ctx = _ctx(tmp_path)
+    runner = FakeRunner(
+        {"make -j8": _exec("make -j8", stdout="built ok\n")},
+        default=_exec("", stdout=""),
+    )
+
+    build_cap.BuildRunCapability().run(
+        ctx,
+        {
+            "workdir": "/repo",
+            "command": "make -j8",
+            "artifact_globs": ["*.bin"],
+            "__runner__": runner,
+        },
+    )
+
+    # 找到产物收集那条命令（构建命令是第一条，收集是第二条）
+    collect_cmd = runner.calls[1][0]
+    assert 'printf "@@ART@@' in collect_cmd, collect_cmd
+    assert "compgen -G" in collect_cmd
 
 
 # --------------------------------------------------------------------------

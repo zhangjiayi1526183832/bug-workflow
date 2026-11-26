@@ -1,0 +1,12 @@
+# 站点规则示例：复制为 .githooks/internal_ids.local 后填入本单位的标识。
+# 每行格式：名字<TAB>正则。以 # 开头为注释。
+# .githooks/internal_ids.local 已被 .gitignore 排除，不会进仓库。
+#
+# 为什么放在仓库外：扫描器要把「要抓的东西」写成字面量；这些字面量本身
+# 若在仓库里，扫描器就成了泄漏源（等于在源码里列出全部内网主机名）。
+#
+# 下面的值都是虚构示例，请换成你们自己的。
+内部主机名	build-host-\d+|lab-sw-[a-z]+
+内部人员账号	someone\.name
+内网目录	/home/someone/repos
+内部域名	corp\.example

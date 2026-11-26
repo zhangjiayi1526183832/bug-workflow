@@ -40,6 +40,13 @@ _EXIT_WORKDIR_MISSING = 97
 
 DEFAULT_TIMEOUT_SEC = 3600
 
+# 产物收集脚本的输出行标记。脚本用 printf 在每行前打这个前缀，
+# 解析器只认带前缀的行——SSH 走 bash -lc（login shell），远端 /etc/profile
+# 会先往 stdout 打登录 banner，里面像 "System load:<TAB>2.29" 这种行自带
+# tab，会被按 tab 拆行的解析逻辑误收成 artifact。真机实测（192.0.2.16）
+# 一次收集返回 11 条，其中 10 条是 banner 垃圾。见 ISSUE-BUILD-MOTD-1。
+_ARTIFACT_MARK = "@@ART@@"
+
 
 class _NoTarget(RuntimeError):
     """既没有注入 runner，也没有 target——无法执行外部命令。"""
@@ -330,7 +337,7 @@ class BuildRunCapability(BaseCapability):
             "    else\n"
             '      sh=""\n'
             "    fi\n"
-            '    printf "%s\\t%s\\t%s\\t%s\\n" "$f" "$sz" "$sh" "$mt"\n'
+            '    printf "@@ART@@%s\\t%s\\t%s\\t%s\\n" "$f" "$sz" "$sh" "$mt"\n'
             '  done < <(compgen -G "$pat" || true)\n'
             "done"
         )
@@ -347,6 +354,10 @@ class BuildRunCapability(BaseCapability):
 
         found: list[dict[str, Any]] = []
         for line in r.stdout.splitlines():
+            # 只认本脚本自己的输出行，见 _ARTIFACT_MARK 的注释。
+            if not line.startswith(_ARTIFACT_MARK):
+                continue
+            line = line[len(_ARTIFACT_MARK):]
             parts = line.split("\t")
             if len(parts) < 2:
                 continue
