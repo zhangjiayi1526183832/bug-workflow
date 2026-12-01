@@ -4,6 +4,8 @@
 密码一起推到了 GitHub，当时 docstring 里写着「本仓库只在内网用，地址按实际
 写是刻意的」。规则一改就没人验证过，所以这里直接对着正则断言。
 """
+# 样本地址一律用与本机无关的私网段：这个文件本身也在守卫的跳过名单里，
+# 但它仍然是仓库可见的源码，写真实地址就是把扫描器变成泄漏源。
 
 from __future__ import annotations
 
@@ -35,9 +37,9 @@ def _compiled(guard, name_fragment: str) -> re.Pattern[str]:
 @pytest.mark.parametrize(
     "text",
     [
-        "host: 10.10.50.16",
-        "mgmt_ip: 10.28.167.23",
-        "http://10.37.16.10:51/repo",
+        "host: 10.123.45.67",
+        "mgmt_ip: 10.99.1.2",
+        "http://10.55.66.77:51/repo",
         "    host: 172.16.5.4",
         "  172.31.255.1",
         " 192.168.100.1",
@@ -69,7 +71,7 @@ def test_documentation_and_public_addresses_are_allowed(guard, text):
     "text",
     [
         'password: "pica8"',
-        'PASSWORD="admin123"',
+        'PASSWORD="not-a-real-pw"',
         "password: 'hunter2'",
         'scp_password: "abc123"',
     ],
