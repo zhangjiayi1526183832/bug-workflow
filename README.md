@@ -197,6 +197,138 @@ bugfix_get_run(run_id)                  → WAITING_FOR_REVIEW
 bugfix_list_artifacts(run_id)           → 报告、补丁、构建产物、拓扑快照
 ```
 
+## 给 Agent 的提示词，以及怎么看进度
+
+两件事常被问：怎么让 Codex / DSH 里的 Agent「知道有这个工作流、并且按它的规矩干活」；跑起来之后怎么知道卡在哪一步。
+
+### 指令分三层，不要重复写
+
+平台不是靠一段提示词驱动的。指令拆成三层，各管一件事：
+
+| 层 | 谁给的 | 什么时候到 Agent 手上 | 内容 |
+|---|---|---|---|
+| **服务级** | 平台 | MCP `initialize` 握手时自动下发 | 「用 `bugfix_create_run` 建运行、用 `bugfix_claim_agent_task` 领任务、按 `instructions` 干活、按 `result_schema` 回传、长任务续租、不要 commit/push」 |
+| **节点级** | `definitions/bug_fix.yaml` | `claim` 的返回体里，每个任务不同 | 这个节点具体要交什么（`analyze` 要根因和置信度，`apply_fix` 要改哪些文件、不许 commit） |
+| **项目级** | 你写的 `AGENTS.md` | Agent 每次会话开始 | 本项目的额外约束：走哪个仓库、用哪几台设备、改之前先看什么 |
+
+服务级原文在 `bugfix/mcp/server.py:158` 的 `server_instructions()`，Agent 一连上就有，**不必在提示词里复述**。节点级原文在 YAML 里，`claim` 时随任务一起给，**也不必写**。
+
+你要写的只有项目级那一层 —— 也就是「这个组的规矩」。
+
+### 项目级提示词（粘进 `AGENTS.md` 或 System Prompt）
+
+下面是可直接用的最小版本。它只补充平台不知道的事：
+
+```markdown
+## 修 bug：用 bug-workflow 的 MCP
+
+`bugfix` 这个 MCP server 是本项目的 bug 修复流水线。接到修 bug 的任务时：
+
+1. **先确认输入齐了**：bug 号、代码仓库路径、要验证哪台设备（必须是拓扑里的名字，如 `dut3`）。
+   缺哪个就问人，不要自己猜 —— 猜错仓库会改到别的分支，猜错设备会刷错机器。
+2. **拉 bug 详情**用 `picos-bug-analyzer` skill，不要自己拼 Bugzilla URL。
+3. **建运行**：`bugfix_create_run({bug_id, title, repo, device, topology, model, ...})`，
+   字段清单见 `schemas/bug_fix_input.json`。
+4. **循环**：`bugfix_claim_agent_task("codex")` → 按返回的 `instructions` 干活 →
+   `bugfix_submit_agent_result(task_id, claim_token, result)`。
+   领到 `null` 说明暂时没任务，等几秒再来；`submit` 返回 `accepted: false` 时
+   按 `errors` 改结果重交（**不消耗租约**，不用重新领）。
+5. **一直循环到** `bugfix_get_run(run_id)["status"]` 不再是 `WAITING_FOR_AGENT`。
+
+硬性约束：
+
+- 不要 commit / push / merge。改动留在 worktree 里，人来看。
+- 不要绕过引擎去连设备。要上机就走工作流里的节点（`reproduce` / `verify_fix`），
+  直接连会绕开设备锁，两个 bug 撞同一台机器时结果不可信。
+- 一个节点的活超过 25 分钟，中途调一次 `bugfix_heartbeat`，否则租约（1800 秒）过期，
+  任务会被别的 worker 领走，你的提交会返回 `STALE_CLAIM`。
+- `result_schema` 里的字段和类型照抄，别自己加同义字段。校验不过时错误信息会指出
+  具体是 `$.confidence` 还是 `$.changes`。
+- 报告里的「未验证」要如实写。没有复现证据不要说「已修复」。
+```
+
+DSH 用户放项目根的 `AGENTS.md`；Codex 用户放 `<repo>/AGENTS.md` 或 `~/.codex/AGENTS.md`。
+
+装好之后，日常只需要说一句：
+
+> 用 bug-workflow 修一下 bug 20861，仓库 `/disk/winston.chen/zjy/code/arm/pica8`，用 dut3 验证。
+
+Agent 会自己走完建运行 → 领任务 → 改代码 → 等平台编译部署 → 交结果。它不需要你教流程，流程在平台上。
+
+### 怎么看工作到哪一步了
+
+三个入口看的是同一份状态。
+
+**1. Web 控制台（最直观）**
+
+```bash
+.venv/Scripts/python.exe -m bugfix          # 默认 127.0.0.1:8080
+.venv/Scripts/python.exe -m bugfix --port 8090
+```
+
+选中一个 run，中间那排方块就是节点进度，按执行顺序排开：
+
+```
+[intake SUCCEEDED] [resolve_device SUCCEEDED] [prepare_repo SUCCEEDED]
+[analyze SUCCEEDED] [reproduce SKIPPED] [plan_fix SUCCEEDED]
+[apply_fix WAITING_AGENT] ...
+```
+
+绿=SUCCEEDED，蓝=RUNNING，红=FAILED，灰=SKIPPED，黄=WAITING_AGENT。同一个节点出现多次时方块上带 `r1`（第几轮循环）和 `a1`（第几次重试）—— `analyze` 同时出现 `r0` 和 `r1` 说明分析↔复现循环跑了第二轮；`build` 出现 `a0` 和 `a1` 说明第一次编译失败后重试过。
+
+下方同时有事件日志（增量拉取）和产物列表（报告、补丁、构建产物）。控制台是纯静态页 + 原生 fetch，刷新页面等于重新拉一次真实状态，不会显示陈旧数据。
+
+**2. 命令行（脚本里用）**
+
+```bash
+curl -s http://127.0.0.1:8080/api/runs | jq '.runs[] | {id, status, current_node}'
+curl -s http://127.0.0.1:8080/api/runs/<run_id> | jq '{status, current_node, nodes: [.node_runs[] | {node_key, status, iteration, attempt}]}'
+```
+
+`node_runs` 是**完整**执行记录，含跳过与重试的每一轮，判断进度以它为准。
+
+**3. Agent 侧（MCP）**
+
+```python
+bugfix_get_run(run_id)
+# → {status, current_node, nodes: [{node_key, status, iteration, attempt,
+#     started_at, ended_at, duration_ms, output, error}], artifacts: [...]}
+
+bugfix_get_logs(run_id, since_seq=0)   # 增量拉事件；用返回的 next_seq 接着拉
+bugfix_list_runs()                     # 忘了 run_id 时先列出来
+```
+
+### `current_node` 不能单独当进度用
+
+这条容易误解，单独说：**`current_node` 在不同状态下含义不一样**。
+
+| run 状态 | `current_node` 指什么 |
+|---|---|
+| `PENDING` | `null`，还没开始 |
+| `RUNNING` | **刚执行完**的那个节点（正在跑的是它的下一个） |
+| `WAITING_FOR_AGENT` | **正在等 Agent 处理**的那个节点，也就是你要领的任务 |
+| `WAITING_FOR_HUMAN` | **卡住**的那个节点（门禁失败 / 等人判断） |
+| `WAITING_FOR_REVIEW` | 最后执行完的节点 |
+| `FAILED` | 失败的节点 |
+
+根因在实现上：节点成功后 `_advance_pc()` 把指针设成「已执行完的节点」；而派发 Agent 任务、以及失败时，又把指针设成「当前那个节点」。所以除了 `RUNNING`，其余状态它都指「你该看的那个节点」，唯独 `RUNNING` 时它指向**上一个**。
+
+**要看准确进度就看 `node_runs` / `nodes` 列表**：最后一条 `SUCCEEDED` 之后的那个就是正在跑的；最后一条是 `FAILED` 且 run 也 `FAILED`，那就是卡住的地方。
+
+### 卡住时先看这三处
+
+1. `status == WAITING_FOR_HUMAN` → `bugfix_get_pending_human()` 看要你做什么，用 `bugfix_submit_human_action` 处置（`approve` / `reject` / `provide_info` / `skip_node` / `retry_node`）。
+2. 最后一条 node_run 的 `error.message` —— 通常是能力层的具体原因（设备连不上、命令被拒、产物 glob 没匹配到）。
+3. `bugfix_get_logs` 里该节点的事件，比 `error.message` 多一层上下文。
+
+三种常见卡点：
+
+| 现象 | 原因 | 怎么办 |
+|---|---|---|
+| `build` 卡住超过 1 小时 | 全量编译 3~5 小时，超过节点 `timeout_sec` | 人工后台编，编完 `skip_node` 越过 build，deploy 仍走 `pull` 拉真包 |
+| `WAITING_FOR_HUMAN` + `VERSION_MISMATCH` | 设备回读版本与 `expect_version` 不符 | 看 `output.version_candidates` 里设备实际跑的是什么；刷错平台就是这样暴露的 |
+| `DEVICE_BUSY` | 另一个 run 占着同一台机器 | 等它结束，或确认那个 run 是不是卡死了；同一时间只跑一个 bug |
+
 ## 需要填哪些参数
 
 ### 每次运行都要给的（`bug_input`）
