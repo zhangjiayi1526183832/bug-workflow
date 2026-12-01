@@ -185,6 +185,7 @@ class Runtime:
                 "id": wf.id,
                 "version": wf.version,
                 "nodes": list(wf.node_order),
+                "titles": {k: n.title for k, n in wf.nodes.items() if n.title},
                 "loops": {k: {"entry": v.entry, "max_rounds": v.max_rounds} for k, v in wf.loops.items()},
                 "gates": sorted(wf.gates),
             }
@@ -574,7 +575,29 @@ class Runtime:
             return None
         run["node_runs"] = self.store.list_node_runs(run_id)
         run["artifacts"] = self.store.list_artifacts(run_id)
+        run["node_titles"] = self._node_titles(run.get("def_id"))
+        run["definition_nodes"] = self._definition_nodes(run.get("def_id"))
         return run
+
+    def _definition_nodes(self, def_id: str | None) -> list[str]:
+        """定义的完整节点顺序（含还没跑到的）。
+
+        界面靠它给未执行的节点占位：只按执行记录画的话，「还剩几步」看不出来。
+        """
+        entry = self._defs.get(str(def_id or ""))
+        return list(entry[0].node_order) if entry else []
+
+    def _node_titles(self, def_id: str | None) -> dict[str, str]:
+        """节点键 → 给人看的中文名（定义里没写 ``title`` 的节点不出现在结果里）。
+
+        放在读路径而不是落库：中文名是展示用的，改了定义就该马上生效，
+        不该要求重跑历史 run 才看到新名字。
+        """
+        entry = self._defs.get(str(def_id or ""))
+        if not entry:
+            return {}
+        wf = entry[0]
+        return {k: n.title for k, n in wf.nodes.items() if n.title}
 
     def get_logs(
         self, run_id: str, since_seq: int = 0, limit: int = 200

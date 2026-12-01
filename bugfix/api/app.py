@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import logging
 import mimetypes
 import os
@@ -193,6 +194,29 @@ def _outcome_dict(outcome: Any) -> dict[str, Any] | None:
     if dataclasses.is_dataclass(outcome):
         return dataclasses.asdict(outcome)
     return {"value": str(outcome)}
+
+
+def _brief_run(runtime: Any, run: dict[str, Any]) -> dict[str, Any]:
+    """列表用的 run 视图。
+
+    直接回 store 的原始行会让前端踩两个坑：``bug_input`` 藏在
+    ``bug_input_json`` 这个字符串列里、``node_titles`` 压根没有 —— 结果就是列表
+    上「(无 bug 输入)」和英文节点键名。这里统一补成前端能直接用的形状。
+    """
+    out = dict(run)
+    raw = out.pop("bug_input_json", None)
+    if "bug_input" not in out:
+        if isinstance(raw, str) and raw.strip():
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                parsed = {}
+        else:
+            parsed = raw if isinstance(raw, dict) else {}
+        out["bug_input"] = parsed if isinstance(parsed, dict) else {}
+    titles = getattr(runtime, "_node_titles", None)
+    out["node_titles"] = titles(out.get("def_id")) if callable(titles) else {}
+    return out
 
 
 def _require_run(runtime: Runtime, run_id: str) -> dict[str, Any]:
@@ -377,7 +401,7 @@ def create_app(
     ) -> dict[str, Any]:
         st = _parse_status(status)
         runs = runtime.store.list_runs(status=st, limit=limit)
-        return {"runs": runs, "count": len(runs)}
+        return {"runs": [_brief_run(runtime, r) for r in runs], "count": len(runs)}
 
     @app.post("/api/runs", status_code=201)
     def create_run(body: CreateRunBody) -> dict[str, Any]:

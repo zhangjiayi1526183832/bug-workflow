@@ -19,6 +19,7 @@ import uvicorn
 from .api.app import build_runtime, create_app
 from .envfile import env_float, env_int, env_str, load_env_files
 from .mcp.server import DEFAULT_MOUNT_PATH
+from .webconsole import console_url, describe_existing, port_open
 
 __all__ = ["build_parser", "main"]
 
@@ -143,6 +144,19 @@ def main(argv: list[str] | None = None) -> int:
         args.host,
         args.port,
     )
+
+    # 端口已被自己的旧实例占住时，直接说清楚去哪看，别让 uvicorn 抛一屏 OSError。
+    if port_open(args.host, args.port):
+        existing = describe_existing(args.host, args.port)
+        target = console_url(args.host, args.port)
+        if existing is None:
+            sys.stderr.write(
+                f"端口 {args.port} 已被别的程序占用（不是 bugfix 服务），换一个 --port 再试。\n"
+            )
+            return 2
+        log.info("已经有一个 bugfix 控制台在 %s 上跑，不再重复启动", target)
+        sys.stdout.write(f"已有服务：{target}\n")
+        return 0
 
     app = create_app(
         runtime,

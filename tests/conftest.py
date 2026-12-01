@@ -40,3 +40,26 @@ def _isolate_bugfix_env():
         for key in [k for k in os.environ if k.startswith("BUGFIX_")]:
             del os.environ[key]
         os.environ.update(saved)
+
+
+@pytest.fixture(autouse=True)
+def _no_autostart_web_console(_isolate_bugfix_env):
+    """测试里不许拉起真的 Web 控制台。
+
+    ``bugfix_create_run`` 会顺手 ``ensure_web_console``——开发机上那是有用行为，
+    在测试里就是「跑一遍用例在后台留一堆 uvicorn 进程、还抢 8080 端口」。
+    显式关掉；要测自动拉起的用例自己 ``monkeypatch.setenv`` 打开。
+
+    显式依赖 ``_isolate_bugfix_env``：它会删掉全部 ``BUGFIX_*``，如果本 fixture
+    先跑，刚设的开关立刻被清掉，等于没关。
+    """
+    os.environ["BUGFIX_AUTOSTART_WEB"] = "0"
+    # 默认要等端口起来（2 秒）；单测不等，假进程更等不到
+    from bugfix import webconsole
+
+    saved_wait = webconsole.DEFAULT_WAIT_SECONDS
+    webconsole.DEFAULT_WAIT_SECONDS = 0.0
+    try:
+        yield
+    finally:
+        webconsole.DEFAULT_WAIT_SECONDS = saved_wait

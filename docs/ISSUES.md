@@ -4878,6 +4878,88 @@ No module named bugfix
   干净环境里实装验证过。
 - Windows 之外的启动路径（`--host 0.0.0.0` + 反向代理）没测。
 
+## ISSUE-CONSOLE-AUTOSTART-1（已修）：建运行之后没人告诉用户「进度去哪看」
+
+**现象**：`bugfix_create_run` 建完运行、引擎开始推进，但**没有任何进程在监听端口**。
+用户想看一眼进度，只能自己另开一个终端敲 `python -m bugfix`——不知道要敲、敲错目录
+（`No module named bugfix`，见 ISSUE-PACKAGING-1）、或者敲了但端口被别人占着，
+都是常见结局。MCP 桥本体是 **stdio 子进程**，按协议就不监听端口，所以这不是
+「忘了起服务」的偶发疏漏，而是设计上缺了这一环。
+
+**修法**（`bugfix/webconsole.py`，新增模块）：
+
+1. `ensure_web_console(runtime, *, host, port, wait_seconds=0.0) -> ConsoleStatus`：
+   - **先 TCP 探活，不靠 pid 文件**。pid 文件会和现实脱节（进程被 `kill -9`、
+     端口被别的程序占了都会让它说谎），而「连不上」就是真没起来。
+   - 探到端口有人听时，再读 `/api/health` 判断**是不是自己的服务**：
+     是自己的就复用并告诉 URL，是别人的就报「端口被别的程序占用」——
+     否则用户会对着一个不是本平台的页面点半天。
+   - 没有服务就用 `sys.executable -m bugfix --host/--port/--db/--definitions/--artifacts`
+     拉起一个，`cwd` 取库文件所在目录（仓库根，`python -m bugfix` 要在那里才 import 得到包）。
+   - **不抛异常**：控制台起不来不该让建运行失败，只把原因放进 `ConsoleStatus.reason`。
+2. 子进程必须**脱离父进程**（Windows `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`，
+   POSIX `start_new_session=True`），否则 MCP 子进程的 stdin 一关，控制台跟着死。
+3. 子进程环境里强制 `BUGFIX_AUTOSTART_WEB=0`——将来若把自动拉起挪进 `main()`，
+   没有这一条就是无限套娃。
+4. 接线点只有一处：`bugfix_create_run` 在 `start_run` 之后调一次，返回体加
+   `"console": {url, started, already_running, pid, log_path, reason}`，
+   agent 才有东西可以告诉用户。
+5. `__main__.py` 加对称守卫：端口上是自己的服务 → 打印 `已有服务：<url>` 并 `return 0`；
+   是别人的程序 → stderr 提示换 `--port` 并 `return 2`。
+
+**测试**：`tests/unit/test_webconsole.py`（14 例，假 socket / 假 Popen，不真起 uvicorn）、
+`tests/unit/test_console_autostart.py`（6 例，含「建运行拉起一次」「起不来不影响建运行」）、
+`tests/unit/test_main_paths.py` 新增 3 例（重复启动 / 端口被占 / 干净端口正常起）。
+
+**变异验证 5 次**：去掉 `ensure_web_console(runtime)` 调用 → 2 红；
+`/api/runs` 退回 store 原始行 → 3 红；`get_run` 不返回 `definition_nodes` → 1 红；
+`loader` 不解析 `title` → 7 红；`main()` 去掉重复端口守卫 → **首次全绿**
+（说明守卫没有用例覆盖，补 3 例后重跑 → 2 红）。
+
+**真机验证**：`bugfix_create_run` → `console.started=True`、`pid` 真实、
+`_smoke/bugfix-web.log` 里 `Application startup complete` + `Uvicorn running on http://127.0.0.1:8145`，
+`GET /api/health` 返回 `{"status":"ok",...}`、`GET /` 返回控制台页面。
+**默认等待 8 秒**（实测子进程要 1.5~3 秒才起监听，2 秒会误报失败）。
+
+**已知未覆盖**：Windows 与 POSIX 的 detachment 分支只跑过 Windows。
+另注：在**临时命令行作业**里起的话，作业结束时整个进程树会被回收——那是宿主
+（job object）的行为，不是本模块的缺陷；真实用法里 MCP server 长期存活，控制台也就一直活着。
+
+## ISSUE-NODE-TITLES-1（已修）：节点名只有英文键，界面上看不出「走到哪一步」
+
+**现象**：Web 控制台把 16 个节点画成 `intake / resolve_device / prepare_repo / …`
+这些键名。键名是给代码和事件日志用的（`nodes.intake.output` 这类表达式就靠它），
+但对「快速看一眼现在跑到哪」这个唯一用途来说，`build_params` 和 `prepare_repo`
+在没有上下文时几乎分不出先后关系。
+
+**修法**——中文名走**读路径**，不落库、不进事件：
+
+1. `NodeDef` 新增 `title: str = ""`（可选字段；不写就是空串，展示层回落键名）。
+   写成非字符串（`title: 123`）在装载阶段就报 `DefinitionError`，不静默转字符串。
+2. `definitions/bug_fix.yaml` 的 16 个节点各写一行 `title:`。
+3. `Runtime.get_run` 附带 `node_titles`（只含有名字的节点）与 `definition_nodes`
+   （**定义里的完整顺序，含还没跑到的**）——界面靠后者给未执行节点占位，
+   只按执行记录画的话看不出「还剩几步」。
+4. `MCP._node_view` 加 `title`；`_run_brief` 加 `current_node_title`（拿着
+   `current_node` 还要再查一次才知道是哪一步，纯属让每个调用方各查一遍）。
+5. `GET /api/runs` 改为返回**加工过的行**：`bug_input_json` 这个原始字符串列
+   pop 掉并解析成 `bug_input`，另补 `node_titles`。改之前列表上永远是
+   「(无 bug 输入)」和英文节点键——**前端不报错**，只是那两个位置一直空着。
+6. 前端：`nodeStrip` 改按 `definition_nodes` 铺流程条（圆形序号/✓/!、中文名、
+   状态中文名、耗时、「第 N 轮」「重试 N」、箭号、`N / 总步数 步完成` 小结），
+   列表行 / 详情头 / 人工横幅统一用中文名。
+
+**为什么放读路径而不是落库**：中文名是展示用的，改了定义就该立刻生效，
+不该要求重跑历史 run 才看到新名字。
+
+**测试**：`tests/unit/test_node_titles.py`（9 例：生产 YAML 16 个 title 全对且都是中文、
+strip、非 str 报错、缺省空串、`get_run` 暴露两张表、`list_definitions` 带 titles、
+MCP 视图回落到空串、改定义不用重跑就生效）、
+`tests/unit/test_console_autostart.py`（3 例锁 `/api/runs` 的形状，含**坏 JSON 不 500**）。
+
+**变异验证**：`loader` 不解析 `title` → 7 红；`get_run` 不返回 `definition_nodes` → 1 红；
+`/api/runs` 退回原始行 → 3 红。
+
 ## 仍未处理（记录在案，未纳入本轮）
 
 无。本轮清单已全部收口。

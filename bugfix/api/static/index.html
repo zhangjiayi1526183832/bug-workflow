@@ -186,25 +186,65 @@
   .meta { font-size: 12px; color: var(--text-dim); display: flex; gap: 16px; flex-wrap: wrap; }
   .meta b { color: var(--text); font-weight: 600; }
 
-  /* 节点进度 */
+  /* 节点进度：一条能看出先后与状态的流程条 */
   .nodes {
-    display: flex; gap: 6px; overflow-x: auto; padding: 10px 16px;
-    border-bottom: 1px solid var(--border);
-    background: var(--panel-2);
+    display: flex; align-items: stretch; gap: 0; overflow-x: auto;
+    padding: 12px 16px; border-bottom: 1px solid var(--border);
+    background: var(--panel-2); scrollbar-width: thin;
   }
   .node {
-    flex: 0 0 auto; font-size: 12px;
-    padding: 4px 9px; border-radius: 6px;
-    border: 1px solid var(--border);
-    background: var(--panel);
-    display: flex; align-items: center; gap: 6px;
+    flex: 0 0 auto; min-width: 96px; max-width: 150px;
+    padding: 6px 9px 6px 7px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--panel);
+    display: flex; align-items: flex-start; gap: 7px;
+    transition: border-color .15s, background .15s;
   }
-  .node .k { color: var(--text-dim); font-size: 11px; }
+  .node .idx {
+    flex: 0 0 auto; width: 17px; height: 17px; border-radius: 50%;
+    font-size: 10px; line-height: 17px; text-align: center;
+    background: var(--panel-2); color: var(--text-dim);
+    border: 1px solid var(--border);
+  }
+  .node .body { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+  .node .nm {
+    font-size: 12.5px; font-weight: 600; line-height: 1.25;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .node .sub {
+    display: flex; gap: 5px; flex-wrap: wrap;
+    font-size: 10.5px; color: var(--text-dim);
+  }
+  .node .st { font-variant-numeric: tabular-nums; }
+  .node .tag {
+    padding: 0 4px; border-radius: 3px;
+    background: var(--panel-2); border: 1px solid var(--border);
+  }
+  .node.ok { border-color: var(--ok); }
+  .node.ok .idx { background: var(--ok); border-color: var(--ok); color: #fff; }
+  .node.ok .st { color: var(--ok); }
+  .node.fail { border-color: var(--err); background: rgba(248,81,73,.07); }
+  .node.fail .idx { background: var(--err); border-color: var(--err); color: #fff; }
+  .node.fail .st { color: var(--err); font-weight: 600; }
   .node.running { border-color: var(--info); box-shadow: 0 0 0 1px var(--info) inset; }
-  .node.ok { border-color: var(--ok); color: var(--ok); }
-  .node.fail { border-color: var(--err); color: var(--err); }
-  .node.skip { opacity: .6; text-decoration: line-through; }
-  .node.wait { border-color: var(--warn); }
+  .node.running .idx { background: var(--info); border-color: var(--info); color: #fff; }
+  .node.running .st { color: var(--info); font-weight: 600; }
+  .node.wait { border-color: var(--warn); background: rgba(210,153,34,.08); }
+  .node.wait .idx { background: var(--warn); border-color: var(--warn); color: #000; }
+  .node.wait .st { color: var(--warn); font-weight: 600; }
+  .node.skip { opacity: .55; }
+  .node.skip .nm { text-decoration: line-through; }
+  /* 节点条上方的进度小标题：16 个节点横着滚，不写「第几步」很难定位 */
+  .nodes-head {
+    display: flex; align-items: baseline; gap: 10px;
+    padding: 8px 16px 0; background: var(--panel-2);
+    border-bottom: 0; font-size: 12px; color: var(--text-dim);
+  }
+  .nodes-head b { color: var(--text); font-weight: 600; }
+  .nodes-head .grow { flex: 1 1 auto; }
+  .node-arrow {
+    flex: 0 0 auto; align-self: center; padding: 0 5px;
+    color: var(--text-dim); font-size: 13px; user-select: none;
+  }
 
   /* 分栏：日志 + 产物 */
   .lower {
@@ -452,7 +492,7 @@ async function refreshRuns() {
 
     item.appendChild(el("div", "sum", bugSummary(run)));
     const l3 = el("div", "line1");
-    l3.appendChild(el("span", "sum", "节点: " + (run.current_node || "-")));
+    l3.appendChild(el("span", "sum", "节点: " + (run.current_node_title || nodeTitle(run, run.current_node))));
     l3.appendChild(el("span", "sum", fmtTime(run.created_at)));
     item.appendChild(l3);
 
@@ -487,7 +527,7 @@ function renderDetail(run) {
   const r1 = el("div", "row1");
   r1.appendChild(el("h2", "mono", run.id));
   r1.appendChild(badge(run.status));
-  if (run.current_node) r1.appendChild(el("span", "meta", "当前节点: " + run.current_node));
+  if (run.current_node) r1.appendChild(el("span", "meta", "当前节点: " + nodeTitle(run, run.current_node)));
   head.appendChild(r1);
 
   const meta = el("div", "meta");
@@ -564,33 +604,123 @@ function renderDetail(run) {
   $("log-count").textContent = S.logEvents.length + " 条";
 }
 
+//: 状态的中文短名。认不出的状态原样显示（宁可露出英文，也别编个假中文）。
+const STATUS_ZH = {
+  PENDING: "待开始",
+  RUNNING: "运行中",
+  WAITING_AGENT: "等 Agent",
+  SUCCEEDED: "完成",
+  FAILED: "失败",
+  SKIPPED: "跳过",
+};
+
+//: 节点中文名。后端从定义里读 title（run.node_titles），拿不到就退回键名。
+function nodeTitle(run, key) {
+  const map = (run && run.node_titles) || {};
+  return map[key] || key || "-";
+}
+
+function nodeStatusZh(status) {
+  return STATUS_ZH[status] || status || "?";
+}
+
+//: 毫秒转「1小时13分」这种能一眼读的写法。
+function fmtDuration(ms) {
+  if (ms === null || ms === undefined || ms < 0) return "";
+  const s = Math.round(ms / 1000);
+  if (s < 60) return s + " 秒";
+  const m = Math.floor(s / 60);
+  if (m < 60) return (s % 60) ? (m + " 分 " + (s % 60) + " 秒") : (m + " 分");
+  const h = Math.floor(m / 60);
+  return (m % 60) ? (h + " 小时 " + (m % 60) + " 分") : (h + " 小时");
+}
+
+//: 取该节点最后一次执行的状态，用来给流程条上色（历史 attempt 不重复占位）。
+function lastByKey(nrs) {
+  const map = new Map();
+  for (const nr of nrs) map.set(nr.node_key, nr);
+  return map;
+}
+
 function nodeStrip(run) {
-  const wrap = el("div", "nodes");
+  const host = el("div", "strip");
   const nrs = run.node_runs || [];
   if (!nrs.length) {
     wrap.appendChild(el("span", "meta", "尚无节点执行记录"));
     return wrap;
   }
-  // 同一 node_key 可能有多轮 iteration / 多次 attempt，按执行顺序全部展示
-  for (const nr of nrs) {
+  // 定义里有完整节点顺序时按定义铺（还没跑到的节点也要占位，才看得出「到哪了」）；
+  // 没有就退回执行记录的顺序。
+  const order = (run.definition_nodes && run.definition_nodes.length)
+    ? run.definition_nodes
+    : [...new Set(nrs.map((nr) => nr.node_key))];
+  const last = lastByKey(nrs);
+  const all = [];
+
+  order.forEach((key, i) => {
+    const nr = last.get(key);
+    const status = nr ? nr.status : "PENDING";
     const cls = "node " + (
-      nr.status === "RUNNING" ? "running" :
-      nr.status === "SUCCEEDED" ? "ok" :
-      nr.status === "FAILED" ? "fail" :
-      nr.status === "SKIPPED" ? "skip" :
-      nr.status === "WAITING_AGENT" ? "wait" : ""
+      status === "RUNNING" ? "running" :
+      status === "SUCCEEDED" ? "ok" :
+      status === "FAILED" ? "fail" :
+      status === "SKIPPED" ? "skip" :
+      status === "WAITING_AGENT" ? "wait" : ""
     );
     const n = el("div", cls);
-    n.appendChild(el("span", "", nr.node_key));
-    const k = el("span", "k", nr.status);
-    n.appendChild(k);
-    if (nr.iteration) n.appendChild(el("span", "k", "r" + nr.iteration));
-    if (nr.attempt) n.appendChild(el("span", "k", "a" + nr.attempt));
-    n.title = nr.node_key + " / " + nr.status +
-      (nr.error && nr.error.message ? ("\n" + nr.error.message) : "");
-    wrap.appendChild(n);
+    n.appendChild(el("span", "idx", status === "SUCCEEDED" ? "✓" : (status === "FAILED" ? "!" : String(i + 1))));
+
+    const body = el("div", "body");
+    body.appendChild(el("span", "nm", nodeTitle(run, key)));
+
+    const sub = el("span", "sub");
+    sub.appendChild(el("span", "st", nodeStatusZh(status)));
+    if (nr && nr.duration_ms !== null && nr.duration_ms !== undefined && nr.duration_ms >= 0) {
+      sub.appendChild(el("span", "st", fmtDuration(nr.duration_ms)));
+    }
+    // 循环 / 重试只在真发生时才显示，否则每个节点都挂个 r1a1 纯噪音
+    if (nr && nr.iteration && nr.iteration > 1) sub.appendChild(el("span", "tag", "第 " + nr.iteration + " 轮"));
+    if (nr && nr.attempt && nr.attempt > 0) sub.appendChild(el("span", "tag", "重试 " + nr.attempt));
+    body.appendChild(sub);
+    n.appendChild(body);
+
+    const tip = [nodeTitle(run, key) + "（" + key + "）", "状态：" + nodeStatusZh(status)];
+    if (nr && nr.started_at) tip.push("开始：" + fmtTime(nr.started_at));
+    if (nr && nr.error && nr.error.message) tip.push("错误：" + nr.error.code + " " + nr.error.message);
+    n.title = tip.join("\n");
+    all.push(n);
+    if (i < order.length - 1) all.push(el("span", "node-arrow", "→"));
+  });
+
+  const wrap = el("div", "nodes");
+  for (const n of all) wrap.appendChild(n);
+
+  // 进度小结：done / 总步数 + 失败数。比在 16 个格子里数颜色快得多。
+  const order2 = order;
+  const done = order2.filter((k) => {
+    const nr = last.get(k);
+    return nr && nr.status === "SUCCEEDED";
+  }).length;
+  const bad = order2.filter((k) => {
+    const nr = last.get(k);
+    return nr && nr.status === "FAILED";
+  }).length;
+
+  const head = el("div", "nodes-head");
+  const b = el("span");
+  b.appendChild(el("b", "", String(done)));
+  b.appendChild(document.createTextNode(" / " + order2.length + " 步完成"));
+  head.appendChild(b);
+  if (bad) {
+    const e2 = el("span", "", "· " + bad + " 步失败");
+    e2.style.color = "var(--err)";
+    head.appendChild(e2);
   }
-  return wrap;
+  head.appendChild(el("span", "grow", ""));
+  head.appendChild(el("span", "", "步骤名可悬停看耗时与错误"));
+  host.appendChild(head);
+  host.appendChild(wrap);
+  return host;
 }
 
 function artifactRow(run, a) {
@@ -656,7 +786,7 @@ async function pullLogs(run) {
 
 function humanBanner(run) {
   const b = el("div", "human-banner");
-  const msg = el("span", "msg", "该运行正在等待人工介入（" + (run.current_node || "-") + "）。");
+  const msg = el("span", "msg", "该运行正在等待人工介入（" + nodeTitle(run, run.current_node) + "）。");
   b.appendChild(msg);
 
   const reason = document.createElement("input");
@@ -765,6 +895,10 @@ $("btn-cancel").addEventListener("click", () => {
 
 function selectRun(runId) {
   if (S.selectedId === runId) return;
+  // 写进地址栏：刷新还在这个 run 上，也能把链接直接发给别人
+  if (location.hash.slice(1) !== runId) {
+    history.replaceState(null, "", "#" + runId);
+  }
   S.selectedId = runId;
   S.logsSince = 0;
   S.logEvents = [];
@@ -876,6 +1010,18 @@ document.addEventListener("visibilitychange", () => {
     startPolling();
   }
 });
+
+// 地址栏里带 #run_xxx 就直接打开那个运行（刷新/分享都能回到同一处）
+window.addEventListener("hashchange", () => {
+  const id = location.hash.slice(1);
+  if (id && id !== S.selectedId) selectRun(id);
+});
+
+const _bootId = location.hash.slice(1);
+if (_bootId) {
+  // 先 selectRun 再 tick，避免首帧闪一下空态
+  S.selectedId = _bootId;
+}
 
 tick(true).catch(() => {});
 startPolling();

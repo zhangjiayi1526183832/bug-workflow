@@ -74,6 +74,10 @@ def _parse_node(key: str, raw: dict[str, Any]) -> NodeDef:
     if isinstance(input_from, str) and not input_from.strip():
         raise DefinitionError(f"节点 {key!r} 的 input_from 是空串；要么不写，要么写键名")
 
+    title = raw.get("title")
+    if title is not None and not isinstance(title, str):
+        raise DefinitionError(f"节点 {key!r} 的 title 必须是字符串（给人看的中文名）")
+
     return NodeDef(
         key=key,
         type=ntype,  # type: ignore[arg-type]
@@ -90,6 +94,7 @@ def _parse_node(key: str, raw: dict[str, Any]) -> NodeDef:
         on_exhausted=on_ex,
         instructions=str(raw.get("instructions") or ""),
         input_from=input_from.strip() if isinstance(input_from, str) else None,
+        title=str(title).strip() if isinstance(title, str) else "",
     )
 
 

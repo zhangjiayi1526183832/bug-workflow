@@ -35,6 +35,7 @@ from ..contracts import RunStatus
 from ..db.store import InvalidTransition, StoreError
 from ..engine.engine import EngineError, RunOutcome
 from ..runtime import InputValidationError, RuntimeError_
+from ..webconsole import ensure_web_console
 
 __all__ = [
     "ACTION_MAP",
@@ -159,25 +160,31 @@ def _require_run(runtime: RuntimeLike, run_id: str) -> dict[str, Any]:
     return run
 
 
-def _run_brief(run: dict[str, Any]) -> dict[str, Any]:
+def _run_brief(run: dict[str, Any], titles: dict[str, str] | None = None) -> dict[str, Any]:
     """run 的摘要字段，用于 list / pause / cancel 的返回体。"""
+    key = run.get("current_node")
     return {
         "run_id": run["id"],
         "def_id": run.get("def_id"),
         "def_version": run.get("def_version"),
         "status": run.get("status"),
-        "current_node": run.get("current_node"),
+        "current_node": key,
+        # 当前节点的中文名，顺手给出来 —— 调用方拿到 current_node 还得再查一次
+        # 才知道它是哪一步，这条信息本来就是展示用的，没理由让每个调用方各查一遍。
+        "current_node_title": (titles or {}).get(key or "", ""),
         "created_at": run.get("created_at"),
         "started_at": run.get("started_at"),
         "ended_at": run.get("ended_at"),
     }
 
 
-def _node_view(node_run: dict[str, Any]) -> dict[str, Any]:
+def _node_view(node_run: dict[str, Any], titles: dict[str, str] | None = None) -> dict[str, Any]:
     """node_run 行 → 对外的节点视图（SQLite 行里有 input_json 等原始列，剔掉）。"""
+    key = node_run.get("node_key")
     return {
         "node_run_id": node_run.get("id"),
-        "node_key": node_run.get("node_key"),
+        "node_key": key,
+        "title": (titles or {}).get(key or "", ""),
         "iteration": node_run.get("iteration"),
         "attempt": node_run.get("attempt"),
         "status": node_run.get("status"),
@@ -262,6 +269,10 @@ def bugfix_create_run(
     except Exception as exc:  # noqa: BLE001
         raise _translate(exc) from exc
 
+    # 顺手把 Web 控制台拉起来：MCP 桥是 stdio 子进程、不监听端口，
+    # 用户没有别的入口看进度。失败不影响建运行，只体现在 console.reason。
+    console = ensure_web_console(runtime)
+
     return {
         "run_id": run["id"],
         "status": outcome.status,
@@ -269,6 +280,7 @@ def bugfix_create_run(
         "def_id": run.get("def_id"),
         "def_version": run.get("def_version"),
         "outcome": _outcome(outcome),
+        "console": console.as_dict(),
     }
 
 
@@ -290,7 +302,7 @@ def bugfix_get_run(runtime: RuntimeLike, run_id: str) -> dict[str, Any]:
         "status": run.get("status"),
         "current_node": run.get("current_node"),
         "loop_state": run.get("loop_state") or {},
-        "nodes": [_node_view(n) for n in run.get("node_runs") or []],
+        "nodes": [_node_view(n, run.get("node_titles")) for n in run.get("node_runs") or []],
         "artifacts": run.get("artifacts") or [],
         "bug_input": run.get("bug_input") or {},
         "context": run.get("context") or {},
@@ -435,7 +447,14 @@ def bugfix_list_runs(
         rows = runtime.store.list_runs(status=st, limit=limit)
     except Exception as exc:  # noqa: BLE001
         raise _translate(exc) from exc
-    return {"runs": [_run_brief(r) for r in rows], "count": len(rows)}
+    titles_of = getattr(runtime, "_node_titles", None)
+    return {
+        "runs": [
+            _run_brief(r, titles_of(r.get("def_id")) if callable(titles_of) else {})
+            for r in rows
+        ],
+        "count": len(rows),
+    }
 
 
 # --------------------------------------------------------------------------

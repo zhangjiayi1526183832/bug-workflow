@@ -65,3 +65,41 @@ def test_env_value_is_still_honoured(elsewhere, monkeypatch):
     args = main_mod.build_parser().parse_args([])
     # 相对路径仍归到仓库根：规则是「相对就当仓库根」，不是「只有默认值才管」
     assert Path(args.db) == REPO_ROOT / "from-env.db"
+
+
+# ------------------------------------------------------------------ 重复启动
+
+
+def test_second_start_on_the_same_port_points_at_the_running_console(elsewhere, monkeypatch):
+    """端口上已经是自己的服务：别让 uvicorn 抛一屏 OSError，直接说「去哪看」。
+
+    这条守卫在 ``main()`` 里，而 ``main()`` 会真的 ``uvicorn.run``——所以把
+    「起来了吗」和「跑起来」都换掉，只留决策逻辑。
+    """
+    monkeypatch.setattr(main_mod, "port_open", lambda *a, **k: True)
+    monkeypatch.setattr(main_mod, "describe_existing", lambda *a, **k: {"status": "ok"})
+    called: list[int] = []
+    monkeypatch.setattr(main_mod.uvicorn, "run", lambda *a, **k: called.append(1))
+
+    assert main_mod.main(["--port", "8099"]) == 0
+    assert called == [], "已经有一个在跑时不该再起一个"
+
+
+def test_start_refuses_a_port_taken_by_another_program(elsewhere, monkeypatch):
+    """端口被别的程序占住：说清楚并给非零退出码，不要静默换个端口。"""
+    monkeypatch.setattr(main_mod, "port_open", lambda *a, **k: True)
+    monkeypatch.setattr(main_mod, "describe_existing", lambda *a, **k: None)
+    called: list[int] = []
+    monkeypatch.setattr(main_mod.uvicorn, "run", lambda *a, **k: called.append(1))
+
+    assert main_mod.main(["--port", "8099"]) == 2
+    assert called == []
+
+
+def test_clean_port_starts_normally(elsewhere, monkeypatch):
+    monkeypatch.setattr(main_mod, "port_open", lambda *a, **k: False)
+    called: list[int] = []
+    monkeypatch.setattr(main_mod.uvicorn, "run", lambda *a, **k: called.append(1))
+
+    assert main_mod.main(["--port", "8099"]) == 0
+    assert called == [1]

@@ -345,6 +345,11 @@ class NodeDef:
     #: 用声明式字段而不是在引擎里判断 ``capability == "intake.normalize"``：
     #: 引擎不该知道具体能力的名字，否则换个归一能力就要改引擎。
     input_from: str | None = None
+    #: 给人看的中文名（Web UI / 报告用）。
+    #:
+    #: 空串表示没起名，展示时回落到 ``key``。定义文件里写不出中文名不影响执行，
+    #: 只是界面又变回英文键名 —— 所以这是可选字段，不是必填。
+    title: str = ""
 
 
 @dataclass
