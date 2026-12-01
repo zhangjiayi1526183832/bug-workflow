@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import json
+import posixpath
 import shlex
 from typing import Any
 
@@ -29,6 +30,7 @@ from ..contracts import (
     CapabilityResult,
     EvidenceType,
 )
+from ..envfile import env_int
 from ._exec import ExecResult, ShellRunner
 from .registry import BaseCapability, register
 
@@ -48,6 +50,305 @@ DEFAULT_TIMEOUT_SEC = 3600
 _ARTIFACT_MARK = "@@ART@@"
 
 
+#: 平台戳文件名。放在 ``<build 目录>/.bugfix-platform``，记录「这份缓存是给哪个
+# 平台编的」。
+#:
+#: 为什么需要它：pica8 的 ``build/`` 是跨平台共用目录（``build/sdk``、
+#: ``build/linux``、``build/arm`` 都在里面），而生成的 ``.d`` 依赖里写着
+#: sysroot 的绝对路径。s3410 用 buildroot 的
+#: ``/opt/host/arm-buildroot-linux-gnueabi/sysroot``，s5860 用 debian 的
+#: ``arm-linux-gnueabi-``；换平台后 ``make`` 会去找上一份 sysroot 里的头文件，
+#: 报 ``No rule to make target '.../stdc-predef.h'``。真机实测（ISSUE-BUILD-STALE-CACHE-1）。
+#:
+#: 为什么由 build 能力自己管、而不是让 prepare_repo 清：只有 build 拿到
+#: ``command``/``artifact_globs`` 才认得出平台；prepare_repo 那一层看到的是
+#: 「同一个 worktree」，无从判断这次要编什么。
+_PLATFORM_STAMP_NAME = ".bugfix-platform"
+
+#: 缓存目录里「跨平台共用、换平台必须清」的子目录。只清这几个，不清整个
+#: ``build/``：``installer``/``rootfs.tar.gz`` 与平台无关，清掉等于让下一次
+#: 编译白跑几十分钟。
+_PLATFORM_CACHE_DIRS = ("sdk", "arm", "linux", "s3410", "s5860", "s5810", "s3270")
+
+
+def _platform_signature(commands: list[str], globs: list[str]) -> str:
+    """从构建命令行与产物 glob 推出「缓存归属」标识。
+
+    取整个命令串的哈希而不是解析出平台名：``build.sh s5860`` 里有平台名，
+    ``--driver n3132`` 这种形态没有；解析就必然漏，而哈希对两种都成立。
+    命令变了就认为缓存归属变了——保守方向是「多清一次」，代价是重编，
+    而漏清一次就是编到一半报找不到头文件。
+    """
+    import hashlib
+
+    basis = "\n".join(commands) + "\n---\n" + "\n".join(globs)
+    return hashlib.sha256(basis.encode("utf-8")).hexdigest()[:16]
+
+
+def _read_stamp(runner: ShellRunner, build_dir: str, timeout: int) -> str:
+    """读平台戳；不存在或读不到返回空串（= 上次没记，无从判断）。"""
+    marker = "@@STAMP@@"
+    script = (
+        f'if [ -f {shlex.quote(posixpath.join(build_dir, _PLATFORM_STAMP_NAME))} ]; then '
+        f'printf "{marker}%s\\n" "$(cat '
+        f'{shlex.quote(posixpath.join(build_dir, _PLATFORM_STAMP_NAME))} 2>/dev/null)"; fi'
+    )
+    try:
+        r = runner.run(script, timeout=timeout, workdir=build_dir)
+    except FileNotFoundError:
+        return ""
+    for line in r.stdout.splitlines():
+        if line.startswith(marker):
+            return line[len(marker):].strip()
+    return ""
+
+
+def _prepare_platform_cache(
+    ctx: CapabilityContext,
+    runner: ShellRunner,
+    workdir: str | None,
+    commands: list[str],
+    globs: list[str],
+    *,
+    timeout: int,
+    policy: str = "auto",
+) -> dict[str, Any]:
+    """换平台时清掉跨平台共用的缓子目录，并写入新戳。
+
+    ``policy``：
+      - ``"auto"``（默认）：戳存在且与本次签名不同才清；戳不存在视为「不知道」，
+        不清，但要记一条警告——首次在新 worktree 编译时戳本来就没有，
+        这时候清纯属浪费；而如果缓存确实来自别的平台，make 会自己报错，
+        报错信息里有 ``/opt/host/...sysroot`` 字样，能被 ``_classify_failure``
+        认出来（见下）。
+      - ``"always"``：无条件清（人明确知道缓存脏了）。
+      - ``"never"``：从不清（有共享缓存、确认同平台复用）。
+
+    返回 ``{"platform_cleared": [...], "platform_stamp": str, "platform_policy": str}``。
+    """
+    result: dict[str, Any] = {
+        "platform_cleared": [],
+        "platform_stamp": "",
+        "platform_policy": policy,
+    }
+    if not workdir or not commands:
+        return result
+
+    build_dir = posixpath.join(str(workdir), "build")
+    signature = _platform_signature(commands, globs)
+    result["platform_stamp"] = signature
+
+    if policy == "never":
+        return result
+
+    old = _read_stamp(runner, build_dir, timeout)
+    if policy != "always" and old == signature:
+        # 同一平台重跑：缓存是好的，清了等于白跑几十分钟。
+        return result
+
+    stamp_path = posixpath.join(build_dir, _PLATFORM_STAMP_NAME)
+    write_stamp = (
+        f"mkdir -p {shlex.quote(build_dir)} && "
+        f"printf '%s\\n' {shlex.quote(signature)} > {shlex.quote(stamp_path)}"
+    )
+
+    if policy != "always" and not old:
+        # 没有戳 = 不知道缓存是谁留下的。首次在新 worktree 编译时戳本来就没有，
+        # 这时候清缓存纯属浪费；若缓存真来自别的平台，make 会报出带 sysroot
+        # 的错，那时按 _looks_like_stale_cache 处理。这里只补写戳供下一次判断。
+        try:
+            runner.run(write_stamp, timeout=timeout, workdir=workdir)
+        except FileNotFoundError:
+            return result
+        ctx.log_info(
+            f"[build] 无历史平台戳，记录本次归属 {signature}（首次编译不清缓存）"
+        )
+        return result
+
+    targets = [posixpath.join(build_dir, name) for name in _PLATFORM_CACHE_DIRS]
+    quoted = " ".join(shlex.quote(t) for t in targets)
+    # 每个真正被删掉的目录回一行 ``@@CLEARED@@ <路径>``。
+    # 不这么做就只能按 _PLATFORM_CACHE_DIRS 整份上报「已清理」，
+    # 而实际上可能一个都不存在 —— 报告说清了、其实没清，比不报更糟。
+    script = (
+        f"mkdir -p {shlex.quote(build_dir)} && "
+        f"for d in {quoted}; do "
+        f"if [ -e \"$d\" ]; then rm -rf \"$d\" && echo @@CLEARED@@ \"$d\"; fi; "
+        f"done; "
+        f"printf '%s\\n' {shlex.quote(signature)} > {shlex.quote(stamp_path)}; "
+        f"echo @@DONE@@"
+    )
+    try:
+        r = runner.run(script, timeout=timeout, workdir=workdir)
+    except FileNotFoundError:
+        return result
+
+    if not r.ok:
+        ctx.log_warn(
+            f"[build] 跨平台缓存清理失败 exit={r.exit_code}: {r.tail(300)}"
+            "（继续编译，可能在阶段中途报头文件缺失）"
+        )
+        return result
+
+    cleared: list[str] = []
+    for line in (r.stdout or "").splitlines():
+        line = line.strip()
+        if line.startswith("@@CLEARED@@"):
+            name = posixpath.basename(line[len("@@CLEARED@@"):].strip())
+            if name:
+                cleared.append(name)
+    result["platform_cleared"] = cleared
+
+    if cleared:
+        listed = ", ".join(cleared)
+        if old:
+            ctx.log_info(
+                f"[build] 平台变更（{old} -> {signature}），已清理跨平台缓存: {listed}"
+            )
+        else:
+            # policy=always 且没有历史戳：确实清了，不能沿用「首次编译不清缓存」
+            # 那句文案 —— 它会让人以为清理没生效，进而手工再清一遍。
+            ctx.log_info(
+                f"[build] 无历史平台戳，按 platform_cache=always 强制清理: {listed}"
+                f"；本次归属 {signature}"
+            )
+    elif old:
+        ctx.log_info(
+            f"[build] 平台变更（{old} -> {signature}），但跨平台缓存目录都不存在，"
+            "无需清理"
+        )
+    else:
+        ctx.log_info(
+            f"[build] 无历史平台戳，记录本次归属 {signature}（无可清理的缓存）"
+        )
+    return result
+
+#: 残留缓存的特征：make 去找上一份 sysroot 里的文件。
+#: 真机原始报错（s5860，缓存来自 s3410）：
+#:   make[2]: *** No rule to make target
+#:   '/opt/host/arm-buildroot-linux-gnueabi/sysroot/usr/include/stdc-predef.h'
+#: 关键词取 ``sysroot`` 与 ``No rule to make target`` 同时出现——
+#: 单看前者会误伤正常的交叉编译输出，单看后者会漏掉别的缺文件场景。
+_STALE_CACHE_HINT = "No rule to make target"
+_STALE_CACHE_MARK = "sysroot"
+
+
+def _looks_like_stale_cache(text: str) -> bool:
+    """日志是否像「缓存来自别的平台」。只用于改进错误文案，不改变成败判定。"""
+    return _STALE_CACHE_HINT in text and _STALE_CACHE_MARK in text
+
+
+#: 悬空 autotools 宏的特征。真机原始报错（ISSUE-WORKTREE-SYMLINK-1）：
+#:   aclocal: error: aclocal: file 'm4macros/lt~obsolete.m4' does not exist
+#:   autoreconf: aclocal failed with exit status: 1
+#:   ERROR: Failed in building XORPLUS
+#: 两个关键词同时出现才算：单看 ``aclocal`` 会误伤正常的 autoreconf 输出，
+#: 单看 ``does not exist`` 会把任何缺文件都算进来。
+_DANGLING_MACRO_HINTS = ("aclocal failed", "does not exist")
+
+
+def _looks_like_dangling_macro(text: str) -> bool:
+    """日志是否像「autotools 宏目录里的软链断了」。只影响错误码与文案。"""
+    low = text.lower()
+    return all(h in low for h in _DANGLING_MACRO_HINTS)
+
+
+#: autotools 宏目录名。上一个镜像跑 ``autoreconf`` 时 ``libtoolize`` 会把
+#: ``/opt/host/share/aclocal/*.m4`` 链进这些目录；换镜像后 ``/opt/host`` 不存在，
+#: 链接就悬空了，``aclocal`` 报 ``file 'lt~obsolete.m4' does not exist``
+#: （ISSUE-WORKTREE-SYMLINK-1）。
+#:
+#: 只扫这几类目录，不做全仓 ``find -xtype l``：本 worktree 上后者有 46512 条，
+#: 绝大多数是 ``pica/etc/.../data-models/*.yang`` 这类正常的模板链，全删会砸掉
+#: 别的东西。判据也不止「链接断了」，而是「链接断了 **且** 目标写的是绝对路径」——
+#: 相对路径的断开往往说明 checkout 不完整，那该报错而不是悄悄清理。
+_AUTOTOOLS_MACRO_DIRS = ("m4macros", "m4")
+_SYMLINK_MARK = "@@DANGLING@@"
+#: ``xorp`` 的 m4 目录在 git 里是 untracked（主仓库有 5 个 m4 文件，worktree 里
+#: 整个目录都不存在），而 ``xorp/configure.ac`` 是 ``AC_CONFIG_MACRO_DIR([m4])``。
+#: 目录不存在时 aclocal 直接失败，补一个空目录就够——宏由 build.sh 自己的
+#: ``autoreconf`` 生成。
+_XORP_M4_REL = "xorp/m4"
+
+#: 扫悬空软链的 shell 片段。用 ``.format`` 而不是 f-string 拼：这段里既有 shell 的
+#: ``$d``/``$f``，又有 ``%s`` 和单引号，f-string 混起来极易把引号配错
+#: （第一次就是这么坏的，语法检查当场报 "''(' was never closed"）。
+_DANGLING_LINK_SCRIPT = (
+    "for d in {dirs}; do "
+    '[ -d "$d" ] || continue; '
+    'for f in "$d"/* "$d"/.[!.]*; do '
+    '[ -L "$f" ] || continue; '
+    '[ -e "$f" ] && continue; '
+    'tgt=$(readlink "$f" 2>/dev/null); '
+    'case "$tgt" in '
+    '/*) rm -f "$f" && echo "{mark} $f -> $tgt" ;; '
+    "esac; "
+    "done; "
+    "done; "
+    "echo @@DONE@@"
+)
+
+
+def _clean_dangling_macro_links(
+    ctx: CapabilityContext, runner: ShellRunner, workdir: str, *, timeout: int
+) -> dict[str, Any]:
+    """清掉源码树里指向别处绝对路径的悬空 autotools 软链。
+
+    为什么必须在编译前做：这类链接被 ``.gitignore`` 的 ``*.m4``/``m4/`` 覆盖，
+    ``git worktree add`` 不会带过来、``git clean`` 才有，于是「同一个 worktree
+    换镜像重编」必然踩。而它炸的位置是 xorplus 阶段（编译开始几分钟后），
+    报错是三行 ``aclocal`` 信息，看不出跟镜像有关。
+
+    返回 ``{"symlink_cleaned": [...], "symlink_note": str}``。失败只记警告，
+    不中断编译——有些平台压根没有这些目录。
+    """
+    result: dict[str, Any] = {"symlink_cleaned": [], "symlink_note": ""}
+    if not workdir:
+        return result
+
+    root = shlex.quote(str(workdir))
+    dirs = " ".join(
+        f"{root}/rootfs/package/*/{name}" for name in _AUTOTOOLS_MACRO_DIRS
+    )
+    dirs = f"{dirs} {root}/{shlex.quote(_XORP_M4_REL)}"
+    script = _DANGLING_LINK_SCRIPT.format(dirs=dirs, mark=_SYMLINK_MARK)
+    try:
+        r = runner.run(script, timeout=timeout, workdir=workdir)
+    except FileNotFoundError:
+        return result
+    if not r.ok:
+        ctx.log_warn(
+            f"[build] 悬空软链检查失败 exit={r.exit_code}: {r.tail(300)}"
+            "（继续编译，可能在 autoreconf 阶段报宏文件缺失）"
+        )
+        return result
+
+    removed: list[str] = []
+    for line in (r.stdout or "").splitlines():
+        line = line.strip()
+        if line.startswith(_SYMLINK_MARK):
+            removed.append(line[len(_SYMLINK_MARK):].strip())
+    result["symlink_cleaned"] = removed
+    if removed:
+        shown = "; ".join(removed[:4])
+        more = f" 等 {len(removed)} 处" if len(removed) > 4 else ""
+        ctx.log_info(
+            f"[build] 清掉 {len(removed)} 个指向别处绝对路径的悬空软链: {shown}{more}"
+        )
+        result["symlink_note"] = f"清理 {len(removed)} 个悬空软链"
+
+    # xorp 的宏目录在 worktree 里根本不存在，补一个空目录即可（幂等）。
+    ensure = f"mkdir -p {root}/{shlex.quote(_XORP_M4_REL)} && echo @@DONE@@"
+    try:
+        r2 = runner.run(ensure, timeout=min(timeout, 60), workdir=workdir)
+    except FileNotFoundError:
+        return result
+    if not r2.ok:
+        # 目录建不出来通常说明 workdir 本身有问题，编译马上会报更有用的错。
+        return result
+    return result
+
+
 class _NoTarget(RuntimeError):
     """既没有注入 runner，也没有 target——无法执行外部命令。"""
 
@@ -65,12 +366,15 @@ def _resolve_runner(
     return ShellRunner(target, default_timeout=default_timeout)
 
 
-def _resolve_timeout(params: dict[str, Any], default: int = DEFAULT_TIMEOUT_SEC) -> int:
+def _resolve_timeout(params: dict[str, Any], default: int | None = None) -> int:
     """timeout 必须显式给到每条外部命令（TEAM_SPEC §3 规则 6）。
 
     设计 §8.2 的字段名是 timeout_sec；新数据要整型，这里同时容忍 "1800" 这类字符串
     （YAML 模板插值后可能变成字符串）。
     """
+    if default is None:
+        # 真编译首次可能 3-4 小时，默认值来自 BUGFIX_BUILD_TIMEOUT_SEC
+        default = env_int("BUGFIX_BUILD_TIMEOUT_SEC", DEFAULT_TIMEOUT_SEC)
     raw = params.get("timeout_sec")
     if raw in (None, ""):
         return default
@@ -184,6 +488,22 @@ class BuildRunCapability(BaseCapability):
                 "NO_TARGET", "没有可用执行目标（既无 __runner__ 也无 target）", retryable=False
             )
 
+        # 跨平台缓存：build/ 是共用的，换平台后残留的 .d 会让 make 去找
+        # 上一份 sysroot（ISSUE-BUILD-STALE-CACHE-1）。必须在执行前处理，
+        # 不能等到失败再补救——那时已经白跑了几十分钟。
+        global_globs = _as_glob_list(params.get("artifact_globs"))
+        cache_info = _prepare_platform_cache(
+            ctx, runner, str(workdir) if workdir else None, commands, global_globs,
+            timeout=min(timeout, 600),
+            policy=str(params.get("platform_cache") or "auto"),
+        )
+
+        # 源码树里的悬空 autotools 软链（ISSUE-WORKTREE-SYMLINK-1）：与缓存是
+        # 两码事——清 ``build/`` 救不了它，它炸在 xorplus 的 autoreconf 上。
+        link_info = _clean_dangling_macro_links(
+            ctx, runner, str(workdir) if workdir else "", timeout=min(timeout, 300)
+        )
+
         results: list[ExecResult] = []
         status = "success"
         # 构建的真实退出码。成功时是 0，不能留 None：
@@ -255,18 +575,43 @@ class BuildRunCapability(BaseCapability):
             "stdout_tail": results[-1].tail(2000) if results else "",
             "workdir": str(workdir) if workdir else None,
             "command": commands,
+            **cache_info,
+            **link_info,
         }
 
         if status != "success":
             # §1.10：编译失败可重试（环境抖动居多）。
             code = "BUILD_TIMEOUT" if status == "timeout" else "BUILD_FAILED"
+            tail = results[-1].tail(3000) if results else "<无输出>"
+            hint = ""
+            if status != "timeout" and _looks_like_stale_cache(tail):
+                # 这一条几乎总是「换了平台但 build/ 里还是上一个平台的产物」。
+                # 不自动重试（重试同一条件还会失败），要人确认后带
+                # platform_cache=always 重跑。
+                code = "BUILD_STALE_CACHE"
+                hint = (
+                    "；日志里出现 sysroot 路径找不到，通常是 build/ 里残留了"
+                    "另一个平台的构建缓存。确认后带 platform_cache=always 重跑，"
+                    "或手工清掉 build/sdk、build/arm、build/linux"
+                )
+            elif status != "timeout" and _looks_like_dangling_macro(tail):
+                # 清 ``build/`` 救不了：问题在**源码树**里（ISSUE-WORKTREE-SYMLINK-1）。
+                # 本方法在编译前已经清过一轮，还报这个说明链接是在编译过程中
+                # 由 autoreconf/libtoolize 新造出来的，或路径不在扫描范围内。
+                code = "BUILD_DANGLING_MACROS"
+                hint = (
+                    "；aclocal 报宏文件不存在，通常是源码树里残留了上一个镜像的"
+                    "悬空软链（指向 /opt/host/... 之类不存在的绝对路径）。"
+                    "查 rootfs/package/*/m4macros 与 xorp/m4 下的链接目标，"
+                    "删掉断链后重跑"
+                )
             # 注意：outputs 里已经带 "exit_code"，这里不能再显式传 exit_code=，
             # 否则 failure() 会收到重复关键字参数而抛 TypeError。
             return CapabilityResult.failure(
                 code,
                 f"构建{'超时' if status == 'timeout' else '失败'}"
-                f"（exit={build_exit}）：{results[-1].tail(3000) if results else '<无输出>'}",
-                retryable=True,
+                f"（exit={build_exit}）：{tail}{hint}",
+                retryable=(code not in ("BUILD_STALE_CACHE", "BUILD_DANGLING_MACROS")),
                 **outputs,
             )
 

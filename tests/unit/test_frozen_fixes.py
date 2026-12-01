@@ -32,6 +32,8 @@ def runtime(tmp_path: Path) -> Runtime:
         str(tmp_path / "rt.db"),
         str(Path(__file__).resolve().parents[2] / "definitions"),
         str(tmp_path / "artifacts"),
+        # 不读本地覆盖：用例不该随开发机的 targets.local.yaml 改变行为
+        targets_overlay={},
     )
     yield rt
     rt.close()

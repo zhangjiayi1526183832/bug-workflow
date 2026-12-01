@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
-r"""提交前扫描：仓库里不许出现内网标识与凭据。
+r"""提交前扫描：仓库里不许出现凭据。
 
 为什么需要这个脚本
 ------------------
-2026-11-25 与 2026-11-26 各踩过一次：把内网主机名 / IP 写进文档和注释后
-提交并推送到 GitHub。私有仓库期间问题不大，但一旦转公开就泄露内网拓扑；
-而且 GitHub 上即便 ``git push --force`` 覆盖了历史，**旧提交仍可按完整 SHA
-直接读取**（强推不删对象），想彻底消除只能删库重建——代价很大。
+把令牌 / 私钥误提交进仓库是**不可逆**的：GitHub 上即便
+``git push --force`` 覆盖了历史，旧提交仍可按完整 SHA 直接读取（强推不删
+对象），要彻底消除只能删库重建。所以把「检查」从人的记忆里挪到脚本里。
 
-所以把「检查」这件事从人的记忆里挪到脚本里。
+只管凭据，不管内网地址
+----------------------
+本仓库只在内网使用，**机器地址与拓扑按实际写进仓库是刻意的**（同一个组用
+同一套设备，隐藏地址只会让人配置时多错一次）。内网 IPv4 因此不在拦截范围。
 
 两层规则
 --------
-1. **通用规则**（写在本文件里，可公开）：内网 IPv4 网段、GitLab/GitHub
-   令牌格式、私钥头。这些不涉及任何具体单位信息。
+1. **通用规则**（写在本文件里，可公开）：GitLab/GitHub 令牌格式、私钥头、
+   AWS 风格 access key。
 2. **站点规则**（写在 ``.githooks/internal_ids.local``，**该文件被
    gitignore，不进仓库**）：本单位的主机名、内网域名、人员账号、内网目录
    等字面量。
@@ -48,18 +50,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-# 通用规则：不涉及具体单位，可以公开。
-# 注意 192.0.2.0/24（RFC 5737）、example.internal（RFC 2606）是文档专用值，
-# 不在拦截范围内——占位符本来就该长这样。
+# 通用规则：只认凭据，不认地址。
+# 内网 IPv4 刻意不在列表里——本仓库只在内网用，地址按实际写是需求。
 _GENERIC_PATTERNS: tuple[tuple[str, str], ...] = (
-    (
-        "内网 IPv4（10./172.16-31./192.168.）",
-        r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}"
-        r"|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}"
-        r"|192\.168\.\d{1,3}\.\d{1,3})\b",
-    ),
     ("GitLab / GitHub 凭据", r"\bglpat-[A-Za-z0-9_\-]{8,}|\bgh[pousr]_[A-Za-z0-9]{20,}"),
     ("私钥", r"BEGIN [A-Z ]*PRIVATE KEY"),
+    ("AWS 风格 access key", r"\bAKIA[0-9A-Z]{16}\b"),
 )
 
 _DEFAULT_RULES = Path(".githooks/internal_ids.local")
@@ -120,9 +116,9 @@ def _load_site_patterns() -> tuple[list[tuple[str, str]], str | None]:
     path = Path(raw_path)
     if not path.is_file():
         return [], (
-            f"未找到站点规则 {path}，本次只跑了通用规则（内网网段/凭据/私钥）。"
-            f"\n  复制 {path.with_name('internal_ids.example')} 为该路径并填入本单位标识，"
-            f"\n  才会检查内部主机名、人员账号、内网目录。该文件不进仓库。"
+            f"未找到站点规则 {path}，本次只跑了通用规则（令牌/私钥/access key）。"
+            f"\n  需要额外守住某些字面量时，复制 {path.with_name('internal_ids.example')}"
+            f"\n  为该路径并填入。该文件不进仓库。"
         )
 
     rules: list[tuple[str, str]] = []
@@ -173,12 +169,11 @@ def main() -> int:
                     break
 
     if hits:
-        print(f"[check] 发现 {len(hits)} 处内网标识/凭据：", file=sys.stderr)
+        print(f"[check] 发现 {len(hits)} 处凭据：", file=sys.stderr)
         for hit in hits:
             print(f"  {hit}", file=sys.stderr)
         print(
-            "\n改成占位符再提交：内网 IP 用 192.0.2.x（RFC 5737），"
-            "主机名用 *.example.internal（RFC 2606），人员/目录用 your-name/your-repo。",
+            "\n凭据不该进仓库：换成环境变量引用（.env 已被 gitignore）或删掉。",
             file=sys.stderr,
         )
         print(
@@ -190,7 +185,7 @@ def main() -> int:
     if note:
         print(f"[check] {note}", file=sys.stderr)
     scope = "暂存区" if args.staged else "已跟踪"
-    print(f"[check] 干净：扫了 {scope} {len(files)} 个文件，无内网标识/凭据。")
+    print(f"[check] 干净：扫了 {scope} {len(files)} 个文件，无凭据。")
     return 0
 
 

@@ -34,9 +34,11 @@ from ..contracts import (
     EvidenceRef,
     EvidenceType,
 )
+from ..envfile import env_int
 from ._exec import ExecError, ExecResult
 from .net import (
     failure_result,
+    infra_failure_kind,
     looks_like_infra_failure,
     resolve_runner,
     resolve_timeout,
@@ -209,7 +211,9 @@ class ReproRunCap(BaseCapability):
 
     def run(self, ctx: CapabilityContext, params: dict[str, Any]) -> CapabilityResult:
         try:
-            default_timeout = resolve_timeout(params, DEFAULT_REPRO_TIMEOUT_SEC)
+            default_timeout = resolve_timeout(
+                params, env_int("BUGFIX_REPRO_TIMEOUT_SEC", DEFAULT_REPRO_TIMEOUT_SEC)
+            )
         except ValueError as e:
             return CapabilityResult.failure("INVALID_PARAMS", str(e))
 
@@ -307,14 +311,15 @@ class ReproRunCap(BaseCapability):
                 "evidence_type": ev.type.value,
             }
 
-            if looks_like_infra_failure(result):
+            infra_kind = infra_failure_kind(result)
+            if infra_kind is not None:
                 infra_failures += 1
-                record["category"] = "unreachable"
+                record["category"] = infra_kind
                 failed_steps.append(
                     {
                         "index": index,
                         "command": command,
-                        "category": "unreachable",
+                        "category": infra_kind,
                         "exit_code": result.exit_code,
                         "reason": result.tail(300),
                     }
@@ -323,7 +328,14 @@ class ReproRunCap(BaseCapability):
                 if _has_expectation(step):
                     undecidable_steps.append(index)
                     record["judged"] = "undetermined"
-                ctx.log_warn(f"复现步骤 {index} 设备不可达")
+                if infra_kind == "not_found":
+                    ctx.log_warn(
+                        f"复现步骤 {index} 的命令在执行通道上不存在"
+                        f"（exit={result.exit_code}）：这条命令没有到达设备，"
+                        f"要么 target 配错了，要么设备上没有这个命令"
+                    )
+                else:
+                    ctx.log_warn(f"复现步骤 {index} 设备不可达")
             else:
                 # 真的在设备上跑起来了：这一步产生了可回传给 analyze 的观察值
                 executed += 1
@@ -461,6 +473,23 @@ class ReproRunCap(BaseCapability):
         # ---- 只有「一条命令都没真正执行」才算失败
         if executed == 0:
             if infra_failures:
+                # 细分「连不上」与「命令不存在」：前者重试有意义，后者重试一百次
+                # 也一样，得去改 target 或改步骤（ISSUE-REPRO-EXIT127-1）。
+                not_found = [x for x in failed_steps if x.get("category") == "not_found"]
+                if not_found:
+                    head = (
+                        f"复现无法执行：{len(not_found)}/{len(steps)} 步的命令在"
+                        f"执行通道上不存在（exit={not_found[0].get('exit_code')}），"
+                        f"这些命令没有到达设备。首个：{not_found[0].get('command')!r}"
+                    )
+                    return failure_result(
+                        head + "；请确认复现命令属于设备 CLI 且 target 指向设备本身。",
+                        "COMMAND_NOT_FOUND",
+                        # 改 target 是人的动作，重试同样的配置不会变
+                        retryable=False,
+                        evidence=evidence,
+                        outputs=outputs,
+                    )
                 return failure_result(
                     f"复现无法执行：{len(steps)} 步全部失败于基础设施层（设备不可达），"
                     "没有任何观察值可以回传给 analyze。",

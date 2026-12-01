@@ -61,7 +61,7 @@ BUG: dict[str, Any] = {
     "title": "STP 端口不收 BPDU",
     "component": "STP",
     "version": "4.5.1",
-    "device": "SW1",
+    "device": "dut2",
     "description": "端口 role 一直 Designated，收不到 BPDU",
     "repo": "/repo/bugfix-demo",
     "base_ref": "HEAD",
@@ -77,20 +77,23 @@ BUG: dict[str, Any] = {
     "regression_suite": "smoke",
 }
 
-#: 生产定义里的 13 个节点，顺序必须与此完全一致（防止定义被误改）。
+#: 生产定义里的 16 个节点，顺序必须与此完全一致（防止定义被误改）。
 EXPECTED_ORDER = [
     "intake",
+    "resolve_device",
     "prepare_repo",
     "analyze",
     "reproduce",
     "plan_fix",
     "apply_fix",
     "collect_diff",
+    "build_params",
     "build",
     "deploy",
     "verify_fix",
     "regression",
     "report",
+    "summary",
     "handoff",
 ]
 
@@ -197,6 +200,26 @@ def _make_fake_shell(state: dict[str, list], config: dict[str, Any]) -> type:
                 return res(0, "")
             if "worktree add" in text:
                 return res(0, "")
+            # git.prepare_workspace 建完 worktree 会查子模块并初始化
+            # （ISSUE-WORKTREE-SUBMODULE-1）。假仓库没有子模块，回空列表即可。
+            if "submodule status" in text:
+                return res(0, "")
+            if "submodule update" in text:
+                return res(0, "")
+            # build.run 会在编译前读/写平台戳，换平台时清跨平台缓存
+            # （ISSUE-BUILD-STALE-CACHE-1）。假仓库没有历史戳，回空即可。
+            if ".bugfix-platform" in text:
+                return res(0, "")
+            # build.run 编译前会清源码树里断掉的 autotools 宏软链
+            # （ISSUE-WORKTREE-SYMLINK-1）。假仓库没有这类链接，回空即可。
+            if "@@DANGLING@@" in text:
+                return res(0, "")
+            if "mkdir -p" in text and "xorp/m4" in text:
+                return res(0, "")
+            # prepare_repo 把主仓库里 untracked 的 autotools 辅助脚本补进
+            # worktree（ISSUE-WORKTREE-AUX-1）。假仓库没有主/从之分，回空即可。
+            if "@@AUX@@" in text and "@@DONE@@" in text:
+                return res(0, "@@DONE@@\n")
             if "status --porcelain" in text:
                 return res(0, "")
             if "^{commit}" in text:
@@ -286,6 +309,9 @@ def _new_runtime(tmp_path: Path) -> Runtime:
         tmp_path / "bugfix.sqlite3",
         DEFINITIONS_DIR,
         tmp_path / "artifacts",
+        # 显式不要本地覆盖：仓库里的定义只有占位符，用例不该随着开发机的
+        # targets.local.yaml 改变行为（那份文件里有真实内网地址）。
+        targets_overlay={},
     )
 
 
@@ -474,9 +500,23 @@ def test_full_workflow_reaches_waiting_for_review(
             "verify_fix",
             "regression",
             "report",
+            "summary",
             "handoff",
         ):
             _assert_node_status(detail, key, "SUCCEEDED")
+
+        # 结尾必须报出改动所在的 worktree，人才知道去哪儿提交（用户要求）。
+        handoff_output = _node_runs(detail, "handoff")[-1]["output"] or {}
+        prep_output = _node_runs(detail, "prepare_repo")[-1]["output"] or {}
+        assert handoff_output.get("workspace") == prep_output.get("workspace"), handoff_output
+        assert handoff_output.get("branch") == prep_output.get("branch"), handoff_output
+        assert handoff_output.get("ready_to_commit") is True, handoff_output
+        assert handoff_output.get("patch_sha256"), handoff_output
+
+        # 总结报告必须每轮都出，且落在 artifacts 里
+        summary_output = _node_runs(detail, "summary")[-1]["output"] or {}
+        assert summary_output.get("markdown_bytes", 0) > 0, summary_output
+        assert summary_output.get("suggested_path", "").startswith("bug-reports/"), summary_output
 
         # Git 实算的改动必须真的进了报告（V1 §11-7：Diff 由 Git 算，不靠 Agent 自述）。
         # 历史缺口：git.diff 能力实现完整却从未被定义引用，报告 §6 只有 Agent 自述。
@@ -526,14 +566,14 @@ def test_full_workflow_reaches_waiting_for_review(
         )
 
         # 设备锁（设计 §1.8）：reproduce/deploy/verify_fix/regression 都声明了
-        # device=SW1，跑完必须一把不剩——漏释放会让后续 run 永久卡在 DEVICE_BUSY。
+        # device=dut2，跑完必须一把不剩——漏释放会让后续 run 永久卡在 DEVICE_BUSY。
         assert _device_locks(rt) == [], f"跑完后仍有设备锁未释放: {_device_locks(rt)}"
         # 但「锁表是空的」本身不足以证明加过锁：引擎完全没接锁时表也是空的。
         # 所以要同时证明 acquire 真的发生过，且每个 acquire 都有配对的 release。
         assert device_spy.acquires, (
             "整条流程一次 acquire_device 都没发生 —— 设备锁没有接进引擎"
         )
-        assert set(device_spy.acquired_devices) == {"SW1"}, device_spy.acquired_devices
+        assert set(device_spy.acquired_devices) == {"dut2"}, device_spy.acquired_devices
         assert len(device_spy.acquires) >= 4, (
             f"声明了 device 的节点至少有 reproduce/deploy/verify_fix/regression 四个，"
             f"实际只加了 {len(device_spy.acquires)} 次锁: {device_spy.acquires}"
@@ -666,7 +706,7 @@ def test_state_survives_process_restart(tmp_path: Path, shell: ShellHarness) -> 
     db_path = tmp_path / "bugfix.sqlite3"
     artifact_root = tmp_path / "artifacts"
 
-    rt: Runtime | None = Runtime(db_path, DEFINITIONS_DIR, artifact_root)
+    rt: Runtime | None = Runtime(db_path, DEFINITIONS_DIR, artifact_root, targets_overlay={})
     rt2: Runtime | None = None
     try:
         run_id = rt.create_run(dict(BUG))["id"]
@@ -679,7 +719,7 @@ def test_state_survives_process_restart(tmp_path: Path, shell: ShellHarness) -> 
         # 模拟进程重启：关掉旧 Runtime，用同一个 db / 定义目录 / artifact_root 新建
         rt.close()
         rt = None
-        rt2 = Runtime(db_path, DEFINITIONS_DIR, artifact_root)
+        rt2 = Runtime(db_path, DEFINITIONS_DIR, artifact_root, targets_overlay={})
 
         detail = rt2.get_run(run_id)
         assert detail is not None, f"重启后 run {run_id} 丢失"
@@ -767,19 +807,20 @@ def test_gate_blocks_when_test_not_run(tmp_path: Path, shell: ShellHarness) -> N
 # 用例 5：定义结构断言（防止生产 YAML 被误改）
 #
 # 这里断言的是「定义与报告的接线关系」而不是实现细节：
-#   * 13 个节点的顺序 = 设计文档 §4 的节点表；
+#   * 15 个节点的顺序 = 设计文档 §4 的节点表 + resolve_device（设备地址查库）
+#     + build_params（型号 → build.sh 平台名）；
 #   * collect_diff 必须存在且是 git.diff（V1 §11-7 要求 Diff 由 Git 算）；
 #   * report 必须把 nodes.collect_diff.output 绑进 diff（否则 §6 又退回只看 Agent 自述）。
 # 少任何一条，报告就会在没人察觉的情况下丢掉确定性证据。
 # --------------------------------------------------------------------------
 
 
-def test_workflow_definition_has_13_nodes_in_order() -> None:
+def test_workflow_definition_has_16_nodes_in_order() -> None:
     wf, raw = load_workflow_def(DEFINITION_PATH)
 
     assert wf.id == "bug_fix", wf.id
     assert isinstance(raw, str) and raw.strip(), "load_workflow_def 应返回原始 YAML 文本"
-    assert len(wf.node_order) == 13, f"节点数期望 13，实际 {len(wf.node_order)}：{wf.node_order}"
+    assert len(wf.node_order) == 16, f"节点数期望 16，实际 {len(wf.node_order)}：{wf.node_order}"
     assert list(wf.node_order) == EXPECTED_ORDER, (
         f"节点顺序被改动，实际 {list(wf.node_order)}"
     )

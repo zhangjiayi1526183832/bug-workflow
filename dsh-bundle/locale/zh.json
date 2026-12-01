@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Bug 修复工作流",
+    "description": "通过 MCP 把 bug-workflow 平台接进 DSH：用 bug 号建运行、让 agent 领分析/方案/改码任务、最后取回修复报告。需要 D:\\dsh-workspace\\bug-workflow 下已配好 .env。",
+    "detail": "docs/DETAIL.zh.md"
+  }
+}

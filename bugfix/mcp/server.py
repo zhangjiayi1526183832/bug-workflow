@@ -41,6 +41,7 @@ from starlette.applications import Starlette
 from starlette.routing import Route
 from starlette.types import ASGIApp
 
+from ..envfile import env_str, load_env_files
 from ..runtime import Runtime
 from .tools import (
     ACTION_MAP,
@@ -350,11 +351,12 @@ def runtime_from_env() -> Runtime:
     这样同一个进程里两条通道指向同一份数据库：
     ``BUGFIX_DB`` / ``BUGFIX_DEFINITIONS`` / ``BUGFIX_ARTIFACTS`` / ``BUGFIX_DEFAULT_DEF``。
     """
+    load_env_files()
     return Runtime(
-        os.environ.get("BUGFIX_DB", "./bugfix.db"),
-        os.environ.get("BUGFIX_DEFINITIONS", "./definitions"),
-        os.environ.get("BUGFIX_ARTIFACTS", "./artifacts"),
-        default_definition=os.environ.get("BUGFIX_DEFAULT_DEF") or None,
+        env_str("BUGFIX_DB", "./bugfix.db"),
+        env_str("BUGFIX_DEFINITIONS", "./definitions"),
+        env_str("BUGFIX_ARTIFACTS", "./artifacts"),
+        default_definition=env_str("BUGFIX_DEFAULT_DEF") or None,
     )
 
 
@@ -375,21 +377,26 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--path", default=DEFAULT_MOUNT_PATH, help="streamable-http 的路径（默认 /mcp）"
     )
-    p.add_argument("--db", default=os.environ.get("BUGFIX_DB", "./bugfix.db"))
+    p.add_argument("--db", default=env_str("BUGFIX_DB", "./bugfix.db"))
     p.add_argument(
         "--definitions",
-        default=os.environ.get("BUGFIX_DEFINITIONS", "./definitions"),
+        default=env_str("BUGFIX_DEFINITIONS", "./definitions"),
     )
     p.add_argument(
-        "--artifacts", default=os.environ.get("BUGFIX_ARTIFACTS", "./artifacts")
+        "--artifacts", default=env_str("BUGFIX_ARTIFACTS", "./artifacts")
     )
-    p.add_argument("--default-def", default=os.environ.get("BUGFIX_DEFAULT_DEF") or None)
-    p.add_argument("--log-level", default="INFO")
+    p.add_argument("--default-def", default=env_str("BUGFIX_DEFAULT_DEF") or None)
+    p.add_argument("--log-level", default=env_str("BUGFIX_LOG_LEVEL", "INFO"))
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     """命令行入口。返回进程退出码（``python -m`` 用得上）。"""
+    # 先加载 .env 再构造 parser：argparse 的 default 在 build_parser() 里就取好了，
+    # 晚加载等于白配（每个 --xxx 的默认值都会回落到硬编码值）。ISSUE-ENV-PARAMS-1。
+    # 先加载 .env 再构造 parser：argparse 的 default 在 build_parser() 里就取好了，
+    # 晚加载等于白配（每个 --xxx 的默认值都会回落到硬编码值）。ISSUE-ENV-PARAMS-1。
+    load_env_files()
     args = build_parser().parse_args(argv)
     logging.basicConfig(
         level=getattr(logging, str(args.log_level).upper(), logging.INFO),

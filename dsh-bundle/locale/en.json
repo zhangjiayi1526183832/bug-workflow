@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Bug Fix workflow",
+    "description": "Bridges the bug-workflow platform into DSH over MCP: create a run from a bug id, let the agent claim analysis/plan/apply tasks, and hand back the diff report. Needs the platform running from D:\\dsh-workspace\\bug-workflow with its .env configured.",
+    "detail": "docs/DETAIL.md"
+  }
+}

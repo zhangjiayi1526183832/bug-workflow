@@ -52,6 +52,25 @@ _OPTIONAL_STRINGS = (
 _DEFAULT_DEPLOY_METHOD = "tftp"
 
 
+def _flatten_normalized(normalized: dict[str, Any]) -> dict[str, Any]:
+    """把 ``normalized`` 摊平成「可以直接当 run inputs 用」的一份。
+
+    ``normalized`` 里放了一个 ``_unrecognized`` 子树装 schema 之外、但调用方
+    确实会传的字段（topology / source_url / deploy_dest / device_host …）。
+    把整份 ``normalized`` 写回 inputs，``_unrecognized`` 里的东西就掉进了子键，
+    ``{{ inputs.topology }}`` 会插值成 None。
+
+    这里保持 ``_unrecognized`` 在 ``normalized`` 里（证据文件与既有消费方都按
+    那个形状读），只在写回 inputs 时摊平一份。未识别字段放后面覆盖同名键：
+    它们不在 known 集合里，理论上不会重名；真重名时以调用方原值为准更安全。
+    """
+    extra = normalized.get("_unrecognized") or {}
+    flat = {k: v for k, v in normalized.items() if k != "_unrecognized"}
+    if isinstance(extra, dict):
+        flat.update(extra)
+    return flat
+
+
 def _as_text(value: Any) -> str | None:
     """把标量转成去空白的字符串；空值返回 None。"""
     if value is None:
@@ -221,10 +240,11 @@ class IntakeNormalizeCapability(BaseCapability):
             defaults_applied.append(f"deploy_method={deploy_method}")
         normalized["deploy_method"] = deploy_method
 
+        # 回归套件不设默认值：平台没有「套件名 → 命令」的映射表，凭空填
+        # "smoke" 只会让 test.run 把它当命令下发、拿 exit 127 回来，错因
+        # 指向「环境里没有 smoke 这个程序」而不是「你没配回归命令」。
+        # 缺省时保持 None，由 test.run 报 MISSING_SUITE（见 ISSUE-SUITE-ALIAS-1）。
         regression_suite = _as_text(raw.get("regression_suite"))
-        if regression_suite is None:
-            regression_suite = "smoke"
-            defaults_applied.append("regression_suite=smoke")
         normalized["regression_suite"] = regression_suite
 
         extra = raw.get("extra")
@@ -261,6 +281,19 @@ class IntakeNormalizeCapability(BaseCapability):
 
         outputs = {
             "normalized": normalized,
+            # 可直接写回 run inputs 的那一份：normalized 摊平 + 未识别字段回填。
+            #
+            # 为什么要单独给一份，而不是让引擎把 normalized 整个替换进去：
+            # normalized 把 schema 之外但 Harness 会传的字段（topology /
+            # source_url / deploy_dest / device_host / upgrade_cmd / expect_version
+            # / deploy_verify_cmd）收进了 `_unrecognized` 子树。整份替换会让
+            # `inputs.topology` 变成 None，resolve_device 直接跳过、后续部署参数
+            # 全空——比"没归一"更糟。摊平后的这份才是 inputs 应有的样子。
+            #
+            # 反过来也不能"只补缺失键"：类型归一（comments 容忍 str/dict/list、
+            # build_artifact_globs 容忍单串）的结果就在 normalized 里，只补缺失
+            # 等于让错类型的值继续流到下游。
+            "normalized_inputs": _flatten_normalized(normalized),
             "warnings": warnings,
             "missing": [],
             "defaults_applied": defaults_applied,

@@ -16,7 +16,14 @@ import yaml
 
 from ..contracts import GateDef, LoopDef, NodeDef, TargetDef, WorkflowDef
 
-__all__ = ["DefinitionError", "load_workflow_def", "load_workflow_def_text"]
+__all__ = [
+    "resolve_schema_ref",
+    "DefinitionError",
+    "load_targets_overlay",
+    "load_workflow_def",
+    "load_workflow_def_text",
+    "merge_targets_overlay",
+]
 
 _VALID_NODE_TYPES = {"capability", "agent", "gate", "noop"}
 _VALID_TARGET_KINDS = {"local", "ssh"}
@@ -61,6 +68,12 @@ def _parse_node(key: str, raw: dict[str, Any]) -> NodeDef:
             f"节点 {key!r} 的 on_exhausted={on_ex!r} 非法，允许 {sorted(_VALID_ON_EXHAUSTED)}"
         )
 
+    input_from = raw.get("input_from")
+    if input_from is not None and not isinstance(input_from, str):
+        raise DefinitionError(f"节点 {key!r} 的 input_from 必须是 outputs 里的键名")
+    if isinstance(input_from, str) and not input_from.strip():
+        raise DefinitionError(f"节点 {key!r} 的 input_from 是空串；要么不写，要么写键名")
+
     return NodeDef(
         key=key,
         type=ntype,  # type: ignore[arg-type]
@@ -76,6 +89,7 @@ def _parse_node(key: str, raw: dict[str, Any]) -> NodeDef:
         max_attempts=raw.get("max_attempts"),
         on_exhausted=on_ex,
         instructions=str(raw.get("instructions") or ""),
+        input_from=input_from.strip() if isinstance(input_from, str) else None,
     )
 
 
@@ -153,7 +167,13 @@ def _parse_gate(key: str, raw: dict[str, Any]) -> GateDef:
     )
 
 
-def load_workflow_def_text(text: str, *, source: str = "<inline>") -> WorkflowDef:
+def load_workflow_def_text(
+    text: str,
+    *,
+    source: str = "<inline>",
+    overlay: dict[str, Any] | None = None,
+) -> WorkflowDef:
+    """解析定义原文。``overlay`` 是本地覆盖（只用于换 target 地址）。"""
     try:
         raw = yaml.safe_load(text)
     except yaml.YAMLError as e:
@@ -161,6 +181,9 @@ def load_workflow_def_text(text: str, *, source: str = "<inline>") -> WorkflowDe
 
     if not isinstance(raw, dict):
         raise DefinitionError(f"{source}: 顶层必须是映射")
+
+    if overlay:
+        raw = merge_targets_overlay(raw, overlay, where=f"{source} 的本地覆盖")
 
     wid = _req(raw, "id", source)
     version = int(_req(raw, "version", source))
@@ -170,6 +193,16 @@ def load_workflow_def_text(text: str, *, source: str = "<inline>") -> WorkflowDe
         raise DefinitionError(f"{source}: nodes 必须是非空映射")
     nodes = {k: _parse_node(k, v) for k, v in nodes_raw.items()}
     node_keys = set(nodes)
+
+    # result_schema 写文件名时在这里就读成 dict（唯一解析点，见
+    # resolve_schema_ref 的 docstring）。读不到就保留原字符串：引擎的既有分支
+    # 会把它当「没有 schema」处理，而交付侧同样返回 None——两边一致。
+    for _node in nodes.values():
+        _ref = _node.result_schema
+        if isinstance(_ref, str) and _ref.strip():
+            _resolved = resolve_schema_ref(_ref.strip(), source=source)
+            if _resolved is not None:
+                _node.result_schema = _resolved
 
     # 节点顺序：显式 order 优先，否则按 YAML 声明顺序
     order_raw = raw.get("order")
@@ -223,10 +256,134 @@ def load_workflow_def_text(text: str, *, source: str = "<inline>") -> WorkflowDe
     )
 
 
-def load_workflow_def(path: str | Path) -> tuple[WorkflowDef, str]:
-    """返回 (定义, 原文)。原文入库用于版本追踪。"""
+def resolve_schema_ref(
+    ref: str, *, source: str = "<inline>"
+) -> dict[str, Any] | None:
+    """把一个 ``result_schema`` 文件引用读成 dict；读不到返回 ``None``。
+
+    **为什么必须有唯一的这个函数**：``result_schema`` 在定义里写的是相对仓库
+    根的文件名（``schemas/analyze_result.json``）。曾经有两处各自解析：
+
+    - ``Engine.submit_agent_result`` 只试 ``Path(ref)``（相对**进程当前目录**）；
+    - ``Runtime.claim_agent_task`` 试 cwd / 定义目录 / 定义目录的父目录。
+
+    结果同一条链上「校验方」和「交付方」看到的东西不一样：从别处启动进程
+    （``cd /tmp && python -m bugfix``）时引擎读不到文件，于是**静默跳过校验**，
+    而领任务的一方拿到的是读成功的 schema。校验被悄悄取消，比报错更难发现。
+
+    候选顺序与 ``Runtime._load_schema_file`` 保持同一条：cwd → 定义文件所在
+    目录 → 该目录的父目录（生产布局是 ``definitions/`` 与 ``schemas/`` 同级）。
+    """
+    base: Path | None = None
+    if source and not source.startswith("<"):
+        base = Path(source).parent
+    candidates: list[Path] = [Path(ref)]
+    if base is not None:
+        candidates.append(base / ref)
+        candidates.append(base.parent / ref)
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                import json as _json
+
+                parsed = _json.loads(cand.read_text(encoding="utf-8"))
+                return parsed if isinstance(parsed, dict) else None
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def merge_targets_overlay(
+    raw: dict[str, Any], overlay: dict[str, Any], *, where: str
+) -> dict[str, Any]:
+    """把本地覆盖文件里的 ``targets`` 合并进定义原文。
+
+    **为什么需要这一层**：``definitions/bug_fix.yaml`` 要进公开仓库，里面不能
+    写真实内网地址；但每个部署环境又必须填自己的构建机/设备地址。让调用者
+    「clone 后手改 YAML」有两个问题：改完容易被误提交，且改了哪几处没有记录。
+    做成覆盖文件后，真实地址只存在本地（已被 .gitignore 排除），仓库里的定义
+    永远是占位符。
+
+    合并语义——**按 target key 逐字段覆盖**，不是整段替换：
+
+    - 覆盖文件里出现的 key 必须已在定义中声明（拼错 key 会静默失效，这是最
+      容易踩的坑，所以直接报错）；
+    - 只覆盖覆盖文件里给出的字段，没给的（例如 ``kind``/``extra.login_shell``）
+      保留定义中的值——这样覆盖文件可以只写 ``host``/``user`` 两行；
+    - ``extra`` 做浅合并，避免覆盖 ``login_shell`` 时把别的 extra 键丢掉。
+
+    不合并 ``nodes``/``gates``/``loops``：这些是工作流逻辑，不该因环境而变。
+    真需要改逻辑就改定义本身，否则同一份 bug 换台机器跑出来的流程都不一样。
+    """
+    if not isinstance(overlay, dict):
+        raise DefinitionError(f"{where}: 覆盖文件顶层必须是映射")
+    extra_keys = set(overlay) - {"targets"}
+    if extra_keys:
+        raise DefinitionError(
+            f"{where}: 覆盖文件只支持 targets，不支持 {sorted(extra_keys)}"
+            "（nodes/gates/loops 属于工作流逻辑，不因环境而变）"
+        )
+
+    targets_overlay = overlay.get("targets") or {}
+    if not isinstance(targets_overlay, dict):
+        raise DefinitionError(f"{where}: targets 必须是映射")
+    if not targets_overlay:
+        return raw
+
+    targets_raw = raw.get("targets")
+    if not isinstance(targets_raw, dict):
+        targets_raw = {}
+    merged = {k: (dict(v) if isinstance(v, dict) else v) for k, v in targets_raw.items()}
+
+    for key, patch in targets_overlay.items():
+        if key not in merged:
+            raise DefinitionError(
+                f"{where}: 覆盖了未声明的 target {key!r}，"
+                f"定义里只有 {sorted(merged)}（key 拼错会静默失效，所以这里报错）"
+            )
+        if not isinstance(patch, dict):
+            raise DefinitionError(f"{where}: target {key!r} 的覆盖值必须是映射")
+        base = dict(merged[key]) if isinstance(merged[key], dict) else {}
+        for field_name, value in patch.items():
+            if field_name == "extra" and isinstance(value, dict):
+                merged_extra = dict(base.get("extra") or {})
+                merged_extra.update(value)
+                base["extra"] = merged_extra
+            else:
+                base[field_name] = value
+        merged[key] = base
+
+    out = dict(raw)
+    out["targets"] = merged
+    return out
+
+
+def load_targets_overlay(path: str | Path) -> dict[str, Any]:
+    """读入本地覆盖文件；不存在返回空 dict（覆盖是可选的）。"""
+    p = Path(path)
+    if not p.is_file():
+        return {}
+    try:
+        loaded = yaml.safe_load(p.read_text(encoding="utf-8"))
+    except yaml.YAMLError as e:
+        raise DefinitionError(f"{p}: 覆盖文件 YAML 解析失败: {e}") from e
+    if loaded is None:
+        return {}
+    if not isinstance(loaded, dict):
+        raise DefinitionError(f"{p}: 覆盖文件顶层必须是映射")
+    return loaded
+
+
+def load_workflow_def(
+    path: str | Path, *, overlay: dict[str, Any] | None = None
+) -> tuple[WorkflowDef, str]:
+    """返回 (定义, 原文)。原文入库用于版本追踪。
+
+    ``原文`` 是**合并前**的文本——它代表仓库里那份定义的身份，本地覆盖不该
+    改变 version 追踪的语义（否则两台机器跑同一个 commit 却有不同的 sha）。
+    """
     p = Path(path)
     if not p.exists():
         raise DefinitionError(f"定义文件不存在: {p}")
     text = p.read_text(encoding="utf-8")
-    return load_workflow_def_text(text, source=str(p)), text
+    return load_workflow_def_text(text, source=str(p), overlay=overlay), text

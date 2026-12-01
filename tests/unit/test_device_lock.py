@@ -31,6 +31,8 @@ class _DeviceProbe:
         self.name = name
         self.calls: list[tuple[str, int]] = []
         self.locks_seen: list[list[str]] = []
+        #: 每次执行时 ctx.context["device_locks"] 的原文快照（只读注入点）
+        self.context_locks: list[dict[str, Any]] = []
         self.store: Store | None = None
         self.fail_with: str | None = None
 
@@ -43,6 +45,7 @@ class _DeviceProbe:
     def run(self, ctx: Any, params: dict[str, Any]) -> CapabilityResult:
         self.calls.append((ctx.node_key, ctx.iteration))
         self.locks_seen.append(self._snapshot())
+        self.context_locks.append(dict(ctx.context.get("device_locks") or {}))
         if self.fail_with:
             return CapabilityResult.failure("BOOM", self.fail_with, retryable=False)
         return CapabilityResult(ok=True, summary="ok", outputs={})
@@ -286,3 +289,81 @@ def test_release_is_idempotent(make_env):
     lease.release()
 
     assert _locks(store) == []
+
+
+# ------------------------------------------------- 6. 只读占用快照（ctx.context）
+
+
+def test_context_carries_own_lock_snapshot(make_env, cap):
+    """引擎必须把「本节点自己持有的锁」放进 ctx.context["device_locks"]。
+
+    能力层不得读数据库（TEAM_SPEC §3 规则 2），所以「这台机器现在被谁占着」
+    只能由引擎注入。注入发生在 _acquire_device 之后，所以本节点自己的锁也在
+    快照里——能力靠 run_id == ctx.run_id 区分「是我自己」还是「别人占着」。
+    """
+    store, eng, run_id, _wf = make_env(YAML)
+
+    eng.start(run_id)
+
+    assert len(cap.context_locks) == 1
+    snapshot = cap.context_locks[0]
+    assert set(snapshot) == {"SW1"}, snapshot
+    assert snapshot["SW1"]["run_id"] == run_id, "自己的锁必须能被认出来"
+    assert set(snapshot["SW1"]) == {
+        "run_id", "node_run_id", "acquired_at", "expires_at"
+    }, snapshot["SW1"]
+
+
+def test_context_also_sees_other_runs_locks(make_env, cap):
+    """别人占着的另一台设备也要出现在快照里——这正是 for_arch 换机所依赖的。"""
+    store, eng, run_id, _wf = make_env(YAML)
+    assert store.acquire_device("SW2", "run_other", "nr_other", 600) is True
+
+    eng.start(run_id)
+
+    snapshot = cap.context_locks[0]
+    assert snapshot["SW1"]["run_id"] == run_id
+    assert snapshot["SW2"]["run_id"] == "run_other", snapshot
+
+
+def test_context_locks_empty_without_device(make_env, cap):
+    store, eng, run_id, _wf = make_env(YAML_NO_DEVICE)
+
+    eng.start(run_id)
+
+    assert cap.context_locks == [{}], "没声明 device 时快照应为空 dict，不是 None"
+
+
+def test_list_device_locks_returns_all_fields(tmp_path: Path):
+    store = Store(tmp_path / "locks.sqlite3")
+    store.init_schema()
+    try:
+        assert store.acquire_device("SW1", "run_a", "nr_a", 600) is True
+        locks = store.list_device_locks()
+        assert list(locks) == ["SW1"]
+        entry = locks["SW1"]
+        assert entry["run_id"] == "run_a"
+        assert entry["node_run_id"] == "nr_a"
+        assert entry["acquired_at"]
+        assert entry["expires_at"] >= entry["acquired_at"]
+    finally:
+        store.close()
+
+
+def test_list_device_locks_excludes_expired(tmp_path: Path):
+    """过期锁（进程崩溃残留）不能算占用，否则一台机器会被死锁永久挡住。
+
+    ttl_sec=0 → expires_at 等于当前秒，``expires_at > now`` 为假，必须被排除。
+    真正的互斥由 acquire_device 的 UPSERT 保证，快照只用于「提前换一台」。
+    """
+    store = Store(tmp_path / "expired.sqlite3")
+    store.init_schema()
+    try:
+        assert store.acquire_device("SW1", "run_stale", "nr_stale", 0) is True
+        assert store.list_device_locks() == {}, "过期条目必须被排除"
+
+        # 但真锁仍在表里，别人抢锁仍然能成功覆盖（互斥语义没被快照影响）
+        assert store.acquire_device("SW1", "run_new", "nr_new", 600) is True
+        assert store.list_device_locks()["SW1"]["run_id"] == "run_new"
+    finally:
+        store.close()

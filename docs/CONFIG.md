@@ -1,0 +1,270 @@
+# 配置与输入参数
+
+这份文档回答两个问题：
+
+1. **运维参数**（地址、账号、超时、重试）配在哪 —— 一份 `.env`，见第一节；
+2. **每次运行要给它什么**（bug 号、仓库、用哪台机器）—— `bug_input`，见第二节。
+
+两者边界很重要：把 `device` 这类「这次用哪台机器」的参数做成 `.env` 兜底值，
+会带来「忘了传就默默刷到默认那台」的事故（`docs/ISSUES.md` 的
+ISSUE-VERIFY-CRED-1 就是这个形态）。所以 `.env` 只放**同一套部署里不变
+的东西**，剩下的必须显式传。
+
+---
+
+## 1. 运维参数：`.env`
+
+```bash
+cp .env.example .env      # 按实际环境填
+python -m bugfix --mcp    # 启动时自动加载 .env
+```
+
+`.env` 已被 `.gitignore` 排除（真实地址、密码不进仓库）；仓库里只有
+`.env.example` 模板，由 `tools/gen_env_docs.py` 从
+`bugfix/envfile.py` 的 `PARAM_SPECS` 生成。
+
+生效规则：
+
+- **已存在的环境变量优先**。`BUGFIX_BUILD_HOST=x python -m bugfix` 里的 `x`
+  会赢过 `.env`，临时改一个值不用动文件；
+- 文件位置：`$BUGFIX_ENV_FILE`（显式指定；**指向不存在的文件会直接报错**，
+  静默忽略等于拿占位符去连机器）→ 否则当前工作目录的 `.env`；
+- **空值 = 没配**。`BUGFIX_BUILD_HOST=` 不会把 host 覆盖成空字符串，
+  定义里的占位符继续生效；
+- 拼错的键（`BUGFIX_DEPLY_TIMEOUT_SEC`）启动时会告警一次 —— 没有任何代码
+  读它，配置会静默不生效，事后很难查。
+
+### 部署形态
+
+| 变量 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `BUGFIX_HOST` | str | `127.0.0.1` | HTTP 监听地址 |
+| `BUGFIX_PORT` | int | `8080` | HTTP 监听端口 |
+| `BUGFIX_DB` | str | `./bugfix.db` | SQLite 数据库路径 |
+| `BUGFIX_DEFINITIONS` | str | `./definitions` | 工作流定义（YAML）目录 |
+| `BUGFIX_ARTIFACTS` | str | `./artifacts` | 产物根目录 |
+| `BUGFIX_DEFAULT_DEF` | str | （空） | 默认工作流定义 id；空则取目录里第一个 |
+| `BUGFIX_SCHEDULER_INTERVAL` | float | `5.0` | 后台调度心跳间隔秒；<=0 关闭 |
+| `BUGFIX_MCP_PATH` | str | （空） | MCP 挂载路径；空则不挂载（如 /mcp） |
+| `BUGFIX_LOG_LEVEL` | str | `info` | 日志级别 |
+| `BUGFIX_REMOTE_DIR` | str | （空） | 远端落盘目录（抓包、刷机后台日志都写这里）。空 = $HOME/bugfix-logs。必须落在登录用户自己名下，不要指向 /tmp 或系统目录 |
+
+### 编译机（prepare_repo / build / collect_diff 连的那台）
+
+| 变量 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `BUGFIX_BUILD_HOST` | str | （空） | 编译机地址（prepare_repo/build/collect_diff） |
+| `BUGFIX_BUILD_USER` | str | （空） | 编译机登录用户 |
+| `BUGFIX_BUILD_PORT` | int | `22` | 编译机 ssh 端口 |
+| `BUGFIX_BUILD_WORKDIR` | str | （空） | 编译机上的仓库目录 |
+| `BUGFIX_BUILD_PASSWORD` | str | （空） | 编译机密码；留空则走公钥 |
+
+### 被测设备（deploy / verify_fix / regression 用的那类机器）
+
+| 变量 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `BUGFIX_DEVICE_HOST` | str | （空） | 设备默认地址（不写 verify_host 时的回落） |
+| `BUGFIX_DEVICE_USER` | str | （空） | 设备登录用户 |
+| `BUGFIX_DEVICE_PORT` | int | `22` | 设备 ssh 端口 |
+| `BUGFIX_DEVICE_PASSWORD` | str | （空） | 设备通用密码（单机型实验室只写这条） |
+| `BUGFIX_DEVICE_LOGIN_SHELL` | str | `plain` | 设备 login_shell：plain | login | none（PicOS 必须 plain） |
+| `BUGFIX_DEVICE_CREDENTIALS` | str | （空） | 按设备名区分的密码，逗号分隔：dut3=pw-b,dut4=pw-b |
+
+### 资产库
+
+| 变量 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `BUGFIX_TOPOLOGY` | str | （空） | 拓扑库路径；给了它就允许 resolve_device 把设备名换成管理地址 |
+| `BUGFIX_TARGETS_OVERLAY` | str | （空） | 额外的 target 覆盖文件路径（优先级高于 .env 里的 BUGFIX_BUILD_*/DEVICE_*） |
+
+### 超时（秒）
+
+| 变量 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `BUGFIX_NODE_TIMEOUT_SEC` | int | `1800` | 节点默认超时 |
+| `BUGFIX_BUILD_TIMEOUT_SEC` | int | `3600` | 编译超时；真编译首次可能 3-4 小时 |
+| `BUGFIX_DEPLOY_TIMEOUT_SEC` | int | `1800` | 部署/刷机单命令超时 |
+| `BUGFIX_NET_TIMEOUT_SEC` | int | `60` | net.* 单命令超时 |
+| `BUGFIX_REPRO_TIMEOUT_SEC` | int | `120` | 单条复现命令超时 |
+| `BUGFIX_SWITCH_TIMEOUT_SEC` | int | `60` | switch.* 单命令超时 |
+
+### 重试与等待
+
+| 变量 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `BUGFIX_MAX_ATTEMPTS` | int | `2` | 节点失败最大尝试次数 |
+| `BUGFIX_BACKOFF_SEC` | str | `5,30` | 重试退避秒数，逗号分隔 |
+| `BUGFIX_AGENT_LEASE_SEC` | int | `1800` | agent 任务租约时长 |
+| `BUGFIX_DEVICE_LOCK_TTL_SEC` | int | `1800` | 设备锁 TTL |
+| `BUGFIX_MAX_LEASE_EXPIRIES` | int | `3` | agent 租约最多过期几次 |
+| `BUGFIX_RECONNECT_WAIT_SEC` | int | `300` | 刷机后每次探测 ssh 的间隔秒（默认 5 分钟） |
+| `BUGFIX_RECONNECT_ATTEMPTS` | int | `6` | 刷机后最多探测几次 |
+
+### 上限
+
+| 变量 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `BUGFIX_MAX_PICOS_COMMANDS` | int | `200` | switch.picos 单批最大命令数 |
+| `BUGFIX_MAX_CAPTURE_SEC` | int | `1800` | 抓包最长时长 |
+
+### 常规做法：只配 `.env`
+
+```ini
+# 编译机
+BUGFIX_BUILD_HOST=192.0.2.16
+BUGFIX_BUILD_USER=your-user
+BUGFIX_BUILD_WORKDIR=/srv/repos/your-repo
+
+# 设备（同类设备共用账号，逐台密码见下一节）
+BUGFIX_DEVICE_USER=admin
+BUGFIX_DEVICE_LOGIN_SHELL=plain
+
+# 拓扑库：给了它，device 就能反查出管理地址
+BUGFIX_TOPOLOGY=./lab_topology.yaml
+```
+
+`BUGFIX_DEVICE_HOST` 只在「没有拓扑库、只想连一台」时才需要。配了
+`BUGFIX_TOPOLOGY` 之后，`bug_input.device` 由 `resolve_device` 节点查出
+地址，`BUGFIX_DEVICE_HOST` 只作为查不到时的回落。
+
+### 多台设备密码不一样
+
+同类设备（同型号、同账号、同 `login_shell`）只是地址和密码不同，不要为每台
+写一个 target —— 靠 `BUGFIX_DEVICE_CREDENTIALS` 一张表区分：
+
+```ini
+BUGFIX_DEVICE_CREDENTIALS=dut1=pw-a,dut2=pw-a,dut3=pw-b,dut4=pw-b
+# 需要区分用户名时：dut3=root:toor
+```
+
+这张表由引擎使用：`deploy` 节点的 `verify_device` 取 `bug_input.device`，
+按名字换密码。**表里没有这台机器会直接报错**，不会回落到那个共用密码 ——
+回落会拿别台的密码去连，报出来的却是「认证失败」，查起来毫无线索。
+
+### 与 `definitions/targets.local.yaml` 的关系
+
+两者都表达「真实地址」，可以只配一边：
+
+| 方式 | 适合 |
+| --- | --- |
+| `.env` | 改一个文件就够；地址、密码、超时都在一处 |
+| `targets.local.yaml` | 要表达结构（逐台凭据、每台不同的 `port`/`workdir`） |
+
+两边都配时，**`targets.local.yaml` 与 `$BUGFIX_TARGETS_OVERLAY` 覆盖 `.env`**。
+顺序是 `.env` → `targets.local.yaml` → `$BUGFIX_TARGETS_OVERLAY`，后者赢。
+
+> 测试里用 `Runtime(..., targets_overlay={})` 显式说「不要任何覆盖」，
+> 否则开发机上的 `.env` 会让用例连到真机器上。
+
+---
+
+## 2. 每次运行要输入的参数：`bug_input`
+
+`create_run` 收一个 `bug_input` 对象，字段定义在
+`schemas/bug_fix_input.json`。校验只要求 `bug_id` + `title`，
+但**只给这两项跑不出结果** —— 下面的分级说的是「跑通需要什么」。
+
+### 2.1 必填（缺了在 `intake` 节点就失败）
+
+| 字段 | 说明 | 从哪来 |
+| --- | --- | --- |
+| `bug_id` | Bugzilla 缺陷号，例如 "22012" | Harness 侧从 Bugzilla 取 |
+| `title` | 缺陷标题 | Harness 侧从 Bugzilla 取 |
+
+### 2.2 强烈建议（不给会跑出门禁过不了的结果）
+
+| 字段 | 说明 | 从哪来 |
+| --- | --- | --- |
+| `repo` | 代码仓库路径（远程 Linux 侧）。缺省时 git.prepare_workspace 会失败并转人工。 | 人填：内网仓库路径 |
+| `base_ref` | 基于哪个 ref 建 worktree，例如 "origin/main" | 人填或默认 `HEAD` |
+| `topology` | 拓扑库文件路径（YAML/JSON）。resolve_device 用它把 device 换成管理地址；也可内联整个拓扑对象。 | 人填：实验室拓扑文件 |
+| `device` | 复现/验证用的实验室交换机标识，必须与拓扑库 devices[].name 完全一致（如 "dut2"）。给出后由 resolve_device 节点从拓扑查出管理地址与架构，无需再手填 device_host。 | 人填：从拓扑里挑一台 |
+| `build_command` | 编译命令。不硬编码，必须由输入或定义提供（设计 §1.7）。 | 人填：该项目真实构建命令 |
+| `build_artifact_globs` | 编译产物的 glob，例如 ["build/*.bin"] | 人填：与构建命令配套 |
+| `verify_suite` | 验证修复用的测试套件/TCL 脚本 | 人填：针对该 bug 的验证命令 |
+| `regression_suite` | 回归测试命令（必须是可执行命令，不是套件别名；不填则节点报 MISSING_SUITE） | 人填：回归测试命令 |
+
+> `regression_suite` 曾经有个 `default: "smoke"`，已删除：平台会把裸词当
+> 命令执行，`smoke` 得到 exit 127，错因看起来像环境问题。现在缺省直接报
+> `MISSING_SUITE`，指向真正原因。
+
+### 2.3 条件必填（按部署方式）
+
+| 字段 | 说明 | 从哪来 |
+| --- | --- | --- |
+| `deploy_method` | 部署方式。pull = 设备自己从 source_url 下载（推荐：产物在编译机上，控制机看不到它）；tftp/scp = 由控制机推送到设备；usb/local = 拷到 U 盘挂载点 / 控制机本地目录（不经过设备通道）；manual = 人工刷机。无论哪种，落点都由 deploy_dest 给出（tftp 可省略）（取值：`pull` / `tftp` / `scp` / `usb` / `local` / `manual`） | 通常用默认 `pull` |
+| `source_url` | deploy_method=pull 时的下载地址，必须是设备能访问到的源（如 http://build-host/vic/PicOS.bin，或 tftp://build-host/vic/PicOS.bin）；编译机的 http 与 tftp 共用 /srv 目录 | 人填：编译机产物 URL |
+| `deploy_dest` | 部署落点，所有推送类方式都读它，含义随 deploy_method 变：pull = 设备上的落地路径（如 /data/PicOS.bin）；scp = 设备上的目标路径；tftp = 设备上的远端文件名（相对 TFTP 根，可省略）；usb = U 盘挂载点下的目标路径；local = 控制机本地目标路径。除 tftp 外必填，缺了节点报 MISSING_DEPLOY_PARAM | 人填：设备上的落地路径 |
+| `upgrade_cmd` | 包下载完之后在设备上执行的刷机命令，例如 "sudo upgrade /data/PicOS.bin"。不填则只拉包不刷机。命令本身会因设备重启而断开连接，这属于预期。 | 人填：只在真要刷机时给 |
+| `reconnect_wait_sec` | 刷机后每次探测 ssh 是否恢复的间隔秒数，默认 300（五分钟）。仅在给了 upgrade_cmd 时有意义。 | 一般用默认 |
+| `reconnect_attempts` | 刷机后最多探测几次，默认 6。与 reconnect_wait_sec 一起决定最多等多久（默认 6 × 5 分钟 = 30 分钟）。 | 一般用默认 |
+| `deploy_verify_cmd` | 部署后回读版本的命令，例如 'show version'。不提供则部署判为 unverified（不算成功）。 | 人填：该设备查版本的命令 |
+| `expect_version` | 期望部署上去的版本串，按 show version 里 `Software Version :` 标签后的值按段比较。写完整串（如 9.8.7-fixbug-18897-EC1/bdc7bfe9b1）才能核到产品码和 commit；只写 9.8.7 时部署仍会通过，但证据里 version_match 记为 prefix，摘要会写明产品码/commit 未核到；只写 commit 缩写也认。不写则不做版本判定。 | 人填：期望版本串 |
+
+### 2.4 可选（有默认行为）
+
+| 字段 | 说明 |
+| --- | --- |
+| `description` | 缺陷描述正文 |
+| `product` | （无说明） |
+| `component` | Bugzilla Component，用于路由到负责模块 |
+| `severity` | （无说明） |
+| `priority` | （无说明） |
+| `version` | 软件版本，影响复现环境搭建 |
+| `status` | （无说明） |
+| `reporter` | （无说明） |
+| `assignee` | （无说明） |
+| `comments` | 缺陷评论，按时间正序 |
+| `platform` | build.sh 的平台名（s3410/s5810/s5860/x86h/...）。填了它（或 model）且没填 build_command 时，build_params 节点会查 picos-build-params skill 的表把 build_command 补出来。可查不可猜：平台名写错不会在 create_run 被拒，要等编译几小时或刷错机器才发现。合法值见 skill 的 16 个参数全集。 |
+| `model` | 设备市场型号（如 S5860-48XMG-U），可替代 platform：查表脚本会自己映射到 build.sh 平台名。与 platform 同时给时 platform 优先。查不到会判 PLATFORM_NOT_FOUND 并给出候选与建议，不会瞎猜一个。 |
+| `extra` | 调用方附加的自由字段，原样透传给能力层 |
+| `device_host` | 设备管理 IP 或主机名（ssh/tftp 目标）。仅在没有 topology 可查时手填；提供了 topology + device 时以资产库解析结果为准。 |
+| `platform_cache` | 编译缓存策略，控制 build/ 里跨平台共用的子目录（sdk/arm/linux/…）何时清理。auto（默认）= 构建命令或产物 glob 变化时清理——同一个 worktree 换平台编译会踩到上一个平台留下的 .d 依赖（里面写着 sysroot 绝对路径），不清就会在编了几十分钟后报找不到头文件；always = 无条件清理，人确认缓存脏了时用；never = 从不清，共享缓存且确认同平台复用时用。不填等同 auto。 |
+
+### 2.5 一个能跑通的 `bug_input`
+
+```json
+{
+  "bug_id": "22012",
+  "title": "示例缺陷",
+  "repo": "/srv/repos/your-repo",
+  "base_ref": "origin/main",
+  "topology": "./lab_topology.yaml",
+  "device": "dut3",
+  "build_command": "./build.sh x86h",
+  "build_artifact_globs": [
+    "build/*.bin"
+  ],
+  "source_url": "http://build-host/vic/PicOS.bin",
+  "deploy_dest": "/data/PicOS.bin",
+  "deploy_verify_cmd": "cli -c 'show version'",
+  "expect_version": "9.8.7",
+  "verify_suite": "python3 /srv/tests/verify_22012.py",
+  "regression_suite": "python3 /srv/tests/regression_smoke.py"
+}
+```
+
+### 2.6 不要放进 `bug_input` 的东西
+
+- **密码**。它们走 `.env`（`BUGFIX_BUILD_PASSWORD` /
+  `BUGFIX_DEVICE_CREDENTIALS`）。`bug_input` 会原样写进
+  `workflow_run.bug_input_json` 并经 `GET /api/runs/{id}` 返回，而那个
+  接口没有鉴权。
+- **每次运行都会变的东西**（时间戳、临时目录）。用节点参数或环境变量
+  表达，写进 `bug_input` 会被当成输入的标识参与版本追踪。
+
+---
+
+## 3. 参数在哪读（实现视角）
+
+| 位置 | 读的是 |
+| --- | --- |
+| `bugfix/envfile.py` | `.env` 解析、参数目录、类型化读取、从 env 合成 target 覆盖 |
+| `bugfix/__main__.py` | `--host/--port/--db/...` 的默认值全部来自 env |
+| `bugfix/api/app.py` | `create_app_from_env()` 读 env 建 Runtime |
+| `bugfix/mcp/server.py` | `runtime_from_env()` 与 CLI 参数默认值读 env |
+| `bugfix/runtime.py` | `_load_targets_overlay()` 合并三个覆盖来源 |
+| `bugfix/capabilities/*.py` | 各能力超时用 `env_int(...)` 读，模块常量只是兜底 |
+
+**不要在模块级写 `TIMEOUT = env_int(...)`**：模块级只在 import 时求值一次，
+之后 `load_env_files()` 就不生效了，测试也没法逐例覆盖。

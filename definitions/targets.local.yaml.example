@@ -1,0 +1,51 @@
+# 本地 target 覆盖（示例文件）
+#
+# 用途：`definitions/bug_fix.yaml` 里 targets 的 host/user 是占位符，真实地址
+# 不进公开仓库。要跑真机时，把本文件复制成 `targets.local.yaml`（同目录），
+# 只写需要改的字段，其余字段保留定义里的值。
+#
+#     cp definitions/targets.local.yaml.example definitions/targets.local.yaml
+#
+# `targets.local.yaml` 已被 .gitignore 排除；`git status` 里看不到它。
+# 也可以把覆盖文件放到别处，用环境变量指过去（优先级更高）：
+#
+#     export BUGFIX_TARGETS_OVERLAY=/etc/bugfix/targets.yaml
+#
+# 支持覆盖的字段（与 TargetDef 一致）：
+#   kind    local | ssh
+#   host    主机名或 IP
+#   user    登录用户
+#   port    ssh 端口，默认 22
+#   workdir 默认工作目录
+#   extra   额外参数，浅合并（不会丢掉定义里已有的键）
+#
+# 注意：
+#   1. 只能覆盖 targets，写别的键（nodes/gates/loops）会直接报错——那些是
+#      工作流逻辑，不该因环境而变。
+#   2. 只能覆盖定义里已经声明的 target key，拼错会报错而不是静默失效。
+#   3. 密码可以写在这里（`extra.password`），因为本文件已被 gitignore 排除、
+#      只在它所在的部署环境生效。**不要**写进 definitions/bug_fix.yaml ——
+#      那个文件要进仓库。密码的实现方式是 SSH_ASKPASS（见
+#      docs/HARNESS_INTEGRATION.md「只给密码的机器」一节）：密码只进子进程
+#      环境变量，argv 与证据里都不出现。
+
+targets:
+  # 编译机：跑 prepare_repo / collect_diff / build
+  code_linux:
+    host: 192.0.2.16          # 换成真实编译机地址
+    user: dev                 # 换成真实账号
+    workdir: /srv/repos/your-repo   # 换成真实仓库路径
+    extra:
+      password: "change-me"   # 该机只支持密码认证时填这里
+
+  # 被验证的设备：deploy 时回读版本、reproduce/verify_fix/regression 在它上面跑
+  #
+  # 实验室有多台同型号设备时**不要**为每台写一个 target：它们登录方式一样，
+  # 靠节点参数 `verify_host` 区分「这次连哪台」（deploy 节点已接到
+  # `nodes.resolve_device.output.mgmt_ip`）。这里只配一份「这类设备怎么连」。
+  device_picos:
+    host: 192.0.2.22          # 不写 verify_host 时的回落地址
+    user: admin
+    # extra 是浅合并：这里只写 password，定义里的 login_shell 会保留
+    extra:
+      password: "change-me"

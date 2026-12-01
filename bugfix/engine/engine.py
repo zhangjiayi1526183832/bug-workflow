@@ -42,6 +42,7 @@ from ..contracts import (
 from ..db.store import Store, StoreError, utcnow
 from . import gates as gate_mod
 from .expr import ExprError, evaluate, interpolate
+from .redact import redact_params, redacted_keys
 
 __all__ = ["Engine", "EngineError", "RunOutcome"]
 
@@ -496,10 +497,25 @@ class Engine:
             raise EngineError(f"未知节点类型: {node.type}")
 
         # ---- capability
+        # 落库的 params 必须脱敏：node_run.input_json 会经 Runtime.get_run
+        # 出现在 GET /api/runs/{id} 的响应里（该 API 无鉴权）。凭据类参数
+        # 只留给下面 _run_capability 内部重新插值得到的那一份，两者是不同对象。
+        raw_params = self._interpolated_params(run, node)
         nr = self.store.create_node_run(
-            run_id, node.key, iteration, attempt, self._interpolated_params(run, node)
+            run_id, node.key, iteration, attempt, redact_params(raw_params)
         )
         self.store.start_node(nr["id"])
+        sensitive_paths = redacted_keys(raw_params)
+        if sensitive_paths:
+            # 记下「抹了哪些键」而不是抹掉的值：排查时看到 *** 至少知道
+            # 参数为什么和给的不一样，又不会把凭据写进事件流。
+            self.store.append_event(
+                run_id,
+                "node.params_redacted",
+                {"paths": sensitive_paths},
+                node_key=node.key,
+                iteration=iteration,
+            )
         try:
             result = self._run_capability(run, node, nr, iteration, attempt)
         except RegistryError as e:
@@ -540,6 +556,7 @@ class Engine:
                     return gated
             self.store.finish_node(nr["id"], NodeStatus.SUCCEEDED, result=result)
             self._merge_output(run_id, node, result, iteration)
+            self._apply_input_from(run_id, node, result.outputs)
             self._advance_pc(run_id, node)
             return None
 
@@ -584,13 +601,88 @@ class Engine:
             artifact_dir=self.artifact_root,
             workdir=target.workdir if target else None,
             log=log,
-            context={"nodes": run["context"], "inputs": run["bug_input"], "target": target},
+            context={
+                "nodes": run["context"],
+                "inputs": run["bug_input"],
+                "target": target,
+                # 只读的设备占用快照。能力层不得读数据库（TEAM_SPEC §3 规则 2），
+                # 但「这台机器现在被谁占着」是它必须知道的事实，否则 switch.* 会
+                # 在别人跑回归时照样下发配置。这里只给快照，不给 store 句柄。
+                # 在 _acquire_device 之后取，所以本节点自己持有的锁也在里面
+                # （能力用 run_id == ctx.run_id 判断「是我自己」）。
+                "device_locks": self.store.list_device_locks(),
+            },
         )
         # 把 runner 放进 params，能力就能拿到统一的执行通道
         params = dict(params)
-        params.setdefault("__runner__", ShellRunner(
-            target, default_timeout=int(node.timeout_sec or self._defaults["node_timeout_sec"])
-        ))
+        default_timeout = int(node.timeout_sec or self._defaults["node_timeout_sec"])
+        params.setdefault("__runner__", ShellRunner(target, default_timeout=default_timeout))
+
+        # 第二个执行通道。见 ISSUE-DEPLOY-VERIFY-TARGET-1：`deploy.run` 的两条命令
+        # 天然跑在两台不同的机器上——`scp`/`curl` 必须从控制机发起（产物在编译机上，
+        # 控制机才有到设备的通路），而 `verify_cmd`（如 `show version`）必须是设备
+        # 自己的 CLI 才能回答。只给一个 runner，后者会被发到控制机 bash 上执行，
+        # 那条命令要嘛报「command not found」，要嘛（更糟）在控制机上碰巧有同名
+        # 命令而返回一个看起来正常、其实与设备无关的输出。
+        #
+        # 所以节点只要多写一个 `verify_target`，引擎就把第二条通道也注入进去。
+        # 不给就完全保持原行为（向后兼容，只有 deploy.run 用它）。
+        verify_target_key = params.get("verify_target")
+        if isinstance(verify_target_key, str) and verify_target_key.strip():
+            verify_key = verify_target_key.strip()
+            if verify_key not in self.wf.targets:
+                raise EngineError(f"verify_target {verify_key!r} 未在定义中声明")
+            verify_target = self.wf.targets[verify_key]
+
+            # verify_host：把「用哪台设备」这件事从静态 target 里解耦出来。
+            #
+            # 起因是实验室有 6 台同型号的机器（dut1..dut6），它们的登录方式、
+            # 账号、login_shell 完全一样，只有地址不同。若为每台都写一个 target，
+            # 每加一台机器就要改工作流定义；而写成 `verify_target: device_picos`
+            # 则永远只连那一台，调用方填的 device 名根本到不了执行通道——那是最
+            # 糟的情形：报告说在 dut3 上验证过，实际连的是 dut2。
+            #
+            # 所以允许节点参数给一个地址覆盖 target 里的 host。只覆盖 host，
+            # 不动 user/port/extra（凭据与登录方式属于「这类设备怎么连」，
+            # 不是「这次连哪台」）。用 replace 而不是原地改，避免污染 wf.targets
+            # ——同一进程里后续节点还要用原始定义。
+            verify_host = params.get("verify_host")
+            if isinstance(verify_host, str) and verify_host.strip():
+                verify_target = replace(verify_target, host=verify_host.strip())
+
+            # verify_device：按「这次连哪台」挑这份凭据（ISSUE-VERIFY-CRED-1）。
+            #
+            # 光换 host 是不够的：实验室 6 台同型号机器的账号一样、密码不一样
+            # （实测 dut1/dut2/dut5 是 pica8，dut3/dut4/dut6 是 admin123）。
+            # 只换 host 会拿 A 机的密码去连 B 机，报 Permission denied——而调用方
+            # 看到的是「deploy 失败」，很难想到是凭据串了。
+            #
+            # 凭据不能进拓扑库：inventory.load 会把整份拓扑读入并落成证据
+            # （见 ISSUE-CRED-LEAK-1 的同类问题）。所以按设备名把凭据写在
+            # target.extra.device_credentials 里，它通常在 targets.local.yaml
+            # 中（已 gitignore），落库时又被 redact 覆盖。
+            verify_device = params.get("verify_device")
+            if isinstance(verify_device, str) and verify_device.strip():
+                device_name = verify_device.strip()
+                creds = (verify_target.extra or {}).get("device_credentials")
+                if isinstance(creds, dict) and creds:
+                    patch = creds.get(device_name)
+                    if not isinstance(patch, dict):
+                        # 配了按机器区分的凭据表、却没这台——静默回落到共享密码
+                        # 就是原来那个 bug，所以直接报错并把可选项列出来。
+                        raise EngineError(
+                            f"target {verify_key!r} 的 extra.device_credentials 里没有"
+                            f"设备 {device_name!r}（已配置 {sorted(creds)}）；"
+                            "静默回落会拿别的机器的密码去连，报出来的却是认证失败"
+                        )
+                    merged_extra = dict(verify_target.extra or {})
+                    merged_extra.update(patch)
+                    verify_target = replace(verify_target, extra=merged_extra)
+
+            params.setdefault(
+                "__verify_runner__",
+                ShellRunner(verify_target, default_timeout=default_timeout),
+            )
 
         try:
             if lease is not None:
@@ -711,7 +803,7 @@ class Engine:
         merged_inputs = {**inputs, **interpolate(dict(node.inputs), self._scope(run))}
 
         nr = self.store.create_node_run(
-            run_id, node.key, iteration, attempt, merged_inputs
+            run_id, node.key, iteration, attempt, redact_params(merged_inputs)
         )
         self.store.dispatch_agent_task(nr["id"], lease_sec=lease)
 
@@ -760,6 +852,7 @@ class Engine:
             output={"result": result},
         )
         self._merge_agent_output(run_id, node, result, row["iteration"])
+        self._apply_input_from(run_id, node, result)
 
         # 从 WAITING_FOR_AGENT 回到 RUNNING
         r = self._require_run(run_id)
@@ -1075,6 +1168,32 @@ class Engine:
         entry["iteration"] = iteration
         ctx[node.key] = entry
         self.store.update_run_context(run_id, context=ctx)
+
+    def _apply_input_from(
+        self, run_id: str, node: NodeDef, outputs: dict[str, Any] | None
+    ) -> None:
+        """把 ``node.input_from`` 指定的输出写回 ``run["bug_input"]``。
+
+        见 ISSUE-INTAKE-DEAD-1：``{{ inputs.x }}`` 读的是一份 ``create_run``
+        之后就不再变的快照，归一化能力补的默认值写在自己的节点输出里，
+        没有任何节点读它 ⇒ 默认值与类型归一全部不生效。
+
+        几处刻意的取舍：
+
+        - **输出里没有这个键就什么都不做**，而不是写个空 dict 进去。归一化
+          失败时节点本来就是 FAILED，走不到这里；真走到这里说明定义写错了，
+          把 inputs 清空只会让后面每一步都报「缺少字段」，掩盖真正的错因。
+        - **只写键存在且是 dict 的情况**。``normalized_inputs`` 一定是个
+          dict；如果不是，说明能力改了契约，这里保持沉默比塞一个坏值安全。
+        - **写回的是整体替换**（见 ``Store.update_run_input`` 的说明）。
+        """
+        key = node.input_from
+        if not key or not isinstance(outputs, dict):
+            return
+        value = outputs.get(key)
+        if not isinstance(value, dict):
+            return
+        self.store.update_run_input(run_id, dict(value))
 
     def _assign_artifact_ids(
         self, run_id: str, node_run_id: str, result: CapabilityResult

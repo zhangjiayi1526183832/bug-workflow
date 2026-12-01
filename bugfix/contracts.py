@@ -335,6 +335,16 @@ class NodeDef:
     on_exhausted: str | None = None
     #: agent 节点的提示词
     instructions: str = ""
+    #: 成功后把 ``outputs`` 里的哪个键写回 ``run["bug_input"]``（见 ISSUE-INTAKE-DEAD-1）。
+    #:
+    #: 为什么需要这个字段：``{{ inputs.x }}`` 读的是一份在 ``create_run`` 之后
+    #: 就固定了的快照，而 ``intake.normalize`` 补的默认值、做的类型归一都写在
+    #: 它自己的节点输出里。全仓没有任何节点读 ``nodes.intake.output``，
+    #: 于是那份归一结果等于写进了死信箱——``inputs`` 里还是调用方给的原样。
+    #:
+    #: 用声明式字段而不是在引擎里判断 ``capability == "intake.normalize"``：
+    #: 引擎不该知道具体能力的名字，否则换个归一能力就要改引擎。
+    input_from: str | None = None
 
 
 @dataclass

@@ -77,12 +77,51 @@ params["target"]（插值后的字符串，可以写 "{{ inputs.build_target }}"
   "enum": ["x86", "x86h", "arm", "mips"],
   "description": "目标包架构。必填。必须与 repo 指向的代码目录架构一致（平台校验一致性，不替你拼路径）。"
 },
+// 2026-11-26 实测确认（见 §3.6）：arm 不需要拆成 arm/arm64。
+// pica8 的 build.sh 只有 32 位 ARM 工具链（arm-linux-gnueabi- / arm-buildroot-linux-gnueabi-），
+// 全仓 build.sh / run.sh / build_frr.sh / build_gnmi.sh / os-dev/Makefile 里
+// grep "aarch64|arm64|gnueabihf" 零命中。ARCH_ENUM 保持四值。
 "topo": {
   "type": "object",
-  "description": "复现/验证拓扑。第一版只要求 devices 列表；links 先作自由文本占位，后续结构化。topo 会变，用 version 记录。",
+  "description": "复现/验证拓扑。devices 必须是结构化对象（字符串列表无法携带 arch/mgmt_ip，会让按架构选机失效）。",
   "properties": {
-    "devices": { "type": "array", "items": { "type": "string" } },
-    "links":   { "type": "array", "items": { "type": "string" } },
+    "devices": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "arch"],
+        "properties": {
+          "name":      { "type": "string", "description": "设备标识，全拓扑唯一，链路用它引用" },
+          "arch":      { "type": "string", "enum": ["x86", "x86h", "arm", "mips"] },
+          "model":     { "type": "string" },
+          "mgmt_ip":   { "type": "string", "description": "仅 IPv4" },
+          "console":   { "type": "string" },
+          "os_version":{ "type": "string" },
+          "role":      { "type": "string" },
+          "site":      { "type": "string" },
+          "rack":      { "type": "string" },
+          "u":         { "type": "string" },
+          "tags":      { "type": "array", "items": { "type": "string" } },
+          "ports":     { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "links": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["a", "b"],
+        "properties": {
+          "a":    { "type": "object", "required": ["device", "port"],
+                    "properties": { "device": { "type": "string" }, "port": { "type": "string" } } },
+          "b":    { "type": "object", "required": ["device", "port"],
+                    "properties": { "device": { "type": "string" }, "port": { "type": "string" } } },
+          "speed":{ "type": "string" },
+          "media":{ "type": "string" },
+          "note": { "type": "string" }
+        }
+      }
+    },
     "notes":   { "type": "string" },
     "version": { "type": "string" }
   }
@@ -103,16 +142,17 @@ params["target"]（插值后的字符串，可以写 "{{ inputs.build_target }}"
 **决定 B：`build_host` 暂不加入（推迟到多编译机成为现实）。**
 理由：现在是单编译机（`192.0.2.16`），YAML 里 `code_linux.host` 写死就够用。硬加一个字段会让调用方多填一个当前恒定的值，收益为负。等真的出现「x86 编译机、arm 编译机分开」时再加，届时 `prepare_repo`/`build`/`collect_diff` 三个节点的 target 才能由输入选（`_resolve_target` 已支持 `params.target` 插值，改动只在这些节点的 YAML params）。
 
-**决定 C：`topo` 第一版只做设备列表，后续再结构化到端口↔链路。**
+**决定 C：`topo` 第一版的 `devices` 就直接做成结构化对象（不是字符串列表），`links` 第一版也结构化到「设备+端口」两端。**
+落地时修正（2026-11-26，`bugfix/capabilities/inventory.py` 实现后回灌）：原草案写的是 `devices: array of string`，但字符串列表**装不下 `arch`/`mgmt_ip`/`ports`**，`inventory.for_arch` 这种「按架构选机」的查询就无法实现——这是 blocking 级缺陷，不是风格问题。同理 `links` 若用自由文本，端口引用无法校验（切错的结果是「校验通过但连错机器」）。因此第一版即采用结构化对象；`notes`/`version` 仍保留自由文本。端口用 `{device, port}` 而不是 `"SW1:eth1/1"`：Junos 通道化端口写作 `xe-0/0/0:0`，PicOS 拆分局端口也带 `:`，字符串切分不再唯一。
 理由（用户 2026-11-25 决定）：先做列表够用；后续还是需要结构化端口链路，**而且 topo 本身会变**。所以 schema 设计要留扩展余地：
 
 ```jsonc
 "topo": {
   "type": "object",
-  "description": "复现/验证拓扑。第一版只要求 devices 列表，links 为自由文本占位，后续结构化。",
+  "description": "复现/验证拓扑。devices 为结构化对象（见 §3.1 的完整字段表）。",
   "properties": {
-    "devices": { "type": "array", "items": { "type": "string" } },
-    "links":   { "type": "array", "items": { "type": "string" } },
+    "devices": { "type": "array", "items": { "type": "object" } },
+    "links":   { "type": "array", "items": { "type": "object" } },
     "notes":   { "type": "string" },
     "version": { "type": "string", "description": "拓扑描述版本。topo 会变，记录版本便于追溯当时用的是哪版。" }
   }
@@ -145,6 +185,30 @@ params["target"]（插值后的字符串，可以写 "{{ inputs.build_target }}"
 **本方案决定：保留，但把 description 改成大白话「平台不读取此字段，仅原样存进快照供外部参考」**。理由：删掉会打破已有调用方（`additionalProperties: true` 虽然还允许传，但 schema 里没这个名字就没法在文档里解释），而保留 + 说清「平台不读取」既诚实又零成本。这一条不影响任何行为，纯文档修正，可以和 V2-0 一起做。
 
 ---
+
+### 3.6 `arm` 不拆成 `arm`/`arm64`（实测确认，2026-11-26）
+
+`agent-g` 在把 6 台 DUT 入库时提出一个风险：这批机器（S3410L-48TF / S3410-48TS-P / S5860-48XMG-U / S5810-48TS-P）用的都是 **ARM Cortex-A9，即 32 位 ARMv7**，不是 aarch64；如果平台把 `arm` 当作 64 位工具链，编出来的包刷不上去。
+
+**实测结论：pica8 只有 32 位 ARM 工具链，`ARCH_ENUM` 保持四个值不动。**
+
+证据（全部在编译服务器 `192.0.2.16` 的 `/srv/build/code/x86h/pica8`，HEAD `0123456789`）：
+
+| 检查 | 命令 | 结果 |
+| --- | --- | --- |
+| 全仓是否有 64 位 ARM 工具链 | `grep -rn 'aarch64\|arm64\|gnueabihf' build.sh run.sh build_frr.sh build_gnmi.sh os-dev/Makefile` | **零命中** |
+| `build.sh` 里 arm 系列用过哪些 `CROSS_COMPILE` | `grep -n 'CROSS_COMPILE=' build.sh` | 只有 `arm-linux-gnueabi-` 与 `arm-buildroot-linux-gnueabi-`（共 8 处），全是 32 位 gnueabi |
+| `build.sh` 的 case 分支有哪些 arm 平台 | `grep -nE '^  [a-z0-9_.|-]+\)$' build.sh` | `as4610` / `armv` / `armvl` / `s3270` / `s3410` / `s5810` / `s5860` / `s5580-48s` / `mips` / `x86` / `x86v` / `x86DCN` / `x86EC1` / `x86h` / `x86hDCN` —— **没有任何 aarch64/arm64 分支** |
+| `run.sh` 的镜像分派 | `sed -n '1,60p' run.sh` | `^arm\|^as4610\|^n30\|^n31\|^s58` → `picos-build:debian-bookworm-arm`（单一 arm 镜像，不区分 32/64） |
+
+因此：
+
+- 用户已备好的 `/srv/build/code/{x86,x86h,arm}/pica8` 三份目录里，`arm` 就是 32 位 ARMv7，与 6 台 DUT 的 Cortex-A9 一致，**不存在「arm 其实是 arm64」的情况**。
+- `ARCH_ENUM = ("x86", "x86h", "arm", "mips")` 保持不变（`bugfix/capabilities/inventory.py:179`）。
+- **不需要**在 6 台上跑 `uname -m` 来验证架构——工具链事实已经确定架构是 32 位，真机 `uname -m` 只会得到 `armv7l`，不会改变结论。
+- 真正需要 `uname -m` 的是另一件事：确认设备上跑的是不是 PicOS，以及 PicOS 的 `uname -m` 输出长什么样（用于 `switch.picos` 的 linux 模式判定），这属于 V2 之后的话题。
+
+> 注：`agent-g` 的建议是把 `arm` 拆成 `arm`/`arm64`。按实测，这个拆分在 pica8 上没有对应工具链支撑，拆了反而会让调用方填一个恒不可用的值。所以**不拆**。
 
 ## 4. 方案二：架构隔离与缓存复用
 

@@ -1391,6 +1391,3436 @@ def payload(result):
 
 ---
 
+## ISSUE-LOCK-VIEW-1：能力层无法感知设备占用（缺只读注入点）
+
+| 项 | 内容 |
+| --- | --- |
+| 位置 | `bugfix/db/store.py`（缺只读方法）、`bugfix/engine/engine.py:577`（构造 `CapabilityContext` 处） |
+| 严重度 | 中（不构成数据损坏，但让「换个空闲机器」无法自动化，只能靠调用方手填 `exclude_devices`） |
+| 发现者 | agent-g（拓扑资产库），本席复核确认 |
+| 状态 | **已由 lead 修复** |
+
+**问题**
+
+`TEAM_SPEC §3` 硬规则 2 规定能力层不得读数据库（读也不行），而
+`CapabilityContext.context` 原先只注入 `{nodes, inputs, target}`，没有任何
+设备占用视图。后果：
+
+- `inventory.for_arch` 只能在「架构匹配」里挑，挑到一台正被别的 run 跑回归
+  的机器也不知道，只能靠调用方手工传 `exclude_devices`；
+- `switch.snapshot` / `switch.configure` 绕不过这一点——它们在**引擎外**被直接
+  调用时（例如 agent 手写脚本）根本没有 `device` 参数，锁压根不会被执行。
+
+`store` 侧原本只有 `acquire_device` / `renew_device` / `release_device` /
+`release_run_devices` / `sweep_expired_locks`，**没有「列出当前所有有效锁」
+的只读方法**，所以引擎连「查一次」都做不到。
+
+**修法**
+
+1. `bugfix/db/store.py:833` 新增
+   `list_device_locks(now: str | None = None) -> dict[str, dict[str, Any]]`：
+   只读（走 `self.read()`，不开写事务、不清理），返回
+   `{device_id: {run_id, node_run_id, acquired_at, expires_at}}`；
+   查询条件 `expires_at > now`，**过期条目直接排除**。空表返回 `{}` 而非 `None`。
+2. `bugfix/engine/engine.py:585` 在 `CapabilityContext(...)` 的 `context` 里加
+   `"device_locks": self.store.list_device_locks()`。
+
+**为什么过期锁必须排除**
+
+过期的条目是进程崩溃残留，`sweep_expired_locks()` 迟早会删。能力层若把过期锁
+当占用，一条死锁会让一台机器被永久挡在候选集之外——而真正的互斥由
+`acquire_device` 的 UPSERT（`WHERE expires_at <= now` 时覆盖）保证。
+**快照是「提前告知」，不是安全边界**，这个区分写进了方法 docstring。
+
+**为什么在 `_acquire_device` 之后取**
+
+注入发生在抢锁之后，所以本节点自己刚拿到的锁也在快照里。能力靠
+`entry["run_id"] == ctx.run_id` 区分「是我自己」还是「别人占着」；如果提前取，
+能力就看不出「这次执行其实已经持锁」，会误判成冲突。
+
+**测试**
+
+`tests/unit/test_device_lock.py` 新增 5 例：自己持锁可见（`test_context_carries_own_lock_snapshot`）、
+他人锁可见（`test_context_also_sees_other_runs_locks`）、无 device 时为空 dict
+（`test_context_locks_empty_without_device`）、`list_device_locks` 字段完整
+（`test_list_device_locks_returns_all_fields`）、过期条目被排除
+（`test_list_device_locks_excludes_expired`）。
+
+**变异验证**
+
+把 `engine.py` 的 `"device_locks": self.store.list_device_locks()` 改成
+`"device_locks": {}` → `test_context_carries_own_lock_snapshot` 与
+`test_context_also_sees_other_runs_locks` 立刻红（`KeyError: 'SW1'`）。
+恢复后 12 passed。全量 396 → **401 passed**。
+
+---
+
+## ISSUE-PICOS-STOPMSG-1：`stop_on_error=false` 继续执行却仍报「失败即停」
+
+| 项 | 内容 |
+| --- | --- |
+| 位置 | `bugfix/capabilities/switch.py:2149-2155`（失败文案）、`:2010-2018`（失败处理循环）、`:1925`（`failed_notes` 初始化）——行号按 2026-11-26 17:39 的 2731 行版本复核 |
+| 严重度 | 中（不损坏数据，但让操作者照错的设备状态做后续判断） |
+| 发现者 | 本席（读 `agent-f` 交付时按「参数被读但未覆盖」逐条核对） |
+| 状态 | **已由 lead 修复** |
+
+**问题**
+
+`switch.picos` 支持 `stop_on_error` 参数（默认 `true`）。为 `false` 时第 N 块失败
+不 `break`、继续下发后续块；但失败摘要里那句话是硬编码的：
+
+```python
+f"（失败即停、未回滚；逐块输出见 {audit_ev.meta['rel_path']}）"
+```
+
+于是一份「第 1 块被拒、第 2/3 块照跑、最后一个 commit 生效」的结果，报告却说
+「失败即停」。操作者读到「失败即停」会以为设备停在失败点之前，实际设备上已经有了
+后续块的配置。**这是让操作者按错误前提做决定的话术缺陷，不是措辞问题。**
+
+`switch.configure` 走的是同一句话，但它的循环是**无条件 `break`**（`switch.py:892`），
+文案与实际行为一致，不需要改。
+
+**修法**
+
+1. 循环里收集 `failed_notes: list[str]`；`stop_note` 只保留**第一处**失败原文
+   （后续块失败往往是前一块把设备留在半截状态导致的连带结果，把最后一条当根因
+   会把排查方向带偏）。
+2. 失败摘要按 `stop_on_error` 分两种说法：`true` 仍为「失败即停、未回滚」；
+   `false` 为「失败后未停（stop_on_error=false），后续块继续下发，本次共 N 块失败、未回滚」。
+3. `outputs` 增加机器可读的 `failed_blocks` 与 `stop_on_error` 两个字段——两者
+   合起来才能区分「说停就真停了」和「跳过后继续跑」，光看 `state=partial` 分不出。
+4. 审计 JSON 增加 `stop_on_error` / `failed_blocks` / `failed_notes`（摘要只留第一条
+   是为了摘要干净，审计里必须留全，否则等于毁灭证据）。
+
+**测试**
+
+`tests/unit/test_capabilities_switch.py` 新增 3 例、补强 1 例：
+
+- `test_picos_stop_on_error_false_continues_and_says_so`：失败块后续块确实被发出，
+  摘要**不含**「失败即停」、含 `stop_on_error=false` 与「1 块失败」。
+- `test_picos_stop_on_error_false_reports_first_failure_not_last`：两块都失败时
+  摘要只留第 1 块原因，审计 `failed_notes` 两条齐备且顺序正确。
+- `test_picos_stop_on_error_true_skips_remaining_blocks`：默认路径下第 3 块一次都
+  没发出去，且未执行的第 3 块不被算成「失败」。
+- 原 `test_picos_partial_apply_never_retries` 补 3 条断言（`stop_on_error`、
+  `failed_blocks`、文案含「失败即停」）。
+
+**变异验证（3 次，各自精准触发）**
+
+| 变异 | 结果 |
+| --- | --- |
+| 文案改回硬编码「失败即停」 | `test_picos_stop_on_error_false_continues_and_says_so` 红 |
+| `outputs["failed_blocks"]` 改成 `0` | 4 条红（partial / true-skips / false-continues / first-failure） |
+| `stop_note` 条件赋值改回无条件覆盖 | `test_picos_stop_on_error_false_reports_first_failure_not_last` 红 |
+
+恢复后 96 passed，全量 426 → **429 passed**（当时的基线）。
+
+> 后续 `agent-f` 又迭代了 `switch.py`（+53 行：`login_shell`、`library_path`、
+> `_gdb_env_prefix`、摘除幂等），用例 96 → 109，全量 429 → **442 passed**。
+> 2026-11-26 17:40 复验：本条的修复完好，`failed_notes`/`failed_blocks`/两条文案
+> 判定全部在，重跑对照仍为
+> `true → COMMAND_REJECTED / rejected / 0-3 / commands_sent=2` 与
+> `false → PARTIAL_APPLY / partial / 2-3 / committed=True / commands_sent=5`。
+
+**仍未覆盖（记录，不在本轮）**
+
+`stop_on_error=false` 时第 N 块失败、设备可能停在「进了 configure 但既没 commit
+也没 exit discard」的状态，第 N+1 块另起 `cli -c` 时会不会继承残留、失败块半截
+配置会不会被后续块的 `commit` 顺带提交 —— **无任何证据**，要真机验证。这决定了
+`stop_on_error=false` 是否该继续保留这个开关。
+
+---
+
+## ISSUE-EXEC-LOGIN-1：`ShellRunner` 固定用 `bash -lc`，在 PicOS 设备上命令被 profile 吞掉且仍返回 0
+
+**位置**：`bugfix/capabilities/_exec.py:112-134`（`ShellRunner._wrap`）
+**发现者**：lead（真机 `192.0.2.22` 复现）
+
+### 现象
+
+在实验室 PicOS 交换机（`admin@192.0.2.22`，登录 shell 是 bash）上执行：
+
+```
+bash -lc 'echo MARK; command -v nc'
+```
+
+**只输出登录 banner 和 `admin@PICOS>` 提示符，`MARK` 与 `/usr/bin/nc` 一个字都没有，
+而退出码仍然是 0。**
+
+对照组（同一台设备、同一条命令）：
+
+| 下发的命令 | 是否执行 | 退出码 |
+| --- | --- | --- |
+| `bash -lc '<cmd>'` | **否**（只剩 banner） | 0 |
+| `bash --noprofile -lc '<cmd>'` | **否** | 0 |
+| `bash -c '<cmd>'` | 是 | 0 |
+| `bash --noprofile --norc -c '<cmd>'` | 是 | 0 |
+| `sh -c '<cmd>'` | 是 | 0 |
+
+### 根因
+
+登录 shell（`-l`）会读 `/etc/profile`，进而遍历 `/etc/profile.d/*.sh`。PicOS 在这条
+链路上装了 `/etc/profile.d/picos.sh`，它在三个条件同时成立时**直接 exec
+`/pica/bin/pica_sh` 然后 `exit`**，后续命令永不执行：
+
+1. `/etc/nos-start-mode` 里 `xorp_defaultcli=true`（真机实测就是 `true`）
+2. `pgrep -f xorp_rtrmgr` 有命中（真机实测 PID 5078、27646）
+3. `/pica/bin/pica_sh` 存在
+
+关键是它 `exit` 之后 ssh 仍拿到 0 —— 所以**失败被伪装成成功**。
+
+### 影响面
+
+`ShellRunner._wrap` 对 local **和** ssh 两种 target 都固定 `bash -lc`
+（`inner = f"set -o pipefail; {command}"`，ssh 端 `remote = f"bash -lc {shlex.quote(inner)}"`）。
+因此**所有走设备的能力**在 PicOS 上都会拿到「exit=0 + 只有登录 banner」：
+`build.run` / `deploy.run` / `diag.collect` / `net.capture,exec,show` /
+`repro.run` / `test.run` / `switch.*`。
+
+用真实代码路径复现的后果（比空输出更糟，是**假装成功**）：
+
+| 调用 | 应有结果 | 实际结果 |
+| --- | --- | --- |
+| `switch.gdb {action: check, binary: /data/gdbcap/gdb, library_path: ...}` | 返回版本号 | `ok=True`，`text` 只有 `Synchronizing configuration...OK.\nWelcome to PICOS\nadmin@PICOS>` |
+| `switch.gdb {action: check, binary: /nonexistent/gdb}` | `GDB_MISSING`（不可重试） | **`ok=True`**，没有任何错误 |
+
+第二行是最危险的形态：一个「检查 gdb 存不存在」的能力，在设备上检查不存在时也报
+`ok=True`。
+
+### 为什么不能直接把默认改成 `bash -c`
+
+编译服务器依赖 `-l` 加载的扩展 PATH。实测 `192.0.2.16`：
+
+| | `bash -lc` | `bash -c` |
+| --- | --- | --- |
+| PATH 长度 | 含 `/srv/.../.local/bin`、`/opt/eldk4.2/usr/bin`、`/opt/eldk-5.3/...` 等一串交叉编译链 | 常规 9 段 + jdk + snap |
+| MOTD | 打（`* Code Repo: ...`、磁盘行） | 不打 |
+| `arm-linux-gnueabi-gcc` | `/usr/bin/arm-linux-gnueabi-gcc` | 同左（也在） |
+| `git` / `docker` / `make` | `/usr/bin/*` | 同左 |
+| `powerpc-linux-gcc` | MISSING | MISSING |
+
+即：P0-1 用到的工具两种方式都能找到，但 `/etc/profile.d/pica8.sh` 在那台机器上**也存在**
+（只是没装 `xorp_rtrmgr`/`pica_sh` 所以没触发）——说明「靠改全局默认来修」是在拿一个
+不确定的构建环境去换一个确定的设备故障。
+
+### 修法（本轮已实现）
+
+给 `TargetDef.extra` 加 `login_shell` 开关，**默认保持 `bash -lc` 完全不变**：
+
+| `extra.login_shell` | 实际 argv（ssh 端） | 用途 |
+| --- | --- | --- |
+| `"login"`（默认） | `bash -lc '<cmd>'` | 编译服务器等需要 profile 环境的目标 |
+| `"plain"` | `bash -c '<cmd>'` | PicOS 设备：登录 shell 是 bash，但 profile 会 exec `pica_sh` |
+| `"none"` | 原样下发 `<cmd>` | 登录 shell 本身就是 `pica_sh` 的账号（如 `guest`），不需要也不该再套 bash |
+
+非法值在 `ShellRunner.__init__` 就抛 `ExecError`（**不在运行时静默回落**——猜错方向
+等于把命令喂给错误解析器）。
+
+### 回归用例
+
+`tests/unit/test_exec_wrap.py` 新增 11 例，覆盖三种模式的 argv 形状、ssh/local 两侧、
+非法值报错、`none` + `local` 在构造期就被拒、`workdir` 前缀在有/无 shell 两种模式下的
+差异，以及「`login_shell` 未配置时 argv 与本条修复前逐字相同」的兼容性断言。
+
+### 变异验证
+
+| 变异 | 结果 |
+| --- | --- |
+| `_wrap` 里 `plain` 分支改回 `bash -lc` | 2 红 |
+| `none` 分支改回 `bash -c '<cmd>'` 包装 | 1 红 |
+| 默认值从 `"login"` 改成 `"plain"` | 2 红（两个兼容性断言） |
+
+### 真机验证（2026-11-26 18:02，已做）
+
+用**真 `ShellRunner`** 在 `admin@192.0.2.22`（真 PicOS，`uname -m` = `armv7l`）上
+对比两种模式，命令 `echo MARK_<MODE>; uname -m`。为了让密码认证能过，测试时用了一个
+只去掉 `BatchMode=yes` 的 ssh shim（其余 argv 原样透传，所以远端命令字符串与生产一致）：
+
+| `login_shell` | 远端 argv | exit_code | stdout | MARK 存在 |
+| --- | --- | --- | --- | --- |
+| `login`（修复前的默认） | `bash -lc 'set -o pipefail; echo MARK_LOGIN; uname -m'` | **0** | `Synchronizing configuration...OK.\nWelcome to PICOS\nadmin@PICOS> ` | **否** |
+| `plain`（本次新增） | `bash -c 'set -o pipefail; echo MARK_PLAIN; uname -m'` | 0 | `MARK_PLAIN\narmv7l\n` | **是** |
+
+**两种模式都返回 0** —— 这就是本条最要命的地方：失败不是报错，是伪装成成功。
+
+证据文件：`D:/dsh-workspace/_probe/exec_login_evidence.txt`（仓库外）。
+
+### 配套改动
+
+`definitions/bug_fix.yaml` 新增 `targets.device_picos`，显式 `extra.login_shell: plain`，
+并在注释里写明「若账号登录 shell 本身是 `pica_sh`（例如 `guest`），改成 `none`」。
+此前 YAML 里只有 `code_linux`（编译机）和 `control_local`，**没有任何 Picos 设备
+target**——也就是说在这条修复之前，工作流根本没法正确地连设备。
+
+### 后续真机验证（2026-11-26 18:11，已做）
+
+用修好的通道（`login_shell: plain`）在 `admin@192.0.2.22` 上跑真实代码路径
+（`SwitchGdbCap` / `SwitchPicosCap` 直接实例化 + 真 `ShellRunner`），共 16 项断言：
+
+| 验证项 | 结果 |
+| --- | --- |
+| `switch.gdb action=check binary=/nonexistent/gdb` | `ok=False` `GDB_MISSING` `retryable=False` |
+| `switch.gdb action=check binary=/data/gdbcap/gdb` + `library_path` | `ok=True`，`text` = `GNU gdb (Debian 8.2.1-2+b3) 8.2.1` |
+| `switch.picos ["show version"]` | `mode=native` `exit=0`，回显含 `Execute command: show version` + `Model S3410-48TS-P` + `Software Version 9.8.7-main-EC2/6c61212b63` |
+| `switch.picos ["show | display set"]` | `mode=config`，脚本 `cli -c 'configure; show | display set; exit discard'`，回显含 `Entering configuration mode.` |
+| `switch.picos ["run show vlans"]` | `mode=config`，回显含 VLAN 端口清单 |
+| `switch.picos ["uname -m"]` | `mode=linux`，`tail = armv7l` |
+| 写操作：有 `device` + `dry_run` 默认 | `ok=True` `applied_blocks=0/1`，只出 `picos_plan.txt` |
+| 写操作：`dry_run=False` 无 `confirm` | `CONFIRM_REQUIRED`（不可重试） |
+| 写操作：`confirm` 值错 | `CONFIRM_REQUIRED` |
+| 写操作：别的 run 持有未过期锁 | `DEVICE_BUSY`（不可重试） |
+| 写操作：别的 run 的锁已过期 | 放行到 `CONFIRM_REQUIRED`（不是 `DEVICE_BUSY`） |
+| 写操作：锁的 `run_id` 是自己 | 放行到 `CONFIRM_REQUIRED`（不算冲突） |
+| 写操作：无 `device` | `INVALID_PARAMS` |
+| 命令含 `&&` | `UNSAFE_COMMAND` |
+
+⇒ 门禁顺序实测为 `UNSAFE_COMMAND → device 必填 → 设备锁 → CONFIRM_REQUIRED`，
+与设计一致；修复后「检查不存在的二进制」不再假装成功。
+
+证据文件：`D:/dsh-workspace/_probe/exec_login_verify.txt`（仓库外）。
+
+### 仍未覆盖
+
+`login_shell: "none"` 分支只有单元测试覆盖，未在真机验证——它需要账号的登录 shell
+本身就是 `/pica/bin/pica_sh`（如 `guest`），该账号当前未开通（`Permission denied`）。
+另：`stop_on_error=false` 时设备侧是否真会提交失败块的半截配置，仍未在真机制造该场景。
+
+---
+
+## ISSUE-PICOS-BATCH-1：分批补 commit 只补最后一个 config 块，前面的块被 `exit discard` 静默丢弃
+
+**位置**：`bugfix/capabilities/switch.py:1674-1708`（`_plan_picos_batches`）
+**发现者**：lead（复核 `agent-f` 把「超 200 条直接拒绝」改成自动分批的新逻辑时发现）
+
+### 现象
+
+`switch.picos` 一次最多下发 `MAX_PICOS_COMMANDS`（200）条命令。改成自动分批后，
+`_plan_picos_batches` 把命令切成多批、每批再交给 `_plan_picos_blocks` 按**模式**切块。
+原实现补 commit 时只看「整批里有没有 commit」，然后只追加到 `config_blocks[-1]`：
+
+```python
+config_blocks = [b for b in batch_blocks if b["mode"] == PICOS_MODE_CONFIG]
+...
+if config_blocks and has_write and not has_commit:
+    config_blocks[-1]["commands"].append(_PICOS_BATCH_COMMIT)
+```
+
+一个 batch 内部可能切出**多个 config 块**（中间夹一条 native 命令就会切）。这时只有
+最后一个 config 块拿到 commit，前面那些没有 commit，而 `build_picos_script` 对没有
+commit 的 config 块会在收尾补 `exit discard`（`switch.py:1547-1549`）。
+
+### 实测（直接调 `_plan_picos_batches`）
+
+200 条 `set`，第 101 条位置插一条 `show version`，末尾再加 1 条 → 2 批 4 块：
+
+| batch | mode | 命令数 | auto_commit | 块内有 commit | 修复前 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | config | 100 | **False** | **False** | 收尾 `exit discard`，**100 条 set 一条都不留** |
+| 1 | native | 1 | False | False | 正常 |
+| 1 | config | 100 | True | True | 正常 |
+| 2 | config | 3 | True | True | 正常 |
+
+而 outputs 会按 `applied_commands` 报这 100 条「已下发」——**报文说成功，设备上什么都没有**。
+
+### 修法
+
+逐块判断、逐块补，三条守卫缺一不可：
+
+1. **只处理 config 块**，native/linux 块不补。
+2. **只给含写命令的块补**：纯读的 config 块（例如只有 `show | display set`）补 commit
+   等于把「看一眼」变成「提交一次」，是能力自己制造写操作。
+3. **判据不是「块里出现过 commit」，而是「最后一条 commit 之后还有没有写命令」**：
+   反例 `set A; commit; set B; set C`——块里有 commit，但只覆盖了 A，B/C 仍未提交，
+   收尾 `exit discard` 一样丢掉。
+
+### 回归用例
+
+`tests/unit/test_capabilities_switch.py` 新增/改写 5 例：
+
+| 用例 | 守住什么 |
+| --- | --- |
+| `test_picos_splits_long_plan_into_batches_that_each_commit` | 201 条 → 2 批，每批都 commit（原 `test_picos_rejects_too_many_commands` 断言旧行为，已删除） |
+| `test_plan_picos_batches_commits_every_write_block_not_just_the_last` | 批内多 config 块都补 |
+| `test_plan_picos_batches_leaves_readonly_blocks_uncommitted` | 250 条 `show \| display set` 一个 commit 都不加 |
+| `test_plan_picos_batches_commits_again_when_commit_is_not_at_tail` | `commit` 不在末尾时再补一条 |
+| `test_plan_picos_batches_does_not_append_duplicate_commit` | 末尾已是 commit 不重复追加 |
+
+### 变异验证
+
+| 变异 | 结果 |
+| --- | --- |
+| `for block in batch_blocks` → `for block in batch_blocks[-1:]`（退化成只补最后一块） | `test_plan_picos_batches_commits_every_write_block_not_just_the_last` 1 红 |
+| 「末尾 commit 之后有无写命令」退回成「块里有没有 commit」 | `test_plan_picos_batches_commits_again_when_commit_is_not_at_tail` 1 红 |
+| 同时废掉两条「纯读块不补」守卫 | `test_plan_picos_batches_leaves_readonly_blocks_uncommitted` + `test_plan_picos_batches_does_not_append_duplicate_commit` 2 红 |
+
+### 仍未覆盖
+
+「一个 batch 内部切出 3 个以上 config 块」只有单元测试覆盖逻辑形状，未在真机验证
+设备侧是否真按块提交（真机验证需要一次下发 ≥200 条写命令，会真改设备配置，本轮未做）。
+
+---
+
+## ISSUE-CRED-LEAK-1：凭据明文落库，并经无鉴权的 `GET /api/runs/{id}` 明文返回
+
+- 发现者：lead
+- 位置：`bugfix/engine/engine.py:499-503`（`create_node_run`）、`bugfix/db/store.py:377-402`（`json.dumps` 写 `input_json`）、`bugfix/runtime.py:417`（`list_node_runs`）、`bugfix/api/app.py:190`（`_require_run`）
+- 状态：已由 lead 修复
+
+### 现象
+
+`switch.gdb action=install` 新增的 `scp_password` 参数会以明文写进
+`node_run.input_json`。这份数据经 `Runtime.get_run` 出现在
+`GET /api/runs/{run_id}` 的响应里，而**该 API 完全没有鉴权**
+（`grep 'auth|token|APIKey|Depends|middleware' bugfix/api/app.py` 零命中）。
+
+实测（`/tmp/probe_leak6.py`，真 uvicorn + TestClient）：
+
+```
+POST /api/runs          -> 201
+GET  /api/runs/{id}     -> 200（未带任何鉴权头）
+node_runs[0].input      = {"scp_password": "SUPERSECRET123"}
+PLAINTEXT IN HTTP RESPONSE: True
+```
+
+### 为什么这比「写进 YAML」更糟
+
+`Bug_Fix工作流_V1_需求与设计说明.md:311-312` 写明「凭据不得明文写入普通
+YAML、任务日志或报告」。写进 SQLite 后：库文件可以备份、可以复制、可以
+直连 sqlite 查，泄漏面比一个 YAML 文件大得多；再加上 API 无鉴权，同网段
+任何人都能读。
+
+### 修法（本轮已实现）
+
+新建 `bugfix/engine/redact.py`：
+
+- `SENSITIVE_KEY_PATTERN = re.compile(r"(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential)", re.IGNORECASE)`
+  —— 故意宽一点：多抹一个 `timeout_token` 只让排查少看到个无关值，
+  漏抹一个密码是真泄漏，代价不对称。
+- `redact_params(value)` 返回**副本**（不修改入参，入参是能力要用的那份），
+  递归 dict/list，深度上限 32，命中键整体替换 `***` 不再下探。
+- `redacted_keys(value)` 返回被抹的**键路径**（不含值），供日志说明。
+
+引擎侧（`bugfix/engine/engine.py`）：
+
+```python
+raw_params = self._interpolated_params(run, node)          # 只算一次
+nr = self.store.create_node_run(
+    run_id, node.key, iteration, attempt, redact_params(raw_params)
+)
+self.store.start_node(nr["id"])
+sensitive_paths = redacted_keys(raw_params)
+if sensitive_paths:
+    self.store.append_event(run_id, "node.params_redacted",
+                            {"paths": sensitive_paths},
+                            node_key=node.key, iteration=iteration)
+```
+
+`_dispatch_agent` 同样改为 `create_node_run(..., redact_params(merged_inputs))`。
+
+### 关键取舍：脱敏的是「落库副本」，不是「执行用的那份」
+
+`_run_capability` 内部会重新插值出另一份 `params` 交给能力，所以能力
+仍拿到真密码。**如果把执行那份也抹掉，就变成「为了安全把功能改坏」**。
+实测确认：能力收到 `{"scp_password": "SUPERSECRET123", ...}`，落库
+`{"scp_password": "***", ...}`。
+
+### 回归用例（`tests/unit/test_cred_leak.py`，25 例）
+
+| 用例 | 锁住什么 |
+| --- | --- |
+| `test_secret_is_redacted_in_persisted_node_input` | 库里 `input["scp_password"] == "***"`，非凭据键原样保留，整行序列化不含明文 |
+| `test_secret_still_reaches_the_capability` | 执行那份必须是真密码 |
+| `test_redaction_is_recorded_as_paths_without_values` | 事件 payload 只有 `["scp_password"]`，无值 |
+| `test_no_redaction_event_when_nothing_sensitive` | 无凭据时不凭空多事件 |
+| `test_api_run_detail_never_returns_plaintext_secret` | `GET /api/runs/{id}` 响应体查不到明文（第二条出口） |
+| `test_redact_params_reaches_nested_structures` | 深层 `steps[1].Password`/`nested.deep.token` 同样抹 |
+| `test_redacted_keys_reports_paths_but_never_values` | 路径形如 `steps[1].Password` |
+| 11 个敏感键 + 6 个普通键的参数化 | 正则既不漏也不滥杀 |
+
+单测**直接读 DB**而不是只断言 API：API 层加过滤也能让响应变干净，但库里
+还是明文——备份、复制 DB、直连 sqlite 都能读到，所以两条出口各断一次。
+
+### 变异验证
+
+| 变异 | 结果 |
+| --- | --- |
+| 引擎侧 `create_node_run(..., redact_params(raw_params))` → `(..., raw_params)` | 2 红（`..._persisted_node_input`、`..._api_run_detail_never_returns_plaintext_secret`） |
+| `redact_params` 遇到嵌套不再递归（`out[k] = v`） | 1 红（`test_redact_params_reaches_nested_structures`） |
+| 引擎侧不再算 `redacted_keys`（`sensitive_paths = []`） | 1 红（`test_redaction_is_recorded_as_paths_without_values`） |
+
+### 仍未覆盖
+
+- 只按键名判断，**不扫值内容**：`commands: ["user admin password hunter2"]`
+  这种把密码写在命令字符串里的形态看不出来。要覆盖得靠能力层自己声明
+  「哪几个参数是凭据」或对值做形态匹配，本轮未做。
+- 未处理 `workflow_run.bug_input_json`（run 级输入）。那里若放凭据，
+  能力既读不到、又会明文入库；正确做法是凭据走节点参数或环境变量。
+- `switch.gdb` 的 `scp_password` 仍走参数（靠本轮脱敏兜住）。更彻底的做法
+  是改从环境变量读（`ShellRunner.run` 已支持 `env=`，`_exec.py:199-201`
+  在 `dict(os.environ)` 上 merge），做到「库里、API、证据」三处都不留明文。
+
+---
+
+## ISSUE-TOPO-ACCESS-1：`inventory.for_arch` 认不出「只能串口」的设备
+
+- 发现者：agent-g（报告），lead 复核并修复
+- 位置：`bugfix/capabilities/inventory.py` 的 `for_arch` 过滤链（`no_mgmt_ip` 判据之后）与新增的 `_access_mode()`
+- 状态：已由 lead 修复
+
+### 现象
+
+lab 的 dut1 有 `mgmt_ip`（管理地址已配），但**只能过 console server**，ssh 连不上
+（`extra.mgmt_reachable: false`、`extra.access: console`）。`for_arch` 只看
+`mgmt_ip` 是否为空：
+
+```
+默认 for_arch arm --dut1 有 mgmt_ip--> 仍选中 dut1
+显式 exclude_devices: [dut1]        --> 选中 dut2
+```
+
+也就是说唯一的规避手段是调用方每次手写 `exclude_devices`。忘了就在 `deploy` /
+`switch` 阶段才超时——比一开始就不选它贵得多。
+
+### 修法
+
+`inventory.py` 新增模块级 `_access_mode(device)`：
+
+- 读 `device["extra"]["access"]`，`strip().lower()` 归一；`extra` 不是 dict 或缺键时返回 `"ssh"`。
+- **缺省值是 `ssh` 而不是「未知就排除」**：`access` 是本轮新加的字段，既有拓扑一台都没有，
+  把缺省设成不可用会让所有老拓扑一夜之间挑不到机器——那是把「补字段」变成「必须立刻全量补」。
+- 未知值（如 `weird`）按原样返回且**不当成 ssh**，调用方在 `filtered_out` 里能看到它。
+
+`for_arch` 过滤链在 `no_mgmt_ip` 之后加一条：
+
+```python
+elif require_ip and _access_mode(device) != "ssh":
+    # 「有 mgmt_ip」不等于「能 ssh 上去」。真机里存在地址配了但只有
+    # console 通的情况（当前 lab 的 dut1 就是），只看 mgmt_ip 会把它
+    # 当 ssh 目标选出来，然后在 deploy 阶段超时。
+    reason = "no_ssh"
+```
+
+`require_mgmt_ip: false` 时两条判据都不生效（它们是一组的：都在回答「能不能当
+远程目标」），保留「只需要 console」的语义。
+
+### 回归用例（`tests/unit/test_capabilities_inventory.py`，+5 例）
+
+| 用例 | 锁住什么 |
+| --- | --- |
+| `test_for_arch_skips_console_only_even_with_mgmt_ip` | 有地址但 `access=console` 被排除，`filtered_out == {"no_ssh": 1}` |
+| `test_for_arch_all_console_only_reports_no_ssh` | 全是 console 时仍报 `ARCH_NOT_AVAILABLE`，但原因写明 `no_ssh`（不是「没有这架构的机器」） |
+| `test_for_arch_missing_access_defaults_to_ssh` | 没有 `access` 的老拓扑照旧可选 |
+| `test_for_arch_access_is_case_and_space_insensitive` | `" SSH "` 与 `ssh` 等价 |
+| `test_for_arch_require_mgmt_ip_false_ignores_access` | `require_mgmt_ip: false` 时两条判据一并失效 |
+
+### 变异验证
+
+| 变异 | 结果 |
+| --- | --- |
+| `elif require_ip and _access_mode(device) != "ssh":` → `elif False:` | 2 红（`..._skips_console_only_even_with_mgmt_ip`、`..._all_console_only_reports_no_ssh`） |
+| `_access_mode` 去掉 `.strip().lower()` | 1 红（`..._access_is_case_and_space_insensitive`） |
+
+### 真机复核（2026-11-27 09:39）
+
+拿真实拓扑（仓库外 `lab_topo_full.yaml`，6 设备 / 9 链路）跑：
+
+```
+默认 for_arch arm  -> ok=True 选中=dut2 filtered_out={'no_ssh': 1}
+```
+
+修前是选中 dut1。全量 `490 passed`（原 485 + 新增 5）。
+
+### 仍未覆盖
+
+`access: none`（ssh 和 console 都不通）只有过滤逻辑覆盖，未在真实环境造过这种机器；
+`access` 的取值域没有强校验（写错成 `consle` 会被当成「不是 ssh」而排除，
+行为偏安全但不会有明确报错提示拼写错误）。
+
+---
+
+## ISSUE-PORTS-UP-1：「配前先验口 up」闸的三处缺口（边界用例 / 区间逗号 / 括号别名）
+
+- 发现者：lead（复核 agent-f 09:39 之后的新增代码时）
+- 位置：`bugfix/capabilities/switch.py` 的 `extract_physical_ports` /
+  `unsupported_port_tokens` / `parse_interface_status` / `SwitchPicosCap._check_ports_up` /
+  `run` 第 4 阶段闸；用例在 `tests/unit/test_capabilities_switch_picos.py`
+- 状态：已由 lead 修复（补强既有用例，行为代码未改）
+
+### 背景
+
+用户要求「配物理口之前必须先保证口是 up」。实现的边界是**只从写命令里抽端口**：
+只读命令（`show interface ge-1/1/1`）里也带端口名，但它不改任何东西，没有理由
+因为那个口 down 就拒绝「看一眼」。
+
+### 缺陷：这条边界其实没被用例锁住
+
+原用例 `test_picos_readonly_command_naming_a_port_does_not_trigger_check` 只断言了
+「没有下发 `show interface brief`」。但只读命令本来就 `has_write=False`，整个端口
+检查阶段都进不去，所以那半句在「从所有命令抽端口」与「只从写命令抽端口」两种实现下
+**都成立**——区分不出对错。
+
+变异验证证明了这一点：把 `for command in writes` 改成 `for command in plan`（即只读
+命令也参与抽端口），**129 passed，一条都没红**。
+
+### 修法
+
+用例加一条断言 `assert result.outputs["ports"] == []`，并在 docstring 里写清为什么
+第二个断言不可省。`ports` 这个输出记录「本次认为需要校验哪些口」，从只读命令里抽
+就会多出来——这才是能区分两种实现的观测点。
+
+行为代码未改。
+
+### 变异验证（补强后重跑）
+
+| 变异 | 结果 |
+| --- | --- |
+| `down = [p for p in ports if statuses.get(p) != "up"]` → `down = []` | 1 红（`..._refuses_config_when_any_target_port_is_down`） |
+| `for command in writes:` → `for command in plan:` | **补强前 0 红，补强后 1 红**（`..._readonly_command_naming_a_port_does_not_trigger_check`） |
+
+### 追加缺口一：区间与逗号写法会静默跳过整道闸（lead 修）
+
+`extract_physical_ports` 原本只做整词匹配 `xx-N/N-N`，实测：
+
+```
+set interface ... ge-1/1/1-4 ...        -> []
+set interface ... ge-1/1/1,ge-1/1/2 ... -> []
+```
+
+两个都返回空列表，于是端口闸认为「这条命令不涉及物理口」而整段跳过。这比没有这道
+闸更危险：调用方以为保护在，实际在一个子集上完全失效。
+
+修法（lead 初版）：拆逗号列表 + 展开区间（新增 `_PHYSICAL_PORT_RANGE_RE`），
+并加 `unsupported_port_tokens()`：写命令里出现「像端口但认不出」的写法（如 `Gi1/1/1`）
+时报 `INVALID_PARAMS` 拒绝下发，而不是当成「不涉及端口」放过去。
+
+> **注释纠正（agent-f 真机实测）**：我最初在注释里写「PicOS 的 `set interface` 确实
+> 接受区间写法」，**这是错的**。真机 S3410 / PicOS 9.8.7：
+> `set interface gigabit-ethernet ge-1/1/1-4 mtu 9000` → `ERROR: argument "ge-1/1/1-4"
+> is not valid ... rc=1`，逗号写法同样被拒。
+
+**最终实现（agent-f 改，lead 复核通过）——与上面「lead 初版」不同，以此为准：**
+
+`_PHYSICAL_PORT_RANGE_RE` 已**整个删除**，全文件无引用。现在分两个函数：
+
+- `extract_physical_ports`（`switch.py:1495`）只认单个口 `xx-N/N/N`，区间与逗号列表
+  **故意不认、也不展开**，返回 `[]`。
+- `unsupported_port_tokens`（`switch.py:1523`）把区间、逗号列表、末尾逗号（`ge-1/1/1,`）
+  都算「像端口但不认」，挑出来后 `switch.picos`（`switch.py:2106`/`:2125`）返回
+  `INVALID_PARAMS`，文案写明「这类型号本身不认区间和逗号列表，请改成每个口一条命令后重试」，
+  并给出逃生口 `require_ports_up: false`。实测 `runner.calls=[]`——一条命令都没发。
+
+为什么改成拒绝而不是展开：展开改变不了结局（设备不认就是不认，只是把一条注定失败的
+命令包装得看起来被认真处理过），且正常输入里根本不会有这种写法。**代价是少一次设备往返，
+收益是不留一条没人走的猜测分支。**
+
+实现细节：`_PORT_ITEM = r"[A-Za-z]{2,4}-?\d*(?:/\d+){1,3}(?:-\d+)?"`、
+`_PORT_LIKE_RE = re.compile(rf"^{_PORT_ITEM}(?:,{_PORT_ITEM})*,?$")`（`switch.py:1430-1432`）。
+
+用例（最终态，`tests/unit/test_capabilities_switch_picos.py`）：
+`test_extract_physical_ports_does_not_expand_range_notation`（`:1088`）、
+`..._does_not_expand_comma_list`（`:1102`）、
+`test_unsupported_port_tokens_flags_unparsable_port_like_arguments`（`:1110`）、
+`test_picos_rejects_unrecognised_port_notation_instead_of_silently_skipping`（`:1135`）、
+`test_picos_rejects_range_notation_instead_of_expanding_it`（`:1167`）。
+
+lead 在最终实现上重做的 2 次变异（均精准触发）：
+`_PORT_LIKE_RE` 退回只认单口 ⇒ **2 红**（`..._does_not_expand_comma_list`、
+`..._flags_unparsable_port_like_arguments`）；
+把 `if suspicious:` 改成 `if False:`（拒绝分支失效）⇒ **2 红**
+（`..._rejects_unrecognised_port_notation...`、`..._rejects_range_notation...`）。
+
+### 追加缺口二：括号别名端口解析不出来，导致 up 的口永远配不上去（agent-f 修）
+
+真机 `show interface brief` 里 40G/100G 口带内部编号后缀：
+
+```
+te-1/1/1(49)    Enabled     Down    Disabled      Full    Auto
+```
+
+旧代码拿 `words[0]` 整个匹配端口正则，`te-1/1/1(49)` 必然失败 → 整行跳过 →
+调用方查不到该口状态 → 当成「未知」→ `PORT_NOT_UP`，**即使口是 up 也配不上去**。
+修法：先 `words[0].split("(", 1)[0].strip()` 剥括号后缀再识别。
+
+新增 2 个用例（`test_parse_interface_status_strips_bracketed_port_alias`、
+`test_picos_allows_config_on_bracketed_te_port_that_is_up`），变异验证（去掉 `.split("(")`
+→ 2 红）。
+
+### 测试文件已拆分（agent-f，按用户 m02463 #7）
+
+`tests/unit/test_capabilities_switch.py`（3076 行 / 136 例）拆成 4 个能力文件 + 1 个共享
+夹具文件，**用例总数不变**：
+
+| 文件 | 行数 | 用例 |
+| --- | --- | --- |
+| `tests/unit/test_capabilities_switch.py` | 690 | 32（纯函数门禁 + snapshot + configure） |
+| `tests/unit/test_capabilities_switch_picos.py` | 1559 | 70（picos 全部，含端口闸） |
+| `tests/unit/test_capabilities_switch_gdb.py` | 505 | 21（gdb check/install/run） |
+| `tests/unit/test_capabilities_switch_locks.py` | 266 | 13（四能力设备锁互斥） |
+| `tests/unit/switch_test_helpers.py` | 238 | —（16 个共享夹具，不以 `test_` 开头） |
+
+共享夹具单独成文件而不是各抄一份：`FakeRunner` 抄两份后改一处忘另一处，两个文件
+就会用不同方式解释同一个假设备，这种不一致比少几个用例更难发现。
+
+拆分后本席复核：全量 **510 passed**；本条的 7 个相关用例（5 个端口写法 + 2 个括号别名）
+都在 `test_capabilities_switch_picos.py` 里且全过；3 次变异重跑仍精准触发
+（关掉区间展开 3 红 / 关掉可疑写法拒绝 1 红 / 关掉括号剥离 2 红）。
+
+### 仍未覆盖
+
+`parse_interface_status` 的列宽/描述文字歧义只用固定表格样本覆盖，没在多种 PicOS
+版本的 `show interface brief` 实际输出上跑过；`*down`（非管理性 down）与
+`err-disabled` 的解析只有单测。
+
+---
+
+## ISSUE-TOPO-AVAIL-1：`available: false` 是个无效字段，写 `access` 里会留假事实
+
+**位置**：`bugfix/capabilities/inventory.py:1412`（`_is_available`）、`:2097`（`for_arch` 过滤链）
+**发现者**：lead
+**状态**：已修复
+
+### 现象
+
+`agent-g` 为响应「dut1 连接太不稳定，标为不可用」的决定，在拓扑里写了三件事：
+`access: console`、`mgmt_reachable: false`、新增 `available: false`。
+
+实测（lead）：
+
+```
+topo 里 dut1 同时有 access: ssh + available: false  →  for_arch arm 仍选中 dut1
+```
+
+`available` 这个键在 `inventory.py` 里**根本没有读取点**（`grep available` 只命中无关的
+`available_arches`）。也就是说它是个装饰字段：写进去没有任何效果，而真正让 dut1 被排除的
+是 `access: console`。
+
+### 为什么这是缺陷而不只是「字段名没对上」
+
+把一台 **ssh 确实可达** 的机器写成 `access: console`，是在资产库里记一条**假事实**：
+
+- `notes` 里同时写着「11:12 用户实测 ssh 登录成功」和 `access: console`，自相矛盾；
+- 下一个人按 `access: console` 去找串口线，会发现串口 server 上的会话其实是同一台机器的 ssh；
+- 将来有人想恢复使用时，`notes` 第 11 条教他「把 access 改回 ssh、available 改回 true」——
+  而 `available` 改不改都没用，只有 `access` 起作用。这条指引会把人引到错的地方。
+
+根因是把**两个不同问题**塞进了一个字段：
+- `extra.access` 回答「**能不能**连上、用什么连」（`ssh`/`console`/`none`）——是**事实**；
+- 「**要不要**拿它跑自动化」——是**策略**，随人的决定变，与设备能力无关。
+
+### 修法
+
+1. 新增 `_is_available(device) -> bool`（`inventory.py:1412`）：读 `extra.available`，
+   缺省 `True`。`False`/`false`/`no`/`0`/`off`/`disabled` 都算停用；**其余值（含 `None`、
+   无法解析的字符串）按可用**——宁可多选一台，也不要因为写错一个值让整批机器消失。
+2. `for_arch` 过滤链在 `no_ssh` 之后插入（`inventory.py:2097`）：
+   ```python
+   elif not _is_available(device):
+       reason = "unavailable"
+   ```
+   **刻意不受 `require_mgmt_ip` 控制**：`require_mgmt_ip=false` 说的是「串口也行」（可达方式
+   的偏好），而 `available=false` 说的是「这台不许跑自动化」，两者无关。把停用的机器选给
+   调用方，等于让它在几十秒后才因为超时失败——比直接报错更糟。
+3. 拓扑文件：dut1 恢复 `access: ssh` + `mgmt_reachable: true`（事实），保留
+   `available: false`（策略）；`max_concurrent_ssh` 由 `1` 改为 `3`（与 notes 第 10 条查到的
+   iptables `connlimit --connlimit-above 3 --connlimit-mask 0` 一致，原值 1 与根因矛盾）。
+
+### 用例（`tests/unit/test_capabilities_inventory.py`，+5）
+
+| 用例 | 守住什么 |
+| --- | --- |
+| `test_for_arch_skips_device_marked_unavailable` | `available: false` 会被排除，`filtered_out={'unavailable': 1}` |
+| `test_for_arch_unavailable_is_not_skipped_by_relaxing_ip_requirement` | 放宽 `require_mgmt_ip` **不会**让停用机器复活 |
+| `test_for_arch_available_defaults_to_true` | 老拓扑没写 `available` 仍可选 |
+| `test_for_arch_available_accepts_common_false_spellings` | 6 种假值算停用，6 种真值/异常值按可用 |
+| `test_available_does_not_change_access_fact` | `available: false` 不改写 `access` |
+
+### 变异验证（lead 亲自做，3 次全部精准触发）
+
+| 变异 | 结果 |
+| --- | --- |
+| `elif not _is_available(device):` → `elif False and not _is_available(device):` | **2 红**（`..._skips_device_marked_unavailable`、`..._is_not_skipped_by_relaxing_ip_requirement`） |
+| `raw is None: return True` → `return False`（缺省改 false） | **17 红**（所有没写 `available` 的老用例一起红） |
+| `elif not _is_available(device):` → `elif require_ip and not _is_available(device):`（受 `require_mgmt_ip` 控制，即修法前的错误版本） | **2 红**（同上两个） |
+
+第三条最值得记：它证明「不受 `require_ip` 控制」这个取舍是被用例锁住的，不是随手写的。
+
+### 仍未覆盖
+
+- `available` 的语义只在 `for_arch` 里生效，`inventory.find` 仍会返回停用设备——这是**刻意**的
+  （`find` 是查询「库里有什么」，不是「能拿哪台跑」），但意味着调用方若用 `find` 选机就会
+  绕过这道过滤。当前只有 `for_arch` 承担选机职责，故未处理。
+- 拓扑里 `available: false` 与 `unavailable_reason` 是自由文本，没有 schema 校验拼写。
+
+## ISSUE-EXEC-ARGV-1：本机 `local` 执行通道的命令被 Windows WSL 启动器预先展开，变量/循环全失真且退出码仍是 0
+
+- 位置：`bugfix/capabilities/_exec.py`（`_resolve_local_shell()` 与 `_wrap` 的 `local` 分支）
+- 发现者：lead（按用户 m07193「按阻塞程度一个个修复吧」逐条修阻塞清单第 1 条时定位）
+- 状态：已由 lead 修复
+
+### 现象
+
+用真 `ShellRunner`（`TargetDef(key="control", kind="local")`）在本机跑：
+
+| 命令 | 期望 | 修复前实际 |
+| --- | --- | --- |
+| `X=HELLO; echo "MARK:$X"` | `MARK:HELLO` | `MARK:`，**exit=0** |
+| `for i in 1 2 3; do echo "n=$i"; done` | `n=1` / `n=2` / `n=3` | `n=` / `n=` / `n=`（只跑一轮） |
+| `echo "E=$BUGFIX_T"`（`env={"BUGFIX_T":"XYZ"}`） | `E=XYZ` | `E=`（`env=` 完全失效） |
+| `false \| true; echo "r=$?"` | `r=1`（pipefail） | 时好时坏 |
+| `echo "home=$HOME"` | `home=/home/<user>` | 正常（父进程环境里有的变量不受影响） |
+| `echo "now=$(echo INNER)"` | `now=INNER` | 正常 |
+
+`set -x` 的追踪输出给出了决定性证据：
+
+```
++ X=HELLO
++ echo MARK:
+```
+
+⇒ **bash 收到的脚本里 `$X` 已经被替换成空串了**。不是 bash 的展开问题，是脚本文本在到达 bash 之前就被外层展开过一次。
+
+### 根因
+
+Windows `CreateProcess` 在 argv[0] 不是绝对路径时，按 **「app 目录 → 当前目录 → `System32` → Windows → PATH」** 的顺序搜索可执行文件。`C:\Windows\System32` 排在 PATH 前面，所以裸 `"bash"` 命中的不是 PATH 里那个 MSYS bash，而是 **WSL 启动器 `C:\Windows\System32\bash.exe`**。
+
+那个启动器在把参数转交给 WSL 内的 bash 之前，会按**父进程环境**把 argv 里的 `$NAME` 预先展开一遍。于是脚本内部自己赋的变量、循环变量、`env=` 传进去的变量全部变成空串。
+
+实测对照（脚本 `X=HELLO; echo "MARK:$X"`，`env={"BUGFIX_T":"XYZ"}`）：
+
+| argv[0] | `$X` | `$BUGFIX_T` |
+| --- | --- | --- |
+| 裸 `"bash"`（实际命中 System32 启动器） | `MARK:`（吞） | `E=`（吞） |
+| `C:\Windows\System32\bash.exe` | `MARK:`（吞） | `E=`（吞） |
+| `shutil.which("bash")`（winuxcmd MSYS bash） | **`MARK:HELLO`** | **`E=XYZ`** |
+| `C:\Program Files\Git\bin\bash.exe` | **`MARK:HELLO`** | **`E=XYZ`** |
+
+`\$X` 转义挡不住；把 `$PATH` 展开成带括号的文本后还会报 `bash: -c: line 1: syntax error near unexpected token '('`。
+
+**最危险的一点：退出码仍然是 0。** 「命令没跑对」被当成成功，调用方（尤其是 `build.run` 这类按 `exit_code == 0` 判门禁的）永远不会知道脚本其实什么都没干。
+
+### 影响面
+
+- 只影响 `TargetDef.kind == "local"`（本机执行）。`ssh` 分支的 argv[0] 是 `C:\Windows\System32\OpenSSH\ssh.EXE`（`shutil.which("ssh")` 实测），不受搜索顺序影响；远端命令是当作**普通 argv 元素**传过去的，没有二次展开。编译机上的真机 build 已验证过（ISSUE-BUILD-MOTD-1 修复后 10/10 断言通过）。
+- 影响所有走本机 `local` 的节点：`reproduce` / `deploy` / `verify_fix` / `regression`（`definitions/bug_fix.yaml` 里这四台的 `target` 都是 `control_local`），以及任何在 `local` target 上跑测试套件的场景。
+
+### 修法
+
+解析出**绝对路径**再启动，绕开 `CreateProcess` 的搜索顺序：
+
+```python
+_LOCAL_SHELL: str | None = None
+
+def _resolve_local_shell() -> str:
+    global _LOCAL_SHELL
+    if _LOCAL_SHELL is None:
+        _LOCAL_SHELL = shutil.which("bash") or "bash"
+    return _LOCAL_SHELL
+```
+
+`_wrap` 的 `local` 分支改为先取 `shell = _resolve_local_shell()`，再拼 `[shell, "-c"/"-lc", inner]`。
+
+### 考虑过但没采用的方案
+
+| 方案 | 为什么不采用 |
+| --- | --- |
+| 把脚本写临时文件、`cwd=<tempdir>`、`argv=["bash", "run.sh"]` | 能保住变量（实测 `read` 也能用），但本机那两个真 bash（winuxcmd / Git bash）**读不到**任何形式的脚本路径——`D:\...`、`D:/...`、`/d/...`、`/mnt/c/...` 全部 `No such file`；唯一能读到 `/mnt/c/...` 的是 WSL 启动器，而它正是吞变量的那个。 |
+| `bash -s` + 脚本走 stdin | 变量保住了，但脚本自己的 `read -r L` 会抢走 stdin（实测 `rc=2`、语法错），对需要交互的脚本不可用。 |
+| 全局把 `bash` 换成 `sh` | 本机 `sh` 也是 winuxcmd 包装器（`-c` 路径碰巧正常），但丢掉 bash 语义（`pipefail`、数组），不值得为规避一个环境问题降级语言。 |
+| 只在 `os.name == "nt"` 时启用 | 没必要——`shutil.which("bash")` 在 Linux/macOS 上返回的也是正确的绝对路径，统一处理更简单。 |
+
+### 回归用例（`tests/unit/test_exec_wrap.py`，共 15 例）
+
+断言 argv 形状（纯函数，不起进程）：
+
+| 用例 | 断言 |
+| --- | --- |
+| `test_default_local_still_uses_bash_login_shell` | `argv[0] == _resolve_local_shell()`、`argv[1:] == ["-lc", "set -o pipefail; echo MARK"]` |
+| `test_plain_local_uses_non_login_bash` | `argv[0] == _resolve_local_shell()`、`argv[1:] == ["-c", "set -o pipefail; echo MARK"]` |
+
+真起进程跑真脚本（**这才是真锁住本缺陷的那组**——形状对也可能选错可执行文件）：
+
+| 用例 | 断言 |
+| --- | --- |
+| `test_local_runner_keeps_shell_variables` | `X=HELLO; echo "MARK:$X"` → stdout 含 `MARK:HELLO` |
+| `test_local_runner_keeps_loops_intact` | `for i in 1 2 3` → `stdout.split() == ["n=1","n=2","n=3"]` |
+| `test_local_runner_honours_env_argument` | `run(env={"BUGFIX_PROBE_T":"XYZ"})` → stdout 含 `E=XYZ` |
+| `test_local_runner_propagates_exit_code` | `exit 42` → `exit_code == 42` |
+
+### 变异验证
+
+把 `_wrap` 的 `local` 分支里 `shell = _resolve_local_shell()` 改回 `shell = "bash"`：
+
+```
+FAILED test_exec_wrap.py::test_default_local_still_uses_bash_login_shell
+FAILED test_exec_wrap.py::test_plain_local_uses_non_login_bash
+FAILED test_exec_wrap.py::test_local_runner_keeps_shell_variables
+FAILED test_exec_wrap.py::test_local_runner_keeps_loops_intact
+FAILED test_exec_wrap.py::test_local_runner_honours_env_argument
+5 failed, 10 passed
+```
+
+恢复后 15 passed，全量 **519 passed**（修复前基线 515）。
+
+`test_local_runner_propagates_exit_code` 不红是预期的：它的脚本里只用了 `X=1`（赋值后没用 `$X`），退出码透传本身与变量展开无关；保留它是为了确认脚本没有因为外层拆散而变得「跑不完就退出」。
+
+### 仍未覆盖
+
+- 只在 Windows + 本机 MSYS bash（`GNU bash, version 5.3.20(1)-release (x86_64-pc-msys)`）上验证过。Linux/macOS 上 `shutil.which("bash")` 恒返回绝对路径，按代码路径应该无差异，但未实跑。
+- 没有覆盖「PATH 上唯一能找到的 bash 就是 WSL 启动器」这种环境。此时 `_resolve_local_shell()` 会返回启动器路径，症状照旧——这是刻意的取舍（见 `_resolve_local_shell` docstring：换回裸名只会让行为更难预测，真正的解法是让 PATH 上有真 bash），但平台目前不会因此报错或告警。
+
+## ISSUE-DEPLOY-VERIFY-TARGET-1：`deploy.run` 把设备版本回读发到控制机上执行
+
+### 现象
+
+`deploy.run` 一次要做两件发生在**两台不同机器**上的事：
+
+1. 把固件推出去（`scp` 或 `curl --tftp`）——必须从控制机发起，因为产物在编译机上、控制机才有到设备的通路；
+2. 回读设备版本（`show version` 之类）——只能由设备自己回答。
+
+但旧实现两条命令都走**同一个 runner**（`params["__runner__"]`，即节点的 `target`）。`definitions/bug_fix.yaml` 里 `deploy` 的 `target` 是 `control_local`（`kind: local`），于是 `show version` 被发到控制机的 bash 上。
+
+实测（探针给 `target: control_local` + SpyRunner）：
+
+```
+-> scp -o BatchMode=yes -o StrictHostKeyChecking=no /tmp/x.bin 192.0.2.21:/data/x.bin
+-> show version
+```
+
+两条命令都到了同一个 runner。后果有两种，后者更糟：
+
+- 控制机上没有 `show` → `command not found` → `VERIFY_FAILED`，红得莫名其妙（部署其实成功了）；
+- 控制机上碰巧有同名命令 → 返回一个看起来正常、其实与设备无关的输出 → 被当成「部署后版本校验通过」，**这是假阳性**。
+
+### 为什么这是缺陷而不只是「配置没写对」
+
+`deploy.run` 的契约里 `verify_cmd` 是**必填**（缺了报 `MISSING_VERIFY_CMD`，见 `test_deploy_without_verify_cmd_is_not_success`），设计 §8.3 也明确要求「部署后回读版本并比对」。也就是说平台承诺「我确认过设备在跑新版本」，而实际确认的是控制机。承诺与行为不一致，属于缺陷。
+
+设计文档 `Bug_Fix工作流_V1.1_设计补全.md` §1.6 把 `targets` 定位成配置项（`code_linux`/`control_local`/`lab_sw`），§8.3 要求 `verify_cmd` + 版本比对，但**没有**规定 verify 该走哪条通道——这一条是本 ISSUE 补的。
+
+### 修法
+
+引擎侧多注入一条通道，能力侧按用途分别取用：
+
+1. `bugfix/engine/engine.py`（`params.setdefault("__runner__", ...)` 之后）：读 `params.verify_target`，非空时校验它在 `self.wf.targets` 里，否则 `raise EngineError(f"verify_target {verify_key!r} 未在定义中声明")`；通过后 `params.setdefault("__verify_runner__", ShellRunner(verify_target, default_timeout=default_timeout))`。同时把 `default_timeout = int(node.timeout_sec or self._defaults["node_timeout_sec"])` 提成局部变量，两条通道共用同一个超时来源。
+2. `bugfix/capabilities/deploy.py` 新增 `_resolve_verify_runner(ctx, params, fallback, default_timeout) -> tuple[Any, str | None]`：优先 `params["__verify_runner__"]`；否则回落 `fallback`（= 部署通道，保持旧行为）并在第二返回值里说明「verify_cmd 将走部署通道，若该通道不是设备自身，回读到的版本与设备实际版本无关」。
+3. `run()` 里 `verify_runner, verify_note = _resolve_verify_runner(...)`；`verify_note` 非空时 `ctx.log_warn` 并写进日志首部；`verify_cmd` 改用 `verify_runner.run(...)`。
+4. `verify_cmd` 调用**不传 workdir**：`workdir` 属于部署通道（`ctx.workdir` 来自部署 target），设备上没有这个目录，带过去会撞 `ShellRunner` 的 `exit 97`，让「校验命令本身没问题」被判成基础设施失败。
+5. `definitions/bug_fix.yaml` 的 `deploy` 节点 params 加 `verify_target: device_picos`，带注释说明为什么这一行不能省。
+
+不给 `verify_target` 时行为完全不变（向后兼容），只在日志里点明回落到哪条通道。
+
+### 回归用例
+
+`tests/unit/test_capabilities_a.py`（+3，本席写）：`test_deploy_verify_cmd_uses_verify_runner_not_deploy_runner`（`scp` 落部署通道、`show version` 落设备通道）、`test_deploy_verify_runner_gets_no_workdir`（verify 的 `workdir is None`，而部署通道仍带 workdir）、`test_deploy_without_verify_runner_warns_but_still_works`（回落仍成功，但日志里必须出现「verify_cmd 将走部署通道」）。
+
+`tests/unit/test_target_injection.py`（+4，本席写，新建文件）：`test_verify_target_injects_a_second_runner`、`test_undeclared_verify_target_fails_loudly`（断言节点 `FAILED` + 错误文本含 `no_such_target` + 能力没被调用）、`test_without_verify_target_only_one_runner`、`test_blank_verify_target_is_treated_as_absent`。
+
+写测试踩的坑：① 日志不在 `result.outputs["logs"]` 里，`logs` 是 `_save_log` 写进 artifact 的正文，得读 `result.outputs["log_artifact_id"]` 对应的文件；② 第二版把「未声明 target」写成 `pytest.raises(EngineError)` 失败——`_run_capability` 会把未捕获异常包成 `CAPABILITY_CRASH` 记到 `node_run.error`，所以断言要落在节点状态与错误文本上。
+
+### 变异验证（lead 亲自做，3 次全部精准触发）
+
+| 变异 | 结果 |
+| --- | --- |
+| `_resolve_verify_runner` 里 `if injected is not None` → `if False` | **2 红**（`..._uses_verify_runner_not_deploy_runner`、`..._gets_no_workdir`） |
+| `verify_runner.run(...)` 加回 `workdir=...` | **1 红**（`..._gets_no_workdir`） |
+| 引擎侧 `if isinstance(verify_target_key, str) and ...` → `if False` | **2 红**（`test_verify_target_injects_a_second_runner`、`test_undeclared_verify_target_fails_loudly`） |
+
+恢复后 526 passed（本条修复前基线 519）。
+
+### 仍未覆盖
+
+- `reproduce`/`verify_fix`/`regression` 三个节点的 target 仍是 `control_local`。它们整条链路都在设备上跑才合理（`repro.run` 是「在设备上跑复现命令序列」、`test.run` 是「在设备上跑测试套件」），但设备上到底有没有可用的测试套件形态（PicOS 未必有 pytest）未确认，所以本轮只修 `deploy` 这一处**语义上一半在控制机、一半在设备**的混合链路。
+- 真机未验证：`verify_target` 指向真实设备、经真 ssh 跑 `show version` 的端到端未做（本轮只在假 runner 层验证通道分流）。
+
+## ISSUE-INPUT-DEFAULTS-1：schema 里的 `default` 从未生效，12 处 `{{ inputs.* }}` 全插值成 None
+
+- **发现者**：lead
+- **状态**：已由 lead 修复
+- **位置**：`bugfix/runtime.py` 的 `create_run` / 新增 `_apply_schema_defaults` / `_schema_of`
+- **发现时间**：2026-11-27
+
+### 现象
+
+用最小合法输入建 run：
+
+```python
+run = Runtime(...).create_run({"bug_id": "22012", "title": "t"})
+run["bug_input"]   # -> {'bug_id': '22012', 'title': 't'}
+```
+
+`schemas/bug_fix_input.json` 明明给 `deploy_method` 声明了 `default: "tftp"`、
+给 `regression_suite` 声明了 `default: "smoke"`，但两者都不在 `bug_input` 里。
+
+把生产的节点参数拿出来插值（`interpolate(dict(node.params), scope)`）：
+
+```
+[deploy]     target='control_local' device=None device_host=None artifact=None
+             method=None verify_cmd=None expect_version=None verify_target='device_picos'
+[verify_fix] target='control_local' device=None suite=None expect=None
+[regression] target='control_local' device=None suite=None
+```
+
+⇒ `definitions/bug_fix.yaml` 里 12 处 `{{ inputs.* }}` 全部插值成 `None`。
+
+### 根因
+
+`Runtime.create_run` 只做校验、不做补齐：
+
+- `bugfix/engine/engine.py:159` 的 `validate_schema` 支持 type / properties /
+  required / additionalProperties / items / enum / const / oneOf / minimum /
+  maximum / minLength / maxLength，**没有任何一处读 `default`**。
+- `bugfix/runtime.py` 的 `_validate_input` 只调 `validate_schema`。
+
+**而 `intake.normalize` 确实补了默认值——补在了没人读的地方**：
+
+- `bugfix/capabilities/intake.py:218-222` 补 `deploy_method`（`_DEFAULT_DEPLOY_METHOD = "tftp"`，`intake.py:59`）、`:227` 补 `regression_suite="smoke"`，记进 `outputs["defaults_applied"]`。
+- 这些值写进 `context.intake.output.normalized`。
+- 但 `run["bug_input"]` 在 `create_run` 之后**永不更新**（`store.py` 里没有更新 `bug_input` 的方法，只有 `update_run_context`），而 `_scope()`（`engine.py:1094-1106`）的 `inputs` 就是 `run["bug_input"]`。
+- 更关键：`grep -n "nodes\.intake" definitions/bug_fix.yaml report/bug_fix.md` → **零命中**。`report` 节点的 `bindings` 只有 `inputs` 与各能力输出，**不读 `nodes.intake.output`**。
+
+⇒ `intake.normalize` 的归一结果没有任何消费者，是纯死胡同节点。默认值算了、存了、没人看。
+
+### 为什么这是「严重」而不只是「默认值没用上」
+
+默认值失效的直接后果不是「少一个便利功能」，而是**下游节点拿着 `None` 去执行**：
+
+- `deploy` 节点 `method=None` → `deploy.py:220` 的 `params.get("method") or "scp"` 兜到 `"scp"`，与 schema 声明的 `tftp` 不一致；随后因为缺 `dest` 直接 `MISSING_DEPLOY_PARAM`。
+- `regression` 节点 `suite=None` → `test.run` 的 `_as_command(None)` → `[]` → `MISSING_SUITE` 不可重试失败。
+
+即：**工作流在「用户已经按 schema 期望填写」的情况下依然必失败，而失败信息指向的是「你没给 suite」，不是「平台的默认值没生效」**。这种错位会让人反复去补输入，而真正的 bug 在平台侧。
+
+### 修法
+
+`bugfix/runtime.py`：
+
+1. `create_run` 在 `_validate_input` **之前**插入 `bug_input = self._apply_schema_defaults(wf, bug_input)`。
+   顺序不能反：有默认值的必填字段应当在补齐之后满足 `required`。
+2. 新增 `_apply_schema_defaults(wf, bug_input) -> dict`：
+   - 取 `schemas` 的 `properties`，对 `key not in bug_input` 且 `spec` 带 `default` 的键补 `copy.deepcopy(spec["default"])`；
+   - **只补缺失的键**：显式传 `None` 不覆盖（`None` 在本套定义里有「没配」的语义，替调用方改写等于替他做决定）；
+   - **只补第一层**：本仓 schema 目前没有任何嵌套 `default`，不预先写一套没人验证过的深层合并规则；
+   - **返回新 dict**，不改入参。
+3. 抽出 `_schema_of(wf)` 供 `_apply_schema_defaults` 与 `_validate_input` 共用，避免两处各写一份「内联 dict 还是文件引用」的解析逻辑（就是 ISSUE-GATE-SHA-1 那样的分叉起点）。
+
+补齐后写进 `bug_input_json` 的是**下游真正读到的那一份**，与调用方传的原文不再相同——这是有意的，注释里写明了理由。
+
+### 回归用例（`tests/unit/test_input_defaults.py`，6 条）
+
+| 用例 | 锁什么 |
+| --- | --- |
+| `test_defaults_land_in_bug_input` | 默认值必须落在 `run["bug_input"]`（而不是某个节点输出） |
+| `test_defaults_are_visible_through_interpolation` | 直接跑生产 `deploy`/`regression` 节点参数，断言插值出 `tftp`/`smoke` |
+| `test_explicit_value_is_not_overwritten` | 显式传 `scp` 就保持 `scp` |
+| `test_explicit_none_is_not_overwritten` | 显式传 `None` 抛 `InputValidationError`，不被悄悄替换 |
+| `test_callers_dict_is_not_mutated` | 补齐返回新 dict，不改入参 |
+| `test_no_schema_means_no_defaults` | 定义没声明 `inputs_schema` 时不能凭空造默认值 |
+
+### 变异验证
+
+把 `create_run` 里的 `bug_input = self._apply_schema_defaults(wf, bug_input)` 整行删掉：
+
+```
+FAILED tests/unit/test_input_defaults.py::test_defaults_land_in_bug_input
+FAILED tests/unit/test_input_defaults.py::test_defaults_are_visible_through_interpolation
+2 failed, 4 passed
+```
+
+报错原文：`AssertionError: assert None == 'tftp'` / `where None = interpolate('{{ inputs.deploy_method }}', ...)`。恢复后 6 passed，全量 **526 → 532 passed**。
+
+### 仍未覆盖
+
+- **`intake.normalize` 的 `normalized` 仍无消费者**。本 issue 修的是「默认值从哪来」，没有动「归一结果给谁用」。生产定义里 `report` 节点不读 `nodes.intake.output`，所以 `intake` 的缺失字段补 `None`、`defaults_applied` 这些仍然只落在节点输出里。要么让下游读它，要么把 `intake` 降级成纯校验——需产品决定，本轮不动。
+- **`{{ x | default(...) }}` 过滤器仍未实现**。设计文档 `Bug_Fix工作流_V1.1_设计补全.md:615` 要求「`default()`、`length`、`map`、`all`、`any`」，实际 `bugfix/engine/expr.py` 的 grammar 只到 `or_expr → and_expr → not_expr → comparison → atom`，没有管道运算符；`_INTERP_RE` 会把整串 `inputs.a | default('smoke')` 当一条路径名去查，查不到返回 `None`。生产 YAML 里一处 `default(` 都没有（当初就绕开了）。是补实现还是改文档，需决定。
+- **`deploy` 节点仍缺 `dest`**。默认值修好后 `method` 能正确取到 `tftp`，但 `tftp` 分支虽允许空 `remote_name`，`scp`/`usb`/`local` 都要求 `dest`。生产 YAML 没有 `dest` 参数 ⇒ 只要不是 tftp 就仍是 `MISSING_DEPLOY_PARAM`。谁提供设备上的目标路径（新增输入字段 / 按 method 给不同默认）需决定。
+- 只有 `deploy_method` 与 `regression_suite` 两个字段带 `default`；其余 10 处 `{{ inputs.* }}`（`device`/`repo`/`base_ref`/`build_command`/`build_artifact_globs`/`device_host`/`deploy_verify_cmd`/`expect_version`/`verify_suite`）本就没有默认值，仍靠调用方给。
+
+## ISSUE-TARGETS-OVERLAY-1 部署地址只能手改 YAML，改完就会跟着 commit 推出去
+
+- **位置**：`bugfix/engine/loader.py`（`merge_targets_overlay` / `load_targets_overlay`）、`bugfix/runtime.py`（`_load_targets_overlay` / `_OVERLAY_FILENAMES`）、`definitions/targets.local.yaml.example`
+- **严重度**：中（阻塞第 4 条「占位符改真实地址」）
+- **状态**：已修复（本会话，lead）
+
+### 现象
+
+`definitions/bug_fix.yaml` 里三个 target 的地址全是 RFC 2606 占位符：
+
+```yaml
+targets:
+  code_linux:   { kind: ssh, host: build-host.example.internal, user: dev }
+  device_picos: { kind: ssh, host: dut.example.internal,       user: admin }
+  control_local: { kind: local }
+```
+
+要真跑就必须改成真实地址。而这份 YAML 是要进公开仓库的，于是形成死结：
+
+- 不改 → `ssh build-host.example.internal` 必然 DNS 失败，13 个节点一个都跑不起来；
+- 改了 → `git status` 里出现 `M definitions/bug_fix.yaml`，不知道的人一个 `git commit -a` 就把内网拓扑推出去；
+- 每次都改、改完再改回来 → 无法复现上一次跑的是什么地址，出事没得回溯。
+
+这不是「谁不小心」的问题，是**没有地方放环境相关配置**。
+
+### 修法
+
+引入本地覆盖文件，仓库里永远是占位符：
+
+1. `bugfix/engine/loader.py` 新增 `merge_targets_overlay(raw, overlay, *, where)`：
+   - 只允许覆盖 `targets`。写 `nodes`/`gates`/`loops` 直接 `DefinitionError`——那些是工作流逻辑，不该因环境而变（否则同一份 bug 换台机器跑的流程都不一样）。
+   - **按 target key 逐字段覆盖**，不是整段替换：覆盖文件只写 `host` 时，`kind`/`user` 保留定义里的值。这样覆盖文件通常只有两行。
+   - `extra` 做**浅合并**：只改 `login_shell` 不会把同 target 的其他 extra 键丢掉。
+   - 覆盖文件里出现未声明的 target key → 报错并列出可选项。理由：拼错 key（`code_linx`）若静默忽略，人以为配好了、实际还在用占位符，这类「配置写了却没作用」最难查。
+2. `load_targets_overlay(path)` 读文件；不存在返回 `{}`（覆盖是可选的）。
+3. `load_workflow_def(_text)` 加 `overlay=` 参数。**返回的原文仍是合并前那份**——原文入库用于版本追踪，本地覆盖不该改变它的身份，否则两台机器跑同一个 commit 会有不同 sha。
+4. `bugfix/runtime.py` 新增 `_load_targets_overlay()`：先看 `$BUGFIX_TARGETS_OVERLAY`，再看 `definitions/targets.local.yaml`；都不存在返回 `None`；**读失败抛 `RuntimeError_`**——配了却读不懂时静默回落，等于拿占位符去连设备。
+5. `_OVERLAY_FILENAMES = frozenset({"targets.local.yaml", "targets.local.yml"})`：`_load_definitions` 用 `glob("*.y*ml")` 扫目录，覆盖文件也在里面，必须跳过，否则每次启动都打一条「定义加载失败 targets.local.yaml 缺少必填字段 id」的假错误。
+6. `definitions/targets.local.yaml.example` 提供模板（含 `BUGFIX_TARGETS_OVERLAY` 用法、支持字段表、三条注意事项）；`.gitignore` 排除 `definitions/targets.local.y*ml`。
+
+### 用例（`tests/unit/test_targets_overlay.py`，15 例）
+
+| 用例 | 锁住什么 |
+| --- | --- |
+| `test_overlay_replaces_host_but_keeps_other_fields` | 只写 host 时 kind/user 保留 |
+| `test_overlay_merges_extra_instead_of_replacing_it` | extra 浅合并 |
+| `test_overlay_does_not_touch_unlisted_targets` | 未提及的 target 不动 |
+| `test_overlay_with_unknown_target_key_fails_loudly` | 拼错 key 报错并列出可选项 |
+| `test_overlay_rejects_non_target_keys` | nodes 等键被拒 |
+| `test_overlay_with_non_mapping_target_patch_fails` | 值必须是映射 |
+| `test_empty_overlay_leaves_definition_untouched` | 空覆盖无副作用 |
+| `test_merge_returns_new_dict_and_does_not_mutate_input` | 不改入参 |
+| `test_load_targets_overlay_missing_file_is_empty` | 文件不存在返回 `{}` |
+| `test_load_targets_overlay_rejects_broken_yaml` | 坏 YAML 抛错 |
+| `test_runtime_picks_up_local_overlay` | Runtime 真的应用了覆盖 |
+| `test_runtime_skips_overlay_file_as_definition` | 覆盖文件没被当定义（连日志一起断言） |
+| `test_runtime_env_var_overlay_wins` | 环境变量优先于同目录文件 |
+| `test_runtime_raises_on_broken_overlay` | 坏覆盖抛错而非静默回落 |
+| `test_runtime_without_overlay_behaves_as_before` | 无覆盖时行为不变 |
+
+### 变异验证
+
+| 变异 | 结果 |
+| --- | --- |
+| extra 改成整段替换（去掉浅合并分支） | **1 红**（`..._merges_extra_instead_of_replacing_it`） |
+| 未声明 target key 改成 `continue` 静默跳过 | **1 红**（`..._with_unknown_target_key_fails_loudly`） |
+| 去掉 `if p.name in _OVERLAY_FILENAMES: continue` | **1 红**（`..._skips_overlay_file_as_definition`） |
+
+第三条第一次跑 **15 passed 一条没红**——因为该用例当时只断言 `ids == {"overlay_demo"}`，而覆盖文件加载失败会被 `log.error` 吞掉并 `continue`，「没跳过」和「跳过了」结果一样。补上 `caplog.at_level("ERROR")` + 断言「没有『定义加载失败』日志」之后才真正红。**记录这一点**：只断言最终状态会被兜底逻辑吃掉，得连副作用（日志）一起锁。
+
+### 仍未覆盖
+
+- `targets.local.yaml` 只做了 key 层面校验，字段值（host 拼错、port 非法）不校验——`ShellRunner` 会在 `ssh` 时报错，但报错点离配置很远。
+- 覆盖文件目前只覆盖 `targets`；`defaults`（`node_timeout_sec` 等）同样是环境相关，但改动涉及冻结层契约，未扩大范围。
+
+## ISSUE-DEVICE-RESOLVE-1：设备地址靠人手填，工作流不查资产库
+
+| 项 | 内容 |
+| --- | --- |
+| 位置 | `definitions/bug_fix.yaml`（新增 `resolve_device` 节点）、`bugfix/capabilities/inventory.py:1804-1812`、`schemas/bug_fix_input.json`（新增 `topology`） |
+| 严重度 | 高（用户问「我给你 bug 号、仓库路径、用哪些机器去验证，工作流能跑吗」时，第三个输入根本没法自动接上） |
+| 发现者 | lead（自查七条阻塞清单第 3 条） |
+| 状态 | **已由 lead 修复** |
+
+**现象**
+
+`definitions/bug_fix.yaml` 里 `grep -c inventory` = **0**：拓扑资产库（`inventory.*` 五个能力）写完了，但工作流一个都没用。设备地址靠 `bug_input.device_host` 由人填，`device` 只是个标签。
+
+后果不是「少了点便利」：
+- `deploy` 会把固件推到 `device_host` 指的那台机器。人抄错一位 = 刷到别的机器上，这是不可逆的。
+- `verify_fix` / `regression` 在控制机跑测试脚本，脚本要自己连设备——地址从哪来？只能硬写进命令里。设备换代或换 IP，命令就得跟着改，而命令是跟 bug 一起存的。
+
+**修法（四处）**
+
+1. `inventory.get` 的 `outputs` 补 6 个顶层稳定字段：`name` / `mgmt_ip` / `arch` / `model` / `access` / `available`。理由写进代码注释：下游要写 `{{ nodes.resolve_device.output.mgmt_ip }}`，如果只在 `device.mgmt_ip` 或 `selected` 里，每个引用点都得记嵌套层级，而 `selected` 的键取决于调用方传了什么 `fields`（不稳定）。
+
+2. `definitions/bug_fix.yaml` 新增 `resolve_device` 节点（`intake` 与 `prepare_repo` 之间，`order` 同步）：
+
+   ```yaml
+   resolve_device:
+     type: capability
+     capability: inventory.get
+     when: "inputs.device != null and inputs.topology != null"
+     params:
+       topology_path: "{{ inputs.topology }}"
+       name: "{{ inputs.device }}"
+       fields: [device.mgmt_ip, device.arch, device.model, device.extra]
+   ```
+
+   `when` **两个条件缺一不可**：只给 `device` 不给 `topology` 时去查库必然 `BAD_PARAMS`，那是把「这次没打算用资产库」误报成「拓扑缺失」——两者处置动作相反（继续跑 vs 停下来补文件）。
+
+3. `deploy` 节点改 `device_host: "{{ nodes.resolve_device.output.mgmt_ip }}"`，并**新增** `host: "{{ inputs.device_host }}"` 作为回落。`deploy.run` 的 `_build_command` 读 `device_host or host`，null 会被跳过，两条不互相覆盖——所以「走资产库」和「老的手填路径」能同时存在。
+
+4. `verify_fix` / `regression` 各加 `env: {BUGFIX_DEVICE, BUGFIX_DEVICE_HOST}`（后者来自 `resolve_device.output.mgmt_ip`）。测试脚本在控制机跑、自己连设备，地址用环境变量现查现给，不写进命令。`test.run` 会丢掉值为 `None` 的 env 项，所以 `resolve_device` 被跳过时这两个变量不出现，不会变成字符串 `"None"`。
+
+5. `schemas/bug_fix_input.json` 新增 `topology` 字段；`device` 的 description 写明「必须与拓扑库 `devices[].name` 完全一致」；`device_host` 标明「仅在没有 topology 可查时手填」。
+
+**回归用例**（`tests/integration/test_device_resolve.py`，5 条）
+
+| 用例 | 锁住的行为 |
+| --- | --- |
+| `test_device_and_topology_resolve_to_mgmt_ip` | 两个输入都给 → 真查库，`mgmt_ip` / `name` / `arch` / `model` 进顶层 outputs |
+| `test_device_without_topology_is_skipped_not_failed` | 只给 device → **SKIPPED**（不是 FAILED），run 照常推进到 analyze |
+| `test_no_device_no_topology_is_skipped` | 都不给 → 同样 SKIPPED（兼容老的 `device_host` 手填路径） |
+| `test_unknown_device_fails_loudly_and_does_not_advance` | device 名写错 → `DEVICE_NOT_FOUND` + `retryable=False`，run 停在 `resolve_device` / `WAITING_FOR_HUMAN` |
+| `test_verify_env_carries_resolved_address` | `verify_fix`/`regression` 的 env 用解析地址；跳过时两项都是 `None`（`test.run` 会丢掉） |
+
+第 4 条是重点：如果把「查不到这台设备」也按跳过处理，工作流会带着空地址跑到 deploy，那时的报错（连不上 / 刷错机器）离根因已经很远。
+
+**变异验证**
+
+| 变异 | 结果 |
+| --- | --- |
+| `when` 去掉 `and inputs.topology != null` | **1 红**（`..._without_topology_is_skipped_not_failed`：SKIPPED → FAILED） |
+| 顶层 `outputs["mgmt_ip"]` 恒 None | **1 红**（`..._resolve_to_mgmt_ip`） |
+| `fields:` 清空 | **5 全绿**（预期：顶层稳定字段不依赖 `fields`，这正是加它的理由） |
+
+第三条特意保留为「不红」并记在这里——它不是漏了用例，而是证明「顶层字段与 `fields` 解耦」这个设计成立。
+
+**仍未覆盖**
+
+- 只验证了「`device` 名不存在」这一种失败。拓扑文件本身坏了（`TOPO_MALFORMED` / `TOPO_INVALID`）走的是 `_prepare_or_failure`，与本次改动无关，由 `test_capabilities_inventory.py` 覆盖。
+- `topology` 内联整个拓扑对象的路径没写用例（`_resolve_source` 支持 dict，但 `schemas` 里 `topology` 声明成 `string`；要用内联得放宽 schema）。
+- 真机未跑：`resolve_device` 查到的地址还没实际用于一次部署（第 6 条的 tftp 部署只在 `test_target_injection` 里用假通道验证过命令形状）。
+
+## ISSUE-EXEC-PASSWORD-1：`BatchMode=yes` 把密码登录彻底关掉，只配密码的机器永远连不上
+
+**位置**：`bugfix/capabilities/_exec.py` 的 `ShellRunner.__init__` / `_ensure_askpass` / `_password_env` / `_wrap`
+
+**现象**
+
+平台的 ssh 调用原先写死 `-o BatchMode=yes`。这个选项的含义是「**禁止一切交互式认证**」，
+它连 `SSH_ASKPASS` 一起关掉，于是：
+
+```
+$ ssh -o BatchMode=yes your-user@build-host "echo ok"
+Permission denied (publickey,password).
+
+$ ssh -o BatchMode=yes admin@192.0.2.22 "uname -m"
+Permission denied (publickey,password,keyboard-interactive).
+```
+
+用户已经提供了编译机与设备的账号密码，但平台一次都用不上——它只会试公钥。
+本机（Windows 控制机）又没有 `sshpass` / `paramiko` / `pexpect`（实测三个都 MISSING），
+所以「让用户装个 sshpass」也不是零成本方案。
+
+**为什么这不是「设计如此」**
+
+`Bug_Fix工作流_V1.1_设计补全.md` §1.6 只规定了 target 的 `kind`（local / ssh）与
+「用系统 ssh 而不是 paramiko」，理由是复用 `~/.ssh/config` 与密钥代理。
+它**没有**要求「必须公钥免密」——那是我把「优先复用已配置的凭据」当成了「只能用凭据」。
+于是把一条运维上常见的路径（只有密码）彻底堵死了。
+
+**修法**
+
+密码走 `SSH_ASKPASS`，而不是 `sshpass` 或 `plink`：
+
+1. `ShellRunner.__init__` 从 `target.extra` 读 `password`（别名 `ssh_password`）；
+   `local` target 配密码直接报错（本地没有登录这回事，配了说明配置错了）。
+2. `_ensure_askpass()` 在私有临时目录（`0o700`）里写一个 askpass 脚本：
+   - Windows：`askpass.bat`，内容 `@echo off` + `echo %BUGFIX_ASKPASS_SECRET%`
+   - 其他：`askpass.sh`，内容 `printf '%s\n' "$BUGFIX_ASKPASS_SECRET"`
+   **脚本本身不含明文**，只回读环境变量。
+3. `_password_env()` 返回 `SSH_ASKPASS` / `SSH_ASKPASS_REQUIRE=force` / `DISPLAY` /
+   `BUGFIX_ASKPASS_SECRET` 四项，由 `run()` 合并进子进程环境。
+4. `_wrap` 在**有密码时**才关掉 BatchMode，并限定
+   `PreferredAuthentications=password,keyboard-interactive` + `PubkeyAuthentication=no`
+   + `NumberOfPasswordPrompts=1` + `StrictHostKeyChecking=accept-new`；
+   没密码时**逐字保持** `BatchMode=yes`（新功能不能改掉默认路径）。
+
+**为什么不用 plink / sshpass**
+
+- `plink` 可用（`-batch -no-antispoof -hostkey SHA256:... -pw ...` 实测成功），但它是
+  一个外部可执行文件的路径依赖，且必须预先钉住 hostkey（否则报
+  `FATAL ERROR: Cannot confirm a host key in batch mode`），换一台设备就要重钉一次。
+- Windows 上 `SSH_ASKPASS` 指向 `.sh` 会失败（`ssh_askpass: posix_spawnp: No such file
+  or directory`），必须给 `.bat`——这一点在实现里写进了注释，避免以后有人「顺手改成 sh」。
+
+**关键取舍：密码只经过子进程环境**
+
+| 去处 | 是否含明文 | 说明 |
+| --- | --- | --- |
+| argv | **否** | 进程列表对同机其他用户可见，密码进 argv 等于公开 |
+| askpass 脚本 | **否** | 只 `echo` 环境变量 |
+| `ExecResult` | **否** | `run()` 不把 env 写进结果 |
+| 落库 / API | **否** | 见 `ISSUE-CRED-LEAK-1`（引擎侧已有兜底脱敏） |
+
+**回归用例**（`tests/unit/test_exec_password.py`，14 例）
+
+| 用例 | 锁住什么 |
+| --- | --- |
+| `test_without_password_keeps_batch_mode_and_ignores_askpass` | 默认路径逐字不变 |
+| `test_without_password_injects_no_askpass_env` | 无密码不注入 askpass 环境 |
+| `test_password_switches_off_batch_mode` | 有密码才关 BatchMode |
+| `test_password_limits_auth_methods_so_ssh_does_not_try_publickey_first` | 限定认证方式 |
+| `test_password_never_appears_in_argv` | 密码不进 argv |
+| `test_password_goes_through_a_dedicated_env_var` | 走专用环境变量 |
+| `test_ssh_password_alias_is_accepted` | 别名可用 |
+| `test_empty_password_falls_back_to_batch_mode` | 空串视同未配 |
+| `test_askpass_script_does_not_contain_the_password` | 脚本不含明文 |
+| `test_askpass_uses_the_right_flavour_per_platform` | 平台各用各的脚本 |
+| `test_askpass_template_matches_platform_expectations` | 模板含变量名 |
+| `test_askpass_is_reused_within_one_runner` | 同一 runner 复用脚本 |
+| `test_password_on_local_target_is_rejected` | 误配早报错 |
+| `test_password_does_not_leak_into_exec_result` | 结果不含密码 |
+
+**变异验证**
+
+| 变异 | 结果 |
+| --- | --- |
+| 密码分支整段拆掉（回到恒 `BatchMode=yes`） | **2 红**（`..._switches_off_batch_mode`、`..._limits_auth_methods...`） |
+| `full_env.update(self._password_env())` 换成只设 `SSH_ASKPASS_REQUIRE` | **1 红**（`..._does_not_leak_into_exec_result`，`KeyError: 'BUGFIX_ASKPASS_SECRET'`） |
+| `_ASKPASS_BAT` 里写死 `echo pica8` | **2 红**（`..._script_does_not_contain_the_password`、`..._template_matches...`） |
+
+**真机验证（2026-11-28）**
+
+```
+ShellRunner(TargetDef(key="dut2", kind="ssh", host=..., user="admin",
+                      extra={"login_shell": "plain", "password": "***"}))
+  -> exit=0  stdout="armv7l\nREAL_PW_OK"  stderr=""
+  -> password NOT in argv: True
+  -> pw in result: False
+```
+
+**仍未覆盖**
+
+- 只验证了 Windows OpenSSH 9.5p1 的 askpass 行为。Linux/macOS 走 `.sh` 分支只有单测覆盖，没真机跑。
+- 键盘交互式认证（`keyboard-interactive`）只在 `PreferredAuthentications` 里列了，没有单独构造场景验证。
+- 密码轮换：`ShellRunner` 在构造时读一次密码，run 中途换密码不会生效（一个 run 内不需要）。
+
+## ISSUE-REPRO-EXIT127-1：命令没到设备上，`repro.run` 却报 `ok=True`
+
+**位置**：`bugfix/capabilities/net.py` 的 `infra_failure_kind`；`bugfix/capabilities/repro.py` 的失败分支
+
+**现象（实测复现）**
+
+```
+ReproRunCap().run(ctx, {"device": "dut2", "steps": ["show interface brief"],
+                       "__runner__": ShellRunner(TargetDef(key="control_local",
+                                                          kind="local"))})
+  -> ok=True                      <-- 节点被当成「跑通了」
+  -> steps[0].exit_code = 127
+  -> steps[0].stderr = "bash: line 1: show: command not found"
+  -> steps_done = 1, executed = 1
+```
+
+`show interface brief` 是设备 CLI 命令，在 Windows 控制机的 bash 上当然不存在。
+旧实现只把 97 与 255 当基础设施失败（`looks_like_infra_failure`），127 被归到
+「命令自己失败」那一支，于是 `executed += 1`、节点 `ok=True`，回传给 analyze 的
+`repro_evidence` 是一条**假观察值**：看起来「命令跑了、输出是空」。
+
+**为什么危险**：下一轮 analyze 会基于「设备上跑过 show interface brief 但什么都没输出」
+去推理，可能得出「设备没有接口」这类完全错误的根因，而且报告里看不出破绽
+——退出码 127 埋在 `steps[i].exit_code` 里，摘要只说「1/1 步真正执行」。
+
+**修法**
+
+新增 `infra_failure_kind(result) -> "not_found" | "unreachable" | None`：
+
+| 退出码 | stderr 特征 | 返回 |
+| --- | --- | --- |
+| 97 | — | `unreachable`（workdir 不存在） |
+| 126 / 127 | 含 `command not found` / `: not found` / `no such file or directory`，或 stderr 为空 | `not_found` |
+| 255 | 含 ssh 失败特征，或 stderr 为空 | `unreachable` |
+| 其他 | — | `None`（命令自己失败，算证据） |
+
+`repro.run` 的失败分支据此分成两个错误码：
+
+- 全部步骤都没跑起来、且有 `not_found` → `COMMAND_NOT_FOUND`（`retryable=False`，
+  因为要人改 target 或改步骤，重试同样配置不会变）
+- 否则 → `DEVICE_UNREACHABLE`（`retryable=True`，网络类问题值得重试）
+
+报错文案也分开：`not_found` 会说「这些命令没有到达设备，请确认复现命令属于设备 CLI
+且 target 指向设备本身」。
+
+**为什么不改 `looks_like_infra_failure`**
+
+第一版就是这么改的，结果 `test_capabilities_switch_gdb.py::test_gdb_check_missing_binary_is_gdb_missing`
+立刻红。原因：`switch.gdb action=check` **故意依赖 127**——它跑
+`command -v <binary> && <binary> --version`，没装 gdb 时就是 127，那正是它要报告的
+`GDB_MISSING`。把 127 提到基础设施层，等于把「gdb 没装」判成「设备连不上」。
+
+⇒ 两个场景对 127 的语义相反，必须各用各的判据。`looks_like_infra_failure`
+保持原样（只认 97 / 255），`infra_failure_kind` 是 repro 专用的新函数。
+
+**回归用例**（`tests/unit/test_capabilities_b.py`）
+
+| 用例 | 锁住什么 |
+| --- | --- |
+| `test_repro_run_command_not_found_is_not_a_success` | 127 + `command not found` ⇒ `ok=False`、`COMMAND_NOT_FOUND`、`retryable=False`、`executed=0` |
+| `test_repro_run_partial_not_found_keeps_going` | 一步 127、一步真跑 ⇒ `ok=True` 但 `executed=1`、`failed_steps[0].category="not_found"` |
+
+**变异验证**
+
+| 变异 | 结果 |
+| --- | --- |
+| `infra_failure_kind` 退回「只复用 `looks_like_infra_failure`」 | **2 红**（上面两条） |
+
+**仍未覆盖**
+
+- 只覆盖了 `exit 127 + command not found` 与「stderr 为空」两种。126（不可执行）、
+  设备自己脚本内部 127（stderr 带设备路径）没有单独用例。
+- 「命令发错机器」这一类里，`not_found` 只能事后从退出码看出来；平台没有在
+  **执行前**判断「这条命令是否属于目标机器的能力」。属于设计边界（平台不可能
+  知道任意设备支持哪些命令）。
+
+## ISSUE-DEPLOY-PULL-1：产物在编译机上，`deploy` 却让控制机去读它
+
+**位置**：`bugfix/capabilities/deploy.py` 的 `_build_command`（新增 `pull` 分支）与 `run()`（通道切换）
+
+**现象（实测复现）**
+
+`build.run` 只在编译机上算 sha256，**不把产物搬回控制机**
+（`build.py` 头部：「只记录路径/大小/sha256……产物仍留在目标机上」，:17-18）。
+而 `build` 与 `deploy` 的 target 不同：前者 `code_linux`，后者 `control_local`。
+于是 tftp 部署拼出来的命令是：
+
+```
+curl -sS --fail --tftp-blksize 512 -T /home/dev/repos/your-repo/build/PicOS-x86h.bin tftp://192.0.2.22/
+```
+
+在 Windows 控制机上执行：
+
+```
+ok=False  code=DEPLOY_FAILED  exit=26
+curl: cannot open 'C:/Users\dev\repos\your-repo\build\PicOS-x86h.bin'
+curl: (26) Failed to open/read local data from file/application
+```
+
+（MSYS 把 `/home/...` 当成了 `C:/Users/...`。）
+
+**为什么不能靠「把产物拉回控制机」解决**
+
+P0-1 真编出来的包是 **327317797 字节**。控制机 → 设备如果走推送，等于
+「编译机 → 控制机 → 设备」两跳，中间那跳还要多存 327 MB，且控制机与设备之间
+的链路未必比编译机到设备更快（实测编译机与设备同网段，两者直连）。
+
+**用户给的方案（2026-11-28）**：「使用 curl -u 不能下载吗。有账号密码。还有文件
+位置路径。使用 ftp 协议下载即可。或使用 scp 也行」「登录交换机 linux 直接使用
+第二点的方式不就可以获取版本包了吗」⇒ **让设备自己拉**。
+
+**实测：设备侧确实能拉（决定性证据）**
+
+编译机上放一个小探针文件 `/srv/vic/_wf_probe.txt`（内容 `hello`），从设备上：
+
+```
+$ curl -sS -m 15 -w "code=%{http_code} size=%{size_download}"        http://192.0.2.16/vic/_wf_probe.txt
+hello
+code=200 size=6
+
+$ tftp -g -r vic/_wf_probe.txt -l /tmp/t2.txt 192.0.2.16
+hello
+```
+
+两条路都通，因为编译机上 **http 的 `DocumentRoot` 与 tftp 的 `TFTP_DIRECTORY`
+是同一个目录**：
+
+```
+/etc/default/tftpd-hpa:  TFTP_DIRECTORY="/home/tftp"
+                         /home/tftp -> /srv        (软链)
+Apache:                  DocumentRoot /srv
+```
+
+所以文件放在 `/srv/vic/x` 时，http 路径是 `/vic/x`，tftp 路径是 `vic/x`。
+
+**注意：编译机上没有 ftp 服务端**（用户提到 `curl -u` 走 ftp）：
+
+```
+$ ls /usr/sbin | grep -E 'vsftpd|proftpd|pure-ftpd|in.ftpd'   # 全 MISSING
+$ curl ftp://192.0.2.16/                                       # port 21: Connection refused
+```
+
+⇒ 用 http 或 tftp，`curl -u` 那套在这台机器上没有服务端可连。这也是为什么
+实现里统一用 `curl`（设备上的 curl 的 `Protocols:` 同时含 http/https/ftp/tftp，
+一个工具覆盖全部情况）。
+
+**修法**
+
+1. `_METHODS` 增加 `"pull"`，`_build_command` 增加对应分支：
+
+   ```
+   curl -sS -fL -o <dest> <source_url>
+   ```
+
+   `source_url`（别名 `url`）与 `dest` 都是必填，缺哪个就报哪个。
+2. `run()` 在 `method == "pull"` 时**换通道**：部署命令交给
+   `__verify_runner__`（设备通道）执行，而不是 `__runner__`（控制机）。
+   没有设备通道时直接 `MISSING_DEVICE_CHANNEL`（`retryable=False`），
+   **不**退化成在控制机上执行。
+3. pull 不要求本地产物（`source is None and method != "pull"`），也不传 `workdir`
+   （workdir 属于控制机，设备上没有那个目录，带过去会撞 `exit 97`）。
+4. `schemas` 增加 `source_url` / `deploy_dest`，`deploy_method` 枚举加 `pull`
+   并把默认值改成 `pull`——默认值选「能真的跑通的那条」，而不是「设计文档里
+   最先写的那条」。
+5. `definitions/bug_fix.yaml` 的 `deploy` 节点补 `source_url: "{{ inputs.source_url }}"`
+   与 `dest: "{{ inputs.deploy_dest }}"`。
+
+**为什么通道写错比「报错」更危险**
+
+如果 pull 命令发到控制机：`curl` 会成功（它确实从源站下到了控制机本地），
+`verify_cmd`（走设备通道）会读到**设备的当前版本**。若设备恰好已经是目标版本，
+整条流程会显示「部署成功」而设备其实一个新字节都没变；若版本不同，则会报
+`VERIFY_FAILED`，让人以为「下载的文件是坏的」。两种结论都指向错误方向。
+
+**真机端到端验证（2026-11-28，dut2 = `192.0.2.22`，真 PicOS）**
+
+```
+预检（设备直连编译机 http）:
+  exit=0  out="hello"  code=200 size=6
+
+pull 部署（源=http 探针文件，dest=/data/pulltest.txt，不用真镜像以免刷机）:
+  [info] [deploy] $ curl -sS -fL -o /data/pulltest.txt http://192.0.2.16/vic/_wf_probe.txt
+  [info] [deploy] $ cat /data/pulltest.txt
+  ok=True  summary=部署到 dut2 成功  verify_output='hello'
+
+设备上的文件:
+  -rw-r--r-- 1 admin xorp 6 Nov 28 05:07 /data/pulltest.txt
+  hello
+
+反例（不声明 verify_target，只有控制机通道）:
+  [warn] 没有独立的 verify_target……
+  ok=False  code=MISSING_DEVICE_CHANNEL  发出的命令: 0 条
+```
+
+**回归用例**（`tests/unit/test_deploy_pull.py`，10 例）
+
+| 用例 | 锁住什么 |
+| --- | --- |
+| `test_pull_builds_a_download_not_an_upload` | 是 `-o`（下载）不是 `-T`（上传） |
+| `test_pull_requires_a_source_url` | 缺地址报错，不拿本地路径凑 |
+| `test_pull_requires_a_destination` | 缺落地路径报错 |
+| `test_pull_accepts_url_alias` | `url` 别名可用 |
+| `test_pull_runs_download_on_the_device_channel` | **下载发给设备通道，控制机收到 0 条** |
+| `test_pull_without_a_device_channel_is_refused` | 只有一条通道时报 `MISSING_DEVICE_CHANNEL` 且不发命令 |
+| `test_pull_does_not_pass_the_control_machine_workdir` | 不带控制机 workdir |
+| `test_non_pull_method_still_uses_the_deploy_channel` | tftp 等旧方式行为不变 |
+| `test_pull_is_in_the_supported_method_list` | 枚举里有 pull |
+| `test_unknown_method_still_fails_loudly` | 未知方式仍报 `UNSUPPORTED_METHOD` |
+
+**变异验证**
+
+| 变异 | 结果 |
+| --- | --- |
+| pull 不换通道（退回「全都用 `runner`」） | **3 红**（`..._device_channel`、`..._without_a_device_channel_is_refused`、`..._does_not_pass_the_control_machine_workdir`） |
+| pull 也要求本地产物（去掉 `method != "pull"`） | **3 红**（同上三条） |
+
+**仍未覆盖**
+
+- 真机只跑了 6 字节探针文件，没跑 327 MB 真镜像（会真刷机）。大文件在 `/data`
+  上的空间够（443 MB 总 / 328 MB 可用），但没有实测过一次完整下载的耗时与校验。
+- `verify_cmd` 与下载的配合只验证了 `cat <dest>`；真正的刷机（`sudo upgrade
+  <镜像>`）串接、刷机后重启、版本回读这一整套没有跑。刷机命令的正确形态已在
+  dut3 上查明并写进 `docs/HARNESS_INTEGRATION.md` 的「刷机」一节：用
+  `sudo upgrade <镜像>`，不要调 `/pica/bin/upgrade.sh` 之类的包装脚本；注意该
+  命令在 ssh 会话里会**断开连接并自动重启**（`upgrade_by_inband_serial` 把升级丢到
+  后台后无条件 `reboot -f`），所以 `deploy.run` 的 `verify_cmd` 不能与它放同一节点。
+- 设备侧 curl 的 tftp 分支实测可用（`tftp -g` 也通），但 `curl tftp://` 只在编译机
+  侧试过；`_build_command` 生成的是单条 curl，两种 URL 都能表达，没有为 tftp 单独写用例。
+- 编译机没有 ftp 服务端，所以用户提到的 `curl -u ftp://` 这条路目前无服务端可连；
+  若将来要支持，需要在编译机上装 vsftpd 并配用户，属环境变更（未做）。
+
+## ISSUE-GIT-MOTD-1：编译机的 MOTD 混进 stdout，`git` 把登录横幅当成 commit SHA
+
+- 位置：`bugfix/capabilities/_exec.py` 的 `_wrap_with_marks` / `_strip_marks` 与
+  `run()` 里的剥离调用；`bugfix/capabilities/git.py` 的 `_pick_commit` / `_rev_parse`。
+- 发现者：lead（真机端到端验证 `git.prepare_workspace` 时踩到）。
+- 状态：已由 lead 修复（两道防线：执行层剥标记 + `git` 层只认 40/64 位 hex）。
+
+### 现象
+
+对编译机（`login_shell=login`，即 `bash -lc`）执行 `git.prepare_workspace`：
+
+```
+ok=False  code=WORKTREE_CREATE_FAILED
+Preparing worktree (new branch 'bugfix-runP2')
+fatal: not a valid object name: 'System information as of time: 	Sat Nov 28 01:31:26 PM CST 2026'
+```
+
+`base_commit` 不是 commit，而是 MOTD 的第一行。
+
+### 根因
+
+`ShellRunner._wrap` 的 ssh 远端是 `bash -lc '<inner>'`；`bash -lc` 会加载
+`/etc/profile`，而该编译机在 profile 里打印 MOTD（`System information as of time:`
+/ `System load:` / `* Code Repo:` …）。MOTD 走 stdout，进到 `ExecResult.stdout`。
+
+`git.py` 的 `_rev_parse` 当时写作：
+
+```python
+return r.stdout.strip().splitlines()[0] if r.stdout.strip() else None
+```
+
+「取第一行」在干净输出上正确，在带横幅的输出上必然取错。
+
+### 影响面（不止 rev-parse）
+
+| 消费者 | 后果 |
+| --- | --- |
+| `_rev_parse`（`git.py:129`） | `base_commit` 是 MOTD 文本 → `worktree add` 失败 |
+| `git.diff` 的 `patch.stdout` | 落盘的 `changes.patch` 以 MOTD 开头，**不能直接 `git apply`** |
+| `git.status` / `git.list_changed` | 行解析遇到横幅行可能误判为路径 |
+| `_dir_exists`（`git.py:151`） | 用 `.endswith("yes")`，侥幸不受影响 |
+
+与 ISSUE-BUILD-MOTD-1 同源（那边用 `@@ART@@` 前缀过滤），区别是本条影响的是
+所有基于 stdout 的消费者，不只是产物收集。
+
+### 修法
+
+**第一道防线：执行层剥标记。** `_exec.py` 新增
+
+```python
+_BEGIN_MARK = "@@BUGFIX-OUTPUT-BEGIN@@"
+_END_MARK = "@@BUGFIX-OUTPUT-END@@"
+
+def _wrap_with_marks(command: str) -> str:
+    return (
+        f"printf '%s\\n' {_BEGIN_MARK!r}; "
+        f"{command}; "
+        "__bugfix_rc=$?; "
+        f"printf '%s\\n' {_END_MARK!r}; "
+        "exit $__bugfix_rc"
+    )
+
+def _strip_marks(text: str) -> str: ...
+```
+
+`_wrap` 的 `inner` 由 `set -o pipefail; {command}` 改为
+`set -o pipefail; {_wrap_with_marks(command)}`；`run()` 在 `_truncate` 之前
+`out = _strip_marks(out)`。
+
+为什么不逐个解析器修：解析器只能猜「哪一行才是答案」，猜错就是静默取到垃圾；
+在执行层剥掉之后，上游看到的 `stdout` 就等于命令自己的 stdout，与对端打了多少
+banner 无关。`login_shell="none"` 不加标记（没有 shell 能执行 `printf`）。
+
+一处细节：`_strip_marks` **不能**剥结束标记之前的尾换行——`printf` 的换行在标记
+之后，剥了会把 `echo out` 变成 `out`，与 `printf out` 无法区分。
+
+**第二道防线：`git` 层只认 SHA。** 新增
+
+```python
+_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$|^[0-9a-f]{64}$")
+
+def _pick_commit(stdout: str) -> str | None:
+    for line in stdout.splitlines():
+        token = line.strip()
+        if _COMMIT_RE.match(token):
+            return token
+    return None
+```
+
+`_rev_parse` 改为 `return _pick_commit(r.stdout)`。挑不到时返回 `None`（而不是
+拿「看起来像第一个」的东西顶上），调用方已有「base_commit 为 None 就报错」的路径。
+
+### 用例（`tests/unit/test_exec_wrap.py` 24 例，新增 9 例）
+
+| 用例 | 锁住什么 |
+| --- | --- |
+| `test_strip_marks_keeps_only_command_output` | MOTD/提示符在标记之外，只留中间 |
+| `test_strip_marks_without_marks_returns_input_unchanged` | 无标记时不能吞内容（`none` 模式与旧对端） |
+| `test_strip_marks_without_end_mark_keeps_everything_after_begin` | 对端被打断时给标记之后的内容，不是空串 |
+| `test_marks_flow_preserves_exit_code_and_pipefail` | 0/1/42 与 `false \| true` == 1 |
+| `test_marks_flow_keeps_stdout_and_stderr_apart` | `stdout`/`stderr` 不混 |
+| `test_marks_flow_still_returns_97_for_missing_workdir` | `exit 97` 穿过标记层 |
+| `test_marks_are_not_added_in_none_mode` | `none` 模式不长标记 |
+| `test_run_strips_login_banner_from_real_output` | 端到端：假进程返回 MOTD+标记，`run()` 只留 SHA |
+| `test_run_output_never_contains_marks` | 真跑一次，标记不泄漏给调用方 |
+
+另 `tests/unit/test_capabilities_a.py` 新增
+`test_git_prepare_workspace_ignores_login_banner_before_sha`（假 runner 返回
+「MOTD + SHA」，断言 `base_commit` 是 `a`×40 且不含 `System information`）。
+
+原有 4 条逐字断言改为标记感知（`argv[-1] == "bash -lc " + shlex.quote(_inner(...))`、
+`argv[1:] == ["-lc", _inner(...)]` 等），并把期望值收敛到 `_inner()` 助手。
+
+### 变异验证
+
+| 变异 | 结果 |
+| --- | --- |
+| `run()` 里去掉 `out = _strip_marks(out)` | **4 红**（`test_local_runner_keeps_loops_intact`、`..._stdout_and_stderr_apart`、`..._strips_login_banner_from_real_output`、`..._output_never_contains_marks`） |
+| `_strip_marks` 退化成原样返回 | **6 红** |
+| `_rev_parse` 退回「取第一行」 | **1 红**（`test_git_prepare_workspace_ignores_login_banner_before_sha`） |
+
+恢复后 24 + 42 全绿，全量 **581 → 591 passed**。
+
+### 真机验证（2026-11-28 13:50，编译机 `build-host`）
+
+```
+prepare ok= True
+  base_commit= 04385b26910bf3b36760706463127409876df2eb  len= 40
+  workspace= <build-host>/tmp/wt-marker-probe/bugfix-runMOTD
+diff ok= True  empty= True  stat_lines= 0
+cleanup rc= 0
+```
+
+修复前同一调用报 `WORKTREE_CREATE_FAILED` + `not a valid object name: 'System
+information as of time: ...'`。探针 worktree / 分支 / 临时目录已清理，
+`git worktree list` 只剩主工作区。
+
+### 仍未覆盖
+
+- 只在这台 Debian 编译机上验证过 MOTD 场景；其他发行版若把横幅打到 **stderr**
+  则本来就不受影响（本修法也不改变 stderr 行为）。
+- `login_shell="none"` 没有标记，因此对端 CLI 自己的 banner 仍会留在 stdout；
+  那条路径依赖 `switch.picos` 之类的文本清洗，不在本条范围。
+- `git.status` / `git.list_changed` 未单独造「带 MOTD 的输入」用例；它们靠执行层
+  第一道防线保护，第二道防线只覆盖了 `_rev_parse`。
+
+## ISSUE-VERIFY-CRED-1：换设备只换了地址，凭据还挂在原来那台机器上
+
+**位置**：`bugfix/engine/engine.py` 的 `verify_target` 注入段（`verify_host` 之后新增 `verify_device`）；`definitions/bug_fix.yaml` 的 `deploy` 节点参数；`definitions/targets.local.yaml`（不进仓库）。
+
+### 现象
+
+真跑 14 节点工作流，前 13 个全过，`deploy` 报：
+
+```
+deploy FAILED DEPLOY_FAILED  部署到 dut3 失败（exit=255）：
+admin@192.0.2.23: Permission denied (publickey,password).
+```
+
+`verify_host` 明明已经把地址换成了 dut3 的 `192.0.2.23`，密码却还是 `device_picos` 里那一个。
+
+### 根因
+
+`verify_host` 只覆盖 `TargetDef.host`，`extra` 原样带过去。而实验室 6 台同型号机器的**账号一样、密码不一样**（本席逐台串行实测，避免触发设备的 recent 限速）：
+
+| 设备 | mgmt_ip | 密码 | `uname -m` |
+|---|---|---|---|
+| dut1 | 192.0.2.21 | `pica8` | armv7l |
+| dut2 | 192.0.2.22 | `pica8` | armv7l |
+| dut3 | 192.0.2.23 | `admin123` | armv7l |
+| dut4 | 192.0.2.24 | `admin123` | armv7l |
+| dut5 | 192.0.2.25 | `pica8` | armv7l |
+| dut6 | 192.0.2.26 | `admin123` | armv7l |
+
+于是 `device_picos.extra.password = pica8` 只能连 dut1/dut2/dut5，dut3/dut4/dut6 一律 `Permission denied`。
+
+### 为什么这是缺陷，不是配置没写对
+
+`verify_host` 的语义是「同类设备里挑一台连」，凭据是「每台一个」。把两件事塞进同一个 target，必然串用 —— 而串用的表现是 `Permission denied`，看起来像网络问题或部署命令写错，排查方向会被完全带偏。多机型实验室（甚至只是同一批机器换了密码）都会踩。
+
+### 修法
+
+新增节点参数 `verify_device`（设备名），引擎据此从 `target.extra.device_credentials` 里取那一份凭据，**浅合并**进 `extra`：
+
+```python
+verify_device = params.get("verify_device")
+if isinstance(verify_device, str) and verify_device.strip():
+    device_name = verify_device.strip()
+    creds = (verify_target.extra or {}).get("device_credentials")
+    if isinstance(creds, dict) and creds:
+        patch = creds.get(device_name)
+        if not isinstance(patch, dict):
+            raise EngineError(
+                f"target {verify_key!r} 的 extra.device_credentials 里没有"
+                f"设备 {device_name!r}（已配置 {sorted(creds)}）；"
+                "静默回落会拿别的机器的密码去连，报出来的却是认证失败"
+            )
+        merged_extra = dict(verify_target.extra or {})
+        merged_extra.update(patch)
+        verify_target = replace(verify_target, extra=merged_extra)
+```
+
+四条设计取舍：
+
+1. **凭据不进拓扑库**：`inventory.load` 会把整份拓扑读入并落成 `topology_snapshot.json` 证据，密码写进去就等于写进证据（与 ISSUE-CRED-LEAK-1 是同一类风险）。所以凭据表挂在 target 的 `extra` 上，通常落在 `targets.local.yaml`（已被 `.gitignore:52` 排除）。
+2. **配了表却没有这台机器时直接报错**，不回落共享密码。回落就是本条 bug 本身。
+3. **浅合并而非整段替换**：只改 `password` 时不能把 `login_shell: plain` 丢掉 —— 丢掉就会拿 `bash -lc` 去连 PicOS，命令被 `/etc/profile.d/picos.sh` 吞掉还返回 0（ISSUE-EXEC-LOGIN-1）。
+4. **用 `replace` 不改 `wf.targets`**：同进程后续节点还要用原始定义。
+
+`definitions/bug_fix.yaml` 的 `deploy` 节点新增一行：
+
+```yaml
+verify_device: "{{ inputs.device }}"
+```
+
+### 回归用例（`tests/unit/test_target_injection.py`，7 → 12 例）
+
+| 用例 | 锁住什么 |
+|---|---|
+| `test_verify_device_swaps_in_that_machines_password` | 连 dut3 时用 `pw-three`，且 `login_shell` 仍是 `plain` |
+| `test_verify_device_picks_a_different_password_for_a_different_machine` | 同一份定义换一台机器，密码跟着换 |
+| `test_verify_device_does_not_mutate_the_definition` | `wf.targets` 里的 `password`/`host` 不变 |
+| `test_unknown_verify_device_fails_instead_of_falling_back` | 表里没有这台 → 节点 FAILED、能力没被调用 |
+| `test_without_device_credentials_the_shared_password_still_works` | 没配表时保持原行为（单机型实验室不受影响） |
+
+### 变异验证
+
+| 变异 | 结果 |
+|---|---|
+| 整段 `verify_device` 逻辑删掉（回到只换 host） | **3 红**（swaps_in_that_machines_password / picks_a_different_password / unknown_verify_device_fails） |
+| 表里没有这台时静默 `pass` 而不是报错 | **1 红**（`unknown_verify_device_fails_instead_of_falling_back`） |
+| `merged_extra = dict(patch)`（整段替换而非合并） | **1 红**（`swaps_in_that_machines_password`，`login_shell` 丢了） |
+
+### 真机验证（2026-11-28 14:16）
+
+同一份 `_probe_run.py`、`device: dut3`（密码 `admin123`，与 `device_picos.extra.password = pica8` 不同）：
+
+```
+deploy SUCCEEDED  deployed_version=Software Version : 9.8.7-fixbug-18897-EC1/bdc7bfe9b1
+verify_fix SUCCEEDED  verdict=pass total=1 passed=1
+regression SUCCEEDED  verdict=pass total=1 passed=1
+report SUCCEEDED  markdown_bytes=2200
+handoff SUCCEEDED
+FINAL: WAITING_FOR_REVIEW
+```
+
+14 个节点里 13 个 SUCCEEDED、`reproduce` 按 `when` 跳过（`needs_repro == false`）。
+
+### 仍未覆盖
+
+- 只有 6 台 arm 设备可用；既是 `verify_host` 又是 `verify_device` 的组合在真实多机型（不同 `login_shell`）上没验过 —— 现有 6 台全是 `plain`。
+- `device_credentials` 的值除了 `password` 之外还能放什么（如 `user`、`login_shell`）没有用例锁住，实现上是 `extra.update`，理论上都支持。
+- 凭据表本身没有校验（拼错设备名只有到运行时报错）；也未检查明文密码是否被误提交 —— 靠 `.gitignore` 与 `tools/check_no_internal_ids.py` 两道防线。
+
+---
+
+## ISSUE-DEPLOY-UPGRADE-1：刷机必须「提交 → 等回来 → 回读」，不能一条命令干完
+
+**位置**：`bugfix/capabilities/deploy.py`（`_looks_like_disconnect` / `_probe_ok` /
+`_sleep` / `_resolve_wait_sec` / `_resolve_attempts`，以及 `DeployRunCapability.run`
+第 2 段「真刷机」）；`definitions/bug_fix.yaml` 的 `deploy` 节点；
+`schemas/bug_fix_input.json` 的 `upgrade_cmd` / `reconnect_wait_sec` / `reconnect_attempts`。
+
+**现象**：`deploy` 原来只做到「包落地 + 版本回读」。想加自动刷机，最直觉的写法是
+把 `sudo upgrade <bin>` 和随后的 `show version` 拼成一条命令，或者紧接着发下去。
+这两种写法都错，而且错法相反：
+
+- 把刷机命令的**非零退出**当失败 → 刷机永远失败。因为 `sudo upgrade` 在 ssh 会话里
+  的正常结局就是连接被掐断（设备重启），客户端拿到的是 255 和
+  `client_loop: send disconnect: Connection reset`。
+- 把**退出码 0** 当成功 → 刷失败也报成功。因为脚本内部是
+  `(run_bin "$@" || true); sync; sudo reboot -f`：退出码被 `|| true` 吞掉，
+  `reboot -f` 无条件执行。命令「成功返回」既不能证明刷上了，也不能证明没刷上。
+- 紧接着发 `show version` → 设备正在重启，连接被拒，得到一个与镜像无关的失败。
+
+**实测依据**（dut3 / PicOS 9.8.7 / S5860-48XMG-U / armv7l）：
+`/usr/sbin/upgrade` 在 `IS_RJ_ARM=1` 且 `arch=armv7l` 时走
+`upgrade_by_inband_serial`；dut3 的 `systemctl` 存在、`tty` 不是 `ttyS`、`is_serial=0`
+⇒ 走 ssh 分支，实际执行
+
+```
+sudo nohup bash -c '. /usr/sbin/upgrade-functions; ... (run_bin "$@" || true); sync; sudo reboot -f' -- "$@" >nohup.out 2>&1 &
+sleep 1800
+```
+
+`sudo upgrade --help`（把 `--help` 当镜像名）实测触发了一次重启：15:04 断开、
+15:08 恢复，约 3–4 分钟；版本号未变（本来就没真刷）。这条既是「退出码不可信」的
+证据，也是「读用法必须不带参数」的教训。
+
+**修法**（三段式，全部在 `deploy.run` 内）：
+
+1. `upgrade_cmd` 在**设备通道**上执行（`deploy_runner`，pull 模式下即
+   `__verify_runner__`），不带 workdir。退出码 0 → `upgrade_submitted = True`；
+   `_looks_like_disconnect()` 命中 → 也 `True` 并记日志「这是设备重启的预期症状」；
+   否则 `UPGRADE_FAILED`（`retryable=False`，重试会再刷一次）。
+2. 定时探测：`for index in range(1, attempts + 1)`，先 `_sleep(wait_sec)` 再发
+   `echo __bugfix_ready__`；`_probe_ok()` 要求 **退出码 0 且回显含标记**。用尽报
+   `DEVICE_NOT_BACK`（`retryable=False`）。
+3. 设备回来后**才**执行 `deploy_verify_cmd`，继续走原有版本比对（刷机成功 ≠
+   刷对了镜像，版本对不上仍报 `VERSION_MISMATCH`）。
+
+四条设计取舍：
+
+- **为什么断连算成功**：断连是重启的症状，不是失败证据。真正的判据只能是「它回来了
+  并且版本变了」。
+- **为什么 5 分钟 × 6 次**：dut3 一次实测约 3 分钟回来；设备启动后还要稳一会儿。
+  6 × 5 = 30 分钟，对 arm 刷 60MB 镜像（通常 5–10 分钟）留了 3 倍余量。两个数都能
+  被 `reconnect_wait_sec` / `reconnect_attempts` 覆盖，真机调试时不必干等。
+- **为什么探测命令必须极轻**：设备刚启动 CPU 很紧，`show version` 要拉 CLI，会把
+  「还在启动」误判成「没回来」，白等一轮。
+- **为什么 `__sleep__` 要单独抽出来**：一条刷机用例真等 30 分钟，测试就没人跑了。
+  `_sleep(seconds, override)` 让用例只记录「想等多久」。
+
+**回归用例**（`tests/unit/test_deploy_upgrade.py`，14 例）：
+
+| 用例 | 锁的是什么 |
+| --- | --- |
+| `test_reconnect_defaults_match_the_documented_policy` | 300 / 6 / 探测命令是文档写死的约定 |
+| `test_upgrade_disconnect_then_reconnect_then_version_read` | 断连→探测到→回读，happy path |
+| `test_upgrade_clean_exit_is_also_accepted` | 同步刷机的平台也能用 |
+| `test_reconnect_keeps_trying_until_the_device_answers` | 第 3 次才回来时前两次不能放弃 |
+| `test_device_never_comes_back_after_all_attempts` | 用尽报 `DEVICE_NOT_BACK`，且只探 6 次 |
+| `test_upgrade_command_error_is_not_treated_as_success` | 真报错报 `UPGRADE_FAILED` 且不进探测循环 |
+| `test_probe_without_marker_is_not_counted_as_recovered` | 退出码 0 但没标记不算恢复 |
+| `test_without_upgrade_cmd_nothing_changes` | 不填时行为与旧版完全一致 |
+| `test_wait_and_attempts_can_be_overridden` | 间隔/次数可覆盖 |
+| `test_invalid_reconnect_values_fall_back_to_defaults` | 非法值回落默认 |
+| `test_wrong_version_after_upgrade_fails` | 刷上了但不是这个镜像 → `VERSION_MISMATCH` |
+| `test_log_records_every_probe_attempt` | 日志里有 `(reconnect 2/6)` 与「第 2 次恢复」 |
+| `test_definition_wires_upgrade_inputs_into_deploy` | YAML 三个参数真接到 `inputs.*` |
+| `test_none_upgrade_cmd_means_no_upgrade` | 插值成 `None` 时不会把 `"None"` 当命令发 |
+
+**变异验证（6 次，全部精准触发）**：
+
+| 变异 | 结果 |
+| --- | --- |
+| `_looks_like_disconnect` 恒返回 False | 7 红 |
+| `_probe_ok` 不看标记只看出码 | 1 红（`..._without_marker_...`） |
+| 去掉 `_sleep` 调用 | 5 红 |
+| 任何非零退出都算断连 | 1 红（`..._error_is_not_treated_as_success`） |
+| `attempts = 1` | 4 红 |
+| YAML 去掉 `upgrade_cmd` 接线 | 1 红（`..._wires_upgrade_inputs_...`） |
+
+恢复后全量 **610 passed**。
+
+**仍未覆盖**：
+
+- **没有真机跑过完整刷机**。本轮只验证了「`--help` 会触发重启」这条副作用，以及
+  三段各自的判据；真正的「刷 327MB / 60MB 镜像 → 版本变化」需用户授权指定设备
+  （会真刷机，回滚要再刷一次）。
+- **5 分钟间隔只有 dut3 一次样本**（约 3 分钟回来）。苦等 30 分钟的上限是估算，
+  不是实测。
+- Windows OpenSSH 在断连时把错误写 stderr 还是 stdout 未逐一确认，
+  `_looks_like_disconnect` 两处都看，但只验证了两种来自真机的文案。
+
+## ISSUE-ENV-PARAMS-1：运维参数散在四处，改一个地址要动代码或手改 YAML
+
+**位置**：新建 `bugfix/envfile.py`（参数目录 + `.env` 解析 + overlay 合成）、
+`tools/gen_env_docs.py`（从参数目录生成 `.env.example` 与 `docs/CONFIG.md`）、
+`tests/conftest.py`（测试环境隔离）；接线点 `bugfix/__main__.py`、`bugfix/api/app.py`、
+`bugfix/mcp/server.py`、`bugfix/runtime.py`、`bugfix/capabilities/{net,build,deploy,repro,switch}.py`。
+
+**现象**：想换一台编译机或一台被测设备，得同时改四个地方，而且其中三处没有任何提示。
+
+1. `definitions/targets.local.yaml` —— 地址、账号、密码、`workdir`。
+2. 各能力模块的模块级常量：`build.py:41 DEFAULT_TIMEOUT_SEC=3600`、
+   `deploy.py:33 DEFAULT_TIMEOUT_SEC=1800`、`net.py:57 DEFAULT_TIMEOUT_SEC=60`、
+   `net.py:60 MAX_CAPTURE_SEC=1800`、`repro.py:54 DEFAULT_REPRO_TIMEOUT_SEC=120`、
+   `switch.py:191 DEFAULT_TIMEOUT_SEC=60`、`switch.py:201 MAX_CONFIG_COMMANDS=200`、
+   `switch.py:1357 MAX_PICOS_COMMANDS=MAX_CONFIG_COMMANDS`、
+   `db/store.py:37 DEFAULT_MAX_LEASE_EXPIRIES=3`、`api/app.py:52 DEFAULT_SCHEDULER_INTERVAL=5.0`。
+3. `schemas/bug_fix_input.json` —— 30 个业务输入字段。
+4. 零散 `os.environ.get(...)`：`api/app.py:128-134`、`mcp/server.py:354-386`、
+   `runtime.py:129`（`BUGFIX_TARGETS_OVERLAY`）、`_exec.py`（`BUGFIX_ASKPASS_SECRET` / `DISPLAY`）、
+   `switch.py:3030`（`BUGFIX_SCP_PASS`）。
+
+后果不是「不方便」，是「配了不生效」：同一个变量名在 API 与 CLI 两处默认值可以不一样；
+超时想调只能改源码；开发机上有一份 `.env` 会让测试用真地址跑（见下）。
+
+**修法**：把参数收进一个可枚举的目录，其余全部由目录派生。
+
+- `bugfix/envfile.py` 的 `PARAM_SPECS: tuple[ParamSpec, ...]` 现 **37 项**，
+  分七组：部署形态、编译机、被测设备、资产库、超时、重试与等待、上限。
+  `ParamSpec` 是 `NamedTuple(name, kind, default, doc)`，`kind` 只允许 `str/int/float/bool`。
+- 读取一律走 `env_str` / `env_int` / `env_float` / `env_bool` / `env_int_list`。
+  **调用点每次现读，不在模块级写 `X = env_int(...)`**：模块级只在 import 时求值一次，
+  之后 `load_env_files()` 就不再生效，测试也无法逐例覆盖。
+- `targets_overlay_from_env()` 把 `BUGFIX_BUILD_*` / `BUGFIX_DEVICE_*` 拼成与
+  `targets.local.yaml` 同形状的覆盖结构；**只输出配了值的字段**（空字符串不当成
+  「覆盖成空」，否则会清掉 `host`）。`BUGFIX_DEVICE_CREDENTIALS` 支持
+  `dut3=admin123` 与 `dut3=admin:admin123` 两种写法。
+- `runtime._load_targets_overlay` 现在是三源合并，后者覆盖前者：
+  `.env` → `definitions/targets.local.yaml` → `$BUGFIX_TARGETS_OVERLAY`。
+- `tools/gen_env_docs.py` 从 `PARAM_SPECS` 同时生成 `.env.example` 与 `docs/CONFIG.md`，
+  `--check` 只比对不写；`GROUPS` 必须完整划分 `PARAM_SPECS`（漏一个参数就 `SystemExit`）。
+
+**两类参数的边界（重要，不是风格问题）**：
+运维参数（地址、账号、超时、上限）进 `.env`；业务参数（`bug_id` / `device` /
+`build_command` / `source_url` …）**必须**走 `bug_input`，不进 `.env`。
+理由：把「这次刷哪台机器」做成 env 兜底，就会变成「忘了传就默默刷到默认那台」——
+这正是 ISSUE-VERIFY-CRED-1 那类事故的形状（用别的机器的凭据连上了，报出来的却是别的问题）。
+
+**顺带修掉两个测试隔离缺陷**（实测数字，不是推测）：
+- 单文件内泄漏：`_clean_environ` 原来只用 `monkeypatch.delenv` 清进入时的变量，
+  但被测代码是直接写 `os.environ[key] = value`，monkeypatch 记录不到这种写入。
+  `pytest tests/unit/test_envfile.py tests/unit/test_frozen_fixes.py` → **7 failed, 94 passed**，
+  而单独跑 `test_frozen_fixes.py` 是 37 passed。修法：快照 + 结束时双向还原。
+- 全仓泄漏：开发机上真有一份 `.env` 时，那些没传 `targets_overlay={}` 的 `Runtime(...)`
+  构造会把真地址带进来。`BUGFIX_BUILD_HOST=192.0.2.16 pytest tests/ -q` →
+  **53 failed, 622 passed**（基线 675 passed）。修法：新建 `tests/conftest.py`，
+  autouse 在每个用例前摘掉全部 `BUGFIX_*`、结束后剥一遍再还原。
+  验证四种场景（无 env / 设了 `BUGFIX_BUILD_HOST` / 仓库根有真 `.env` / 删掉 `.env`）全部 675 passed。
+
+**回归用例**：`tests/unit/test_envfile.py`（LF 569 行，**65 例**）
+- 解析器 9 例：空行与 `#` 注释、`export ` 前缀、引号内含 `#`、行尾 `" #"` 注释、
+  未闭合引号取剩余、无 `=` 的行跳过、空值保留。
+- 加载 6 例：已存在的环境变量优先、`override=True` 才覆盖、文件不存在返回 `{}`、
+  传目录报「读取失败」而不是静默空字典。
+- 发现 6 例：`$BUGFIX_ENV_FILE` 优先、指向不存在要报错、回落 `.env`、都没有返回 `None`。
+- 类型化读取 18 例：`env_int` 接受 `"1800.0"`；`env_bool` 参数化 6 真 / 6 假写法；
+  `env_int_list` 坏项只丢那一项（`"5,abc,30"` → `(5, 30)`）；非法值一律告警回落不抛异常。
+- overlay 合成 8 例：空配置产出空字典、空 host 不进 overlay、密码进 `extra`、
+  `user:password` 解析、坏项跳过、`login_shell` 保留。
+- 拼错的键 4 例：37 个键全配一遍断言 `unknown_env_keys() == []`；
+  `BUGFIX_DEVICE_PASSWORD_DUT3` 这种臆造写法必须被报出来（真源是 `BUGFIX_DEVICE_CREDENTIALS`）。
+- 生成物漂移 1 例：跑 `python tools/gen_env_docs.py --check`，返回码必须为 0。
+- 与 Runtime 合流 3 例：`.env` overlay 进得去、显式 `targets_overlay={}` 优先、
+  `.env` 与 `targets.local.yaml` 叠加时定义里的 `login_shell: plain` 不丢。
+
+**变异验证（9 次全部精准触发）**：
+
+| 变异 | 结果 |
+| --- | --- |
+| 不检查变量是否已存在（总是覆盖） | 1 红（`test_load_env_file_does_not_override_existing`） |
+| 空 host 当成「配了」 | 1 红（`test_targets_overlay_skips_empty_host`） |
+| 不剥行尾注释 | 1 红（`test_parse_strips_trailing_comment_on_unquoted_value`） |
+| `targets_overlay_from_env()` 退化成 `{}` | 2 红（合流用例） |
+| 凭据不再支持 `user:password` | 1 红 |
+| `unknown_env_keys` 恒返回 `[]` | 2 红 |
+| `env_int` 用 `int(raw)` 而非 `int(float(raw))` | 1 红 |
+| `.env.example` 少一行 | 2 红（目录一致性 + 漂移检查） |
+| 往 `PARAM_SPECS` 加项但不重新生成 | 2 红（同上两条） |
+
+**仍未覆盖**：
+- 没有用 `.env` 真跑过一次完整 14 节点（真编译 3–4 小时、真刷机会重启设备，
+  两者都需用户授权）。目前的真机证据只到「`Runtime` 拿到的 target 是 `.env` 里那台」。
+- `BUGFIX_DEVICE_CREDENTIALS` 只支持 `password` 与 `user` 两个字段，
+  每台机器不同 `login_shell` / 不同端口时仍需回落到 `targets.local.yaml`。
+- `.env` 里配错设备名只在运行时（`verify_device` 查表失败）报错，启动时不校验——
+  设备清单属于资产库，`.env` 没有分组校验的能力。
+
+## ISSUE-AGENT-SCHEMA-1：领 Agent 任务时 `result_schema` 恒为 `null`
+
+**位置**：`bugfix/runtime.py` 的 `claim_agent_task` / `_task_result_schema`；`bugfix/engine/loader.py` 的 `resolve_schema_ref`。
+
+**现象**：通过 MCP 领任务，返回
+```json
+{"task_id": "...", "node_key": "analyze", "instructions": "...(150 字中文)",
+ "result_schema": null}
+```
+而设计 `§7.2` 明确要求 `claim_agent_task -> {..., result_schema}`，且 `submit_agent_result` 会按 schema 校验。
+
+**实测后果**（照 `instructions` 的自然语言猜类型）：
+```
+[0] claimed analyze -> submit accepted=False
+    err=[{'code': 'INVALID_RESULT',
+          'message': '结果不符合 result_schema: $.confidence: 类型应为 number，实际 str'}]
+```
+`confidence` 在 `schemas/analyze_result.json` 里是 `{"type":"number","minimum":0,"maximum":1}`，
+但提示词只写「对根因的把握程度」，按自然语言很容易写成 `"high"`。错误在**提交之后**
+才出现，而正确类型本应在**领取时**就能看到。
+
+**双重根因（两处必须一起修）**
+
+1. **交付侧只认 dict**。`runtime.claim_agent_task` 原文：
+   ```python
+   "result_schema": task.result_schema
+   or (node.result_schema if isinstance(node.result_schema, dict) else None),
+   ```
+   定义里写的是**文件名**（`result_schema: schemas/analyze_result.json`，
+   `definitions/bug_fix.yaml` 三个 agent 节点都这么写），字符串被 `isinstance(..., dict)`
+   判假 ⇒ 一律 `None`。`store.claim_agent_task` 返回的 `AgentTask.result_schema` 更是
+   硬编码 `{}`（`db/store.py:696`「由调用方（engine）填充」，但从没人填）。
+
+2. **两个解析器不一致**（修 1 之后才暴露）。`Engine.submit_agent_result` 校验时：
+   ```python
+   p = Path(schema)
+   if p.is_file(): schema = json.loads(...)
+   else: schema = None          # 读不到 -> 静默跳过校验
+   ```
+   只试**进程 cwd**；而 `Runtime._load_schema_file` 试 cwd / `definitions/` /
+   `definitions/` 的父目录。实测从别处启动（`cd /tmp && python -m bugfix`）：
+   ```
+   node.result_schema = schemas/probe_s.json
+   runtime._task_result_schema -> ['confidence']      # 交付侧读到了
+   engine Path(ref).is_file() -> False                # 校验侧读不到 -> 不校验
+   ```
+   ⇒ **校验被静默取消**，任何形状的结果都被接受。这比返回 `null` 更危险：
+   交付侧看着有 schema，实际没人执行它。用例 `test_engine_rejects_wrong_type_regardless_of_cwd`
+   就是把这个 cwd 依赖钉死。
+
+**修法**
+
+1. `bugfix/engine/loader.py` 新增 `resolve_schema_ref(ref, *, source)`：候选顺序
+   cwd → 定义文件所在目录 → 该目录的父目录（与 `Runtime._load_schema_file` 同一条）。
+2. `load_workflow_def_text` 解析完节点后**就地解析**：
+   ```python
+   for _node in nodes.values():
+       _ref = _node.result_schema
+       if isinstance(_ref, str) and _ref.strip():
+           _resolved = resolve_schema_ref(_ref.strip(), source=source)
+           if _resolved is not None:
+               _node.result_schema = _resolved
+   ```
+   **这是唯一解析点**：装载完 `node.result_schema` 就是 dict，引擎校验与
+   `claim` 交付读的是同一个对象，不会再各走一条路。
+3. `bugfix/runtime.py` 新增 `_task_result_schema(def_id, node)`：dict 直接返回；
+   仍是字符串（装载阶段没读到的极端情况）就再试一次 `_load_schema_file`；
+   都拿不到返回 `None`——与引擎侧「读不到就不校验」保持一致，不把同一种部署
+   缺失在两个地方表现成两种错误。
+
+**回归用例**：`tests/unit/test_agent_schema.py`（10 例）
+
+| 用例 | 锁什么 |
+| --- | --- |
+| `test_definition_load_resolves_the_schema_ref_once` | 装载后 `node.result_schema` 已是 dict（**只锁 claim 侧会被 runtime 的兜底掩盖**） |
+| `test_claim_delivers_the_file_schema_as_a_mapping` | 交付侧拿到 dict，`required` 三项齐全 |
+| `test_claim_delivers_the_same_schema_the_engine_validates_with` | 交付的那份与磁盘上的**完全相等**（同源） |
+| `test_engine_rejects_wrong_type_regardless_of_cwd` | `monkeypatch.chdir` 挪走 cwd 后仍能校验出类型错误 |
+| `test_claim_keeps_an_inline_schema_as_is` | 内联映射不被改写 |
+| `test_claim_returns_none_without_a_declared_schema` | 没声明就是 `None`，不伪造空 schema |
+| `test_claim_tolerates_a_missing_schema_file` | 文件漏拷按「没声明」处理，不把领任务搞崩 |
+| `test_mcp_claim_tool_exposes_the_schema` | MCP 层不再吞掉这个字段 |
+| `test_result_shaped_by_delivered_schema_is_accepted` | 照 schema 写一次就过 |
+| `test_wrong_type_is_rejected_with_the_field_name` | 写错类型被点名拒绝（`confidence` / `number`） |
+
+**变异验证（3 次，全部精准触发）**
+
+| 变异 | 结果 |
+| --- | --- |
+| `loader` 不再就地解析（`if False: _node.result_schema = _resolved`） | **2 红**（`test_definition_load_resolves_the_schema_ref_once`、`test_wrong_type_is_rejected_with_the_field_name`） |
+| `runtime` 交付侧改回 `"result_schema": None` | **4 红**（两个 claim 断言、inline、MCP 层） |
+| `resolve_schema_ref` 只试 cwd（退回旧行为） | **2 红**（同上两条） |
+
+第一次跑变异 1 只红了 1 条（`test_wrong_type_...`），因为 `Runtime._load_schema_file`
+自己也能按候选目录找到文件，替装载阶段掩盖了问题 —— 于是补了
+`test_definition_load_resolves_the_schema_ref_once` 直接断装载结果。这条补强是本
+ISSUE 最有价值的部分：**只断言最终行为会被兜底逻辑吃掉，必须直接断中间产物**。
+
+**真机/协议层验证**：真 uvicorn + 真 MCP client（`streamable-http`），三个 agent 节点依次
+`claim -> submit`，每次都打印 `schema_required` 与实际字段类型：
+```
+analyze    schema_required=['root_cause','confidence','needs_repro']
+           property_types={'root_cause':'string','confidence':'number','needs_repro':'boolean'}
+           accepted=True
+plan_fix   schema_required=['changes','rationale']  accepted=True
+apply_fix  schema_required=['applied','files_changed'] accepted=True
+final: WAITING_FOR_HUMAN at build
+```
+修复前同一路径在第一个节点就 `accepted=False`。
+
+**仍未覆盖**
+- `schemas/*_result.json` 里 `additionalProperties: true`，多余字段不报错——这是有意的
+  （Harness 可能给补充说明），但也就意味着 schema 只约束必填项与已声明字段的类型。
+- 定义里若写**绝对路径**的 schema，三条候选的第一条就命中；这一点只有逻辑覆盖，
+  没有专门用例（生产定义都用相对路径）。
+- `db/store.py:696` 的 `AgentTask.result_schema={}` 仍是硬编码空值，改由 runtime 覆盖；
+  store 层本身不解析文件（它没有定义上下文）——保持现状。
+
+## ISSUE-AGENT-INSTRUCTIONS-1：`plan_fix` / `apply_fix` 的 `instructions` 是空的
+
+**位置**：`definitions/bug_fix.yaml` 的 `plan_fix` / `apply_fix` 节点。
+
+**现象**：MCP 实测领任务时，`analyze` 节点的 `instructions` 是完整的 150 字中文提示，
+而紧接着的 `plan_fix`、`apply_fix` 两个节点返回 `"instructions": ""`：
+
+```
+  analyze    instructions len 150
+  plan_fix   instructions len 0     <- 空
+  apply_fix  instructions len 0     <- 空
+```
+
+原因不是引擎丢了值：`runtime.claim_agent_task` 的写法是
+`"instructions": task.instructions or node.instructions`（`bugfix/runtime.py:389`），
+而 `store.claim_agent_task` 返回的 `AgentTask.instructions` 是硬编码空串
+（`bugfix/db/store.py:695`「由调用方（engine）填充」，但从来没人填）。
+所以最终能下发的只有**节点定义里写的那份**——`plan_fix` / `apply_fix` 里根本没写。
+
+**为什么是缺陷而不是「留白让 agent 自由发挥」**
+
+agent 领到的载荷只有 `inputs`、`result_schema`，加上 `instructions`。前两者是**数据**，
+`instructions` 是唯一说「你该做什么、哪些不许做」的地方。空着等于：
+
+1. **`apply_fix` 没有「不要 commit」这条禁令**。`apply_fix_result.json` 里
+   `committed` 字段是 `{"const": false}`，但那是**事后校验**：模型先自己
+   `git commit`，再回来填 `committed: false`，两边都对不上——而 V1 §14 明令
+   禁止 commit/push/merge。schema 的 description 里确实写了这条，但 schema 是
+   校验器，不是任务书；指望模型去读 `additionalProperties` 旁边的说明来获得
+   行为约束，是不现实的。
+2. **`plan_fix` 没有「必须给改前/改后对照」的提醒**。`plan_fix_result.json` 里
+   `before` / `after` 都是**可选**字段，只有 description 提到「协议行为变化时必须给」。
+   没有 instructions，这一步大概率直接跳过。
+3. **两个节点都没有「不要扩大范围」的约束**。`apply_fix` 拿到 `plan` 后顺手重构
+   无关代码、升级依赖，都是常见行为；改动最小化是交付要求（AGENTS.md §4），
+   必须在任务书里说。
+
+**修法**（`definitions/bug_fix.yaml`，CRLF 367 → 390 行）
+
+- `plan_fix` 新增 5 条要求：① 每个改动点写 `file` + `intent`，行为变化给
+  `before`/`after`；② `suspected_files` 必须是真实存在的路径，不许按命名习惯编造；
+  ③ `risk` 按「改坏的后果」判而非按行数；④ 否决过的方案写进
+  `alternatives_rejected` 并给理由；⑤ 方案要能被 `apply_fix` 直接执行。
+- `apply_fix` 新增 5 条硬约束：① **不要 commit / push / merge**（V1 §14）；
+  ② 只改 `plan` 列出的文件，发现漏项就 `applied=false` 转人工，不许自行扩大范围；
+  ③ `files_changed` 要列全，漏报会让 `collect_diff` 的补丁与自述对不上；
+  ④ 最小可回滚，不顺手重构/改格式/升依赖；⑤ 没改成要如实报 `false`，
+  **不许为了返回成功而写一个编译不过的改动**。
+
+**回归用例**：`tests/unit/test_agent_instructions.py`（4 例）
+
+| 用例 | 锁什么 |
+| --- | --- |
+| `test_every_agent_node_carries_instructions` | 遍历 `wf.node_order`，所有 `type == "agent"` 的节点都必须有非空 `instructions`（新增 agent 节点忘了写会红） |
+| `test_apply_fix_forbids_commit_and_push` | `apply_fix` 的提示词必须含 commit/push/merge 三个词 |
+| `test_plan_fix_asks_for_before_after_on_behaviour_change` | `plan_fix` 必须提到 before/after |
+| `test_agent_instructions_reach_the_claim_payload` | 走 `Runtime.claim_agent_task` 全链路，断言节点里写的指令真能出现在返回体（**不能只测 store，那里恒为空串**） |
+
+最后一条用自建的最小 YAML（`MINI_YAML` + 自带 `schemas/analyze_result.json`），
+不依赖仓库 `definitions/`——否则这条用例会因为生产定义变化而假红/假绿。
+
+**变异验证（2 次，都精准触发）**
+
+| 变异 | 结果 |
+| --- | --- |
+| 删掉 `plan_fix` 的 `instructions` 整段 | **2 红**（`test_every_agent_node_carries_instructions`、`test_plan_fix_asks_for_before_after_on_behaviour_change`） |
+| `apply_fix` 删掉「不要 commit、不要 push、不要 merge」那行 | **1 红**（`test_apply_fix_forbids_commit_and_push`） |
+
+**仍未覆盖**
+- 提示词里说的「真实存在的路径」靠 agent 自觉，平台没有在 `plan_fix` 之后校验
+  `suspected_files` 是否真的存在于 worktree（`collect_diff` 只算实际改动的 diff）。
+- `instructions` 的长度没有上限校验；目前最长的是 `apply_fix` 450 字
+  （UTF-8 约 1.2 KB），塞进 MCP 响应没问题，但如果继续加会需要留意。
+- 改 `definitions/*.yaml` 后**已启动的 MCP server 不会重载**（定义在
+  `Runtime.__init__` 里一次性加载），必须重启进程或让 DSH 重连 bundle 才生效。
+  这一点没写进文档，容易让人以为改动没生效。
+
+## ISSUE-EXPR-FILTER-1：设计要求的 `default()` / `length` / `map` / `all` / `any` 一个都没实现
+
+**位置**：`bugfix/engine/expr.py`（整篇重写，251 → 520 行）。
+
+**现象**：设计文档点了名，代码里语法都解析不了。
+
+`Bug_Fix工作流_V1.1_设计补全.md:615` 原文把表达式能力列成一张清单：
+「比较运算符、`and`/`or`/`not`、`in`、`default()`、`length`、`map`、`all`、`any`」。
+`:600` 给的门禁示例是 `result.evidence | length > 0`，`:614` 给的是
+`all(result.skipped_cases | map(.reason))`。
+
+而旧 `expr.py` 的语法只到 `or_expr → and_expr → not_expr → comparison → atom`：
+
+```
+>>> evaluate("1 in [1,2]", {})
+ExprError: 无法识别的字符 '1 in [1,2]' 位置 2
+>>> evaluate("nodes.build.output.exit_code == 0 and inputs.x | length > 0", {...})
+ExprError: 无法识别的字符 ... 位置 ...
+```
+
+`|` 与 `[` 都不在词法表里 ⇒ **管道、列表字面量、`in`、五个内置函数全不可用**。
+生产 `definitions/bug_fix.yaml` 目前只用了 3 条 `accept_when`（`==` 与 `and`），
+所以没炸；但那是没人用，不是能用的证据。
+
+**为什么这条值得修，而不是「用不到就先放着」**
+
+`interpolate` 也走同一个 `_resolve_text`。`{{ inputs.deploy_method | default('pull') }}`
+这种写法是最自然的兜底写法，而它此前**静默不生效**——表达式解析失败会抛
+`ExprError`，但写在 `{{ }}` 里被赋值语境吃掉时，落到 `inputs.x` 为空就变成
+字符串 `""`。写的人会以为兜底生效了。
+
+**修法**
+
+词法/语法扩到（`expr.py` 头部注释同步更新）：
+
+```
+comparison := pipe_expr (("=="|"!="|">"|">="|"<"|"<=") pipe_expr
+                       | "in" pipe_expr
+                       | "not" "in" pipe_expr)?
+pipe_expr  := atom ("|" filter)*
+filter     := IDENT ("(" args ")")?
+atom       := literal | list | builtin_call | reference | "(" or_expr ")"
+list       := "[" (or_expr ("," or_expr)*)? "]"
+```
+
+- 新增导出 `evaluate_value(expr, scope) -> Any`（返回**值**而不只是布尔，供 `interpolate`
+  与 `map` 的中间结果使用）与 `is_plain_path(text) -> bool`
+  （`_PLAIN_PATH_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*\Z")`）。
+- `_BUILTINS = frozenset({"default", "length", "map", "all", "any"})`，
+  **管道形态与函数形态等价**：`inputs.a | default('smoke')` ≡ `default(inputs.a, 'smoke')`，
+  `x | length` ≡ `length(x)`。
+- 新增 `_Selector` + `_select(selector, item)` 支持 `map(.field)` 的 jq 风格相对路径。
+- `_resolve_text` 改成：`is_plain_path(text)` 为真时**仍走 `resolve_path`**，
+  其余走 `evaluate_value`。这一条是为了保住 `test_expr_rejects_unknown_root`
+  的报错语义——`foo.bar` 仍要报「未知根命名空间」，不能被当成字符串字面量吞掉。
+
+**两条刻意的语义**（价值就在这两条上，实现细节都是围绕它们）
+
+1. **`length`/`map`/`all`/`any` 作用于 `None` 时抛 `ExprError`**，不当成 `0` / 空列表。
+   理由：`all([])` 恒为 `True`。把「字段没取到」当成空列表，等于让门禁在证据
+   根本没采到的时候**静默通过**——这正是门禁最不该有的失败方向。
+   `_require_iterable(name, value)` 承担这件事，报错文案里带上过滤器名。
+2. **`default` 是唯一允许把 `None` 换成值的过滤器**。这是它与其余四个的边界：
+   其余四个问的是「里面有什么」，`default` 问的是「没有的话用什么」。
+3. `in` 的右侧为 `None` 时同样抛错（`_contains`），不答「不在里面」——
+   答 False 会让人去改判定值，而错的其实是路径。
+
+**用例**：`tests/unit/test_expr_filters.py`（新文件，LF，258 行，**24 例**）。
+覆盖：管道与函数两种形态、`length`/`map`/`all`/`any`/`default` 各自的正反例、
+`in` / `not in`、列表字面量、`map(.field)` 的嵌套选择、`{{ }}` 与字面文本混排、
+未知过滤器名报错、以及上面三条语义的边界（`None` 必须抛错）。
+
+**变异验证（3 次，全部精准触发，恢复后回绿）**
+
+| 变异 | 结果 |
+| --- | --- |
+| `_require_iterable` 的 `if value is None: raise` 改成 `return []` | **1 红**（`test_all_and_any_reject_a_missing_field_instead_of_guessing`，`DID NOT RAISE ExprError`） |
+| `_contains` 的 `if haystack is None: raise` 改成 `return negate` | **1 红**（`test_in_operator_raises_when_the_right_side_is_missing`） |
+| `_resolve_text` 退回只走 `resolve_path` | **2 红**（`test_default_filters_a_missing_value_in_pipe_form` 得到 `suite=;` 而非 `suite=smoke;`、`test_interpolate_mixes_filters_with_literal_text`） |
+
+**过程教训**：`test_in_operator_on_a_reference_list` 第一版把 `nodes` 与 `inputs`
+塞进同一个 scope 字面量，后续又就地改写 `scope["inputs"]`，导致第二次断言读到的
+是脏数据。用例本身有问题，不是代码有问题——手工 REPL 复验 `in` 对真列表 True/False
+都对。**每个用例各自建 scope，别复用可变夹具。**
+
+**仍未覆盖**
+- 表达式没有白名单式的资源限制（深度/长度都靠递归自然终止）。`expr` 只被定义
+  文件作者使用，不是外部输入，所以没加；如果将来表达式来自 API，需要补。
+- `map(.a.b)` 只支持单层 dict 取值，不能取列表下标（`map(.a[0])` 不支持）。
+
+## ISSUE-INTAKE-DEAD-1：`intake.normalize` 的归一结果没有任何节点读，24 处 `{{ inputs.* }}` 全部绕过它
+
+**位置**：`bugfix/contracts.py`（`NodeDef.input_from`）、`bugfix/engine/loader.py`（解析并校验）、`bugfix/db/store.py`（`update_run_input`）、`bugfix/engine/engine.py`（`_apply_input_from`）、`bugfix/capabilities/intake.py`（`normalized_inputs`）、`definitions/bug_fix.yaml`（`input_from: normalized_inputs`）。
+
+**现象**：`intake` 节点跑成功了，输出也在 `nodes.intake.output` 里，但**没有任何节点读它**。
+
+`definitions/bug_fix.yaml` 的 intake 节点原本只有两行：
+
+```yaml
+intake:
+  type: capability
+  capability: intake.normalize
+  params:
+    bug: "{{ inputs }}"
+```
+
+全仓 `grep "nodes\.intake"` 零命中；`report` 节点的 `bindings` 读的是
+`inputs/analysis/plan/applied/diff/build/deploy/verify/regression/repro`，不含 intake。
+而 `{{ inputs.* }}` 在定义里出现 **24 处**（`definitions/bug_fix.yaml` 的
+`:106 topology`、`:107 device`、`:120 repo`、`:121 base_ref`、`:150 device`、
+`:220 build_command`、`:221 build_artifact_globs`、`:233 device`、`:247 device_host`、
+`:249 deploy_method`、`:252 source_url`、`:253 deploy_dest`、`:255 deploy_verify_cmd`、
+`:256 expect_version`、`:275 device`、`:287 upgrade_cmd`、`:288 reconnect_wait_sec`、
+`:289 reconnect_attempts`、`:305 device`、`:306 verify_suite`、`:309 device`、
+`:320 device`、`:321 regression_suite`、`:323 device`），全部读**原始 `bug_input`**。
+
+**这不是「少个字段」，是「正常设计里的死胡同」**
+
+`{{ inputs.x }}` 读的是 `run["bug_input"]`，而它在 `create_run` 之后就不再变。
+`intake.normalize` 干了三件有实际作用的事，三件都没生效：
+
+1. 补默认值 —— `_DEFAULT_DEPLOY_METHOD = "tftp"`（`intake.py:59`）。
+2. 类型归一 —— `_as_comments`（comments 允许 str / dict / list 三种写法）、
+   `_as_str_list`（`build_artifact_globs` 允许单个字符串）。
+3. 保留未知字段 —— `_unrecognized` 子树（topology / source_url / deploy_dest /
+   device_host / upgrade_cmd / expect_version / deploy_verify_cmd 都不在 schema 里）。
+
+调用方按 schema 写 `"deploy_method": "tftp"` 之外，什么都没发生；把
+`build_artifact_globs` 写成字符串 `"build/*.bin"` 而不是列表，也照旧不生效。
+**全程没有任何报错。**
+
+设计文档 `Bug_Fix工作流_V1.1_设计补全.md:517-520` 也只写了
+`params: {bug: "{{ inputs }}"}`，没规定归一结果回写 —— 所以「回写」是本席补的
+实现决策，不是文档漏抄。
+
+**修法（声明式字段，不在引擎里认能力名）**
+
+1. **`contracts.NodeDef` 新增 `input_from: str | None = None`**。docstring 写清
+   理由：引擎不该知道具体能力的名字，否则换个归一能力就要改引擎。
+2. **`loader._parse_node` 校验并解析**：非 str 报 `DefinitionError`；空串同样报错
+   （「要么不写，要么写键名」）；取值前后去空白。
+3. **`store.update_run_input(run_id, bug_input)`**：整体替换 `bug_input_json`；
+   拒绝 `None`（`StoreError("update_run_input 不接受 None；要清空输入请显式给 {}")`）
+   与非 dict。整体替换而非增量补丁，是因为补丁语义需要知道「哪些键是归一化产物」，
+   而那个信息只有能力自己知道。
+4. **`engine._apply_input_from(run_id, node, outputs)`**：`key = node.input_from`；
+   `key` 为空或 `outputs` 不是 dict 就 return；`outputs.get(key)` 不是 dict 也
+   return（沉默比塞坏值安全）。两个调用点：能力成功分支（`_merge_output` 之后、
+   `_advance_pc` 之前）与 agent 结果接受分支（`_merge_agent_output` 之后）。
+5. **`intake.normalize` 输出新增 `normalized_inputs`**，由模块级
+   `_flatten_normalized(normalized)` 生成：把 `normalized["_unrecognized"]` 摊平回
+   顶层、去掉 `_unrecognized` 键、未识别字段**后覆盖**同名键。
+
+**为什么不直接让下游读 `nodes.intake.output.normalized`**
+
+因为它把 schema 之外的字段全收在 `_unrecognized` 子树里。整份替换进 `bug_input`
+会让 `{{ inputs.topology }}` 变成 `None` —— 比不归一更糟。反过来「只补缺失键」
+也不行：类型归一（`"a"` → `["a"]`）和默认值都是**覆盖**语义。
+所以要两份产物：`normalized`（带 `_unrecognized`，给人和证据看）与
+`normalized_inputs`（摊平，给 `{{ inputs.* }}` 用）。
+
+**用例**：`tests/unit/test_input_from.py`（新文件，LF，256 行，**6 例**）。
+
+| 用例 | 锁什么 |
+| --- | --- |
+| `test_output_key_is_written_back_to_bug_input` | `run["bug_input"]["deploy_method"] == "pull"`，且下游节点插值真的读到 `"pull"` |
+| `test_missing_output_key_leaves_inputs_untouched` | 输出里没那个键时 inputs **原样不动**（不能清空） |
+| `test_non_mapping_output_is_ignored` | 那个键是字符串/列表时不落库 |
+| `test_update_run_input_rejects_none` | `StoreError` 而不是静默写成 `{}` |
+| `test_production_intake_declares_input_from` | 直接断生产 YAML 的 `input_from` |
+| `test_intake_capability_emits_the_declared_key` | 跑真能力，断 `flat["deploy_method"] == "tftp"`、`flat["topology"] == "topo.yaml"`、`"_unrecognized" not in flat` |
+
+**变异验证（3 次，全部精准触发，恢复后 721 passed）**
+
+| 变异 | 结果 |
+| --- | --- |
+| `_apply_input_from` 里 `update_run_input` 调用改 `pass` | **1 红**（下游插值 `KeyError: 'deploy_method'`） |
+| `_flatten_normalized` 改成 `return normalized` | **1 红**（`KeyError: 'topology'`） |
+| 删 YAML 的 `input_from: normalized_inputs` | **1 红**（`assert None == 'normalized_inputs'`） |
+
+**踩坑**：`load_workflow_def(path)` 返回 **`tuple[WorkflowDef, str]`**（第二项是
+原文，用于版本追踪），不是 `WorkflowDef`。写成 `wf = load_workflow_def(...)` 会报
+`'tuple' object has no attribute 'node'`。要 def 用 `load_workflow_def_text()` 或解包。
+
+**仍未覆盖**
+- 回写是**整体替换**，所以归一能力若丢掉某个原始字段，那个字段就真丢了。
+  目前 `_flatten_normalized` 保留 `_unrecognized` 里的全部键，但这条约束靠能力
+  自觉，引擎没有「字段不能变少」的校验。
+- `input_from` 只支持一个键。若将来需要「从多个输出合并」，要改成列表。
+- 回写发生在节点成功后、`_advance_pc` 前。若门禁挂在 intake 上并且失败，
+  回写不会发生（这是对的），但没有用例锁住。
+
+## ISSUE-DEPLOY-DEST-1：`scp` / `usb` / `local` 想拿到落点，只能借 `deploy_dest` 这个描述写着「pull 专用」的字段
+
+**位置**：`schemas/bug_fix_input.json`（`deploy_method.enum` 与 `deploy_dest.description`）。
+
+**现象**：`deploy.run` 支持 6 种方式，schema 只放行 4 种，且落点字段的描述与其中两种矛盾。
+
+`bugfix/capabilities/deploy.py` 的 `_METHODS = ("scp", "tftp", "usb", "local", "pull", "manual")`，
+`_build_command` 里 scp / usb / local / pull 都要求 `dest`（`usb`/`local` 拼
+`cp -f <source> <dest>`，`scp` 拼 `scp ... <user>@<host>:<dest>`）。
+
+而 `schemas/bug_fix_input.json` 的 `deploy_method.enum` 只有
+`["pull", "tftp", "scp", "manual"]` ⇒ **`usb` / `local` 在 `create_run` 就被
+`INVALID_ARGUMENT` 拒掉**，根本到不了能力层。同时 `deploy_dest` 的描述写死了
+
+> `deploy_method=pull` 时设备上的落地路径（如 /data/PicOS.bin）；pull 必填，tftp 可省略
+
+于是填 `scp` 的人看到这个字段会犹豫（「它说是 pull 专用的」），不填就撞
+`MISSING_DEPLOY_PARAM`，而那条报错只说「缺 dest，必须由节点参数提供」，
+不会告诉他该填哪个字段。
+
+**为什么不能只改描述、或只加 enum**
+
+两个方向都得走：
+- 只加 enum ⇒ `usb`/`local` 能进来了，但落点字段看起来仍与它们无关，全靠猜。
+- 只改描述 ⇒ enum 仍拒，`usb`/`local` 是死代码。
+
+**修法**
+
+1. `deploy_method.enum` 补 `"usb"`、`"local"`。description 重写为：
+   「pull = 设备自己从 source_url 下载；tftp/scp = 由控制机推送到设备；
+   usb/local = 拷到 U 盘挂载点 / 控制机本地目录（不经过设备通道）；
+   manual = 人工刷机。无论哪种，落点都由 deploy_dest 给出（tftp 可省略）」。
+2. `deploy_dest.description` 改成按方式列举含义：
+   「部署落点，**所有推送类方式都读它**，含义随 deploy_method 变：pull = 设备上的
+   落地路径（如 /data/PicOS.bin）；scp = 设备上的目标路径；tftp = 设备上的远端
+   文件名（相对 TFTP 根，可省略）；usb = U 盘挂载点下的目标路径；local = 控制机
+   本地目标路径。除 tftp 外必填，缺了节点报 MISSING_DEPLOY_PARAM」。
+3. **字段名不改**。改成 `push_dest` 之类会破坏所有既有调用方与已存的 run 记录，
+   而收益只是措辞更准 —— 描述已经能说清。
+
+`definitions/bug_fix.yaml` 的 deploy 节点本来就是
+`dest: "{{ inputs.deploy_dest }}"` + `method: "{{ inputs.deploy_method }}"`，无需改；
+用例锁住这条接线不被后来的人误删。
+
+**用例**：`tests/unit/test_deploy_dest.py`（新文件，LF，240 行，**14 例**）。
+
+| 用例 | 锁什么 |
+| --- | --- |
+| `test_schema_enum_admits_push_methods_the_capability_supports[usb/local]` | enum 必须覆盖 `deploy._METHODS`（并断言 `set(_METHODS) - set(enum)` 为空） |
+| `test_deploy_dest_documents_every_method_that_needs_it` | pull/scp/usb/local/tftp 五个词都要出现在描述里 |
+| `test_create_run_accepts_every_supported_method[6 种]` | 走真 `Runtime.create_run`，不是只读 JSON |
+| `test_create_run_still_rejects_an_unknown_method` | `tftp2` → `InputValidationError`，且消息含 `deploy_method` |
+| `test_production_deploy_node_wires_dest_from_deploy_dest` | 生产 YAML 的接线 |
+| `test_push_methods_build_a_command_with_the_given_dest[usb/local]` | 命令行里真出现 `cp -f ... /target/picos.bin`，且 `status == "success"` |
+| `test_missing_dest_names_the_field_instead_of_a_vague_message` | 缺 dest 报 `MISSING_DEPLOY_PARAM` 且消息含 `dest` |
+
+**注意**：`result.outputs["deployed_version"]` 存的是**回读的整段文本**
+（`'Software Version : 9.8.7'`），不是剥出来的版本号，断言要用 `in`。
+
+**变异验证（3 次，全部精准触发，恢复后 735 passed）**
+
+| 变异 | 结果 |
+| --- | --- |
+| enum 删 `"usb"` / `"local"` | **4 红**（enum 参数化 2 + create_run 参数化 2） |
+| 删 YAML 的 `dest: "{{ inputs.deploy_dest }}"` | **1 红**（`test_production_deploy_node_wires_dest_from_deploy_dest`） |
+| `deploy_dest` 描述改回旧文案 | **1 红**（`test_deploy_dest_documents_every_method_that_needs_it`） |
+
+**过程教训**：第一次做第 3 个变异时用「找索引起了再截断」改 JSON 文本，
+把结构改坏了 → 10 红。改成精确 `replace` 重做才只红 1 条。
+**改 JSON 文本必须精确 replace，不要用索引截断。**
+
+**仍未覆盖**
+- `manual` 方式在能力层直接报「不执行」并返回说明，没有校验它是否真的被人做了；
+  报告里 `deploy.status` 会是 `manual`，门禁 `deploy_result` 要求 `== "success"`
+  所以必然不过 —— 这是有意为之（人工刷机本来就该转人工），但没有用例锁住。
+- `deploy_dest` 允许绝对路径，能力层没有「不许写 `/` 根目录」之类的保护；
+  `cp -f` 到错误路径属于调用方责任。
+
+## ISSUE-CRED-CTX-1：凭据经 `ctx.context["target"]` 的落库路径没有被用例锁住
+
+**位置**：`bugfix/engine/engine.py` 构造 `CapabilityContext.context` 的那一段；用例 `tests/unit/test_cred_context.py`。
+
+**现象**：`test_cred_leak.py` 只锁了**节点参数**那条出口，第二条没人管。
+
+引擎在 `_run_capability` 里把整个 `TargetDef` 放进 context：
+
+```python
+ctx = CapabilityContext(..., context={
+    "nodes": run["context"],
+    "inputs": run["bug_input"],
+    "target": target,          # 含 extra.password / extra.device_credentials
+    "device_locks": self.store.list_device_locks(),
+})
+```
+
+能力靠它拿 `extra.password`（ISSUE-EXEC-PASSWORD-1）与
+`extra.device_credentials`（ISSUE-VERIFY-CRED-1）去连设备。只要某个能力
+把 `target` 顺手写进 `outputs`（调试时极容易这么干），`_merge_output` 就会把
+它整份写进 `workflow_run.context_json` 与 `node_run.output_json` ——
+两个字段都会经无鉴权的 `GET /api/runs/{id}` 原样返回。
+
+**2026-11-30 探针实测确认过**（`_probe_ctx.py`，已删）：把 target 原样回显后，
+
+```
+=== 全库扫明文 ===
+LEAK ('workflow_run', 'context_json', 1)
+LEAK ('node_run', 'output_json', 1)
+hits: 2
+```
+
+改成「能力只回报布尔」后 `hits: 0`。⇒ 现有能力都没这么干，但**没有任何用例
+阻止下一个能力这么干**。
+
+**修法**：不改进代码，补用例 —— 因为代码路径本身是对的（引擎没有义务拦
+能力自己回显自己的输入）。新增 `tests/unit/test_cred_context.py`（LF，228 行，**4 例**），
+锁四件事：
+
+1. **能力确实拿得到真密码** —— 脱敏只能发生在落库副本上，执行那份必须仍是真的，
+   否则等于「为了安全把功能改坏」。
+2. **全库每表每列扫不到明文** —— 不能只断 API：备份、拷 DB、直连 sqlite 都能
+   读到库里的东西。用 `_scan_every_column(db, needle)` 扫 `sqlite_master` 里所有表。
+3. **`run["context"]` 只装节点输出，不装 target** —— 否则每个节点都会把 target
+   复制一份进库。断言 `set(ctx) == {"probe"}` 且整份 JSON 里没有
+   `device_credentials`、没有明文。
+4. **API 响应里既无明文也无 `device_credentials` 这个键名** —— 连凭据表结构都
+   不该往外返。
+
+**变异验证（1 次，精准触发）**
+
+| 变异 | 结果 |
+| --- | --- |
+| 删 `context={...}` 里的 `"target": target` | **1 红**（`test_capability_receives_the_real_password`，`target_in_context` 为 False） |
+
+其余三条不断言 target 存在，所以不会因这个变异变红 —— 这是刻意的：它们锁的是
+「不该出现的东西」，与 target 在不在无关。
+
+**仍未覆盖（能力侧责任，引擎拦不了）**
+- 能力若主动把 `target` 原样放进 `outputs`，密码仍会随之落库。引擎不做拦截的
+  理由：`target` 里既有密码也有 host / user / `login_shell`，整份替换成 `***`
+  会让 `build` / `git` / `test` 里「拿不到注入 runner 就按 `ctx.context['target']`
+  自建」的回落分支失去 target；按字段挑着抹又等于在引擎里维护一份「哪些 extra
+  字段是凭据」的清单，而 `extra` 是开放字典（`login_shell`、`device_credentials`、
+  `password`、将来还会有别的）。
+- `workflow_run.bug_input_json` 完全不脱敏（`redact.py` 的「已知局限」第 2 条）。
+  凭据本就不该走 `bug_input`，但没有技术手段阻止。
+
+## ISSUE-WORKTREE-SUBMODULE-1：worktree 里的 `linux` 是空目录，`build.sh` 的 fetch 落到父仓库上必失败
+
+**位置**：`bugfix/capabilities/git.py`（`GitPrepareWorkspaceCapability.run`）；触发点在 `pica8/build.sh:407`。
+
+**现象**：真跑 bug20861 时，`git.prepare_workspace` 报 SUCCEEDED、`base_commit` 正常，
+后续 `analyze` / `plan_fix` / `apply_fix` / `collect_diff` 全部成功（`apply_fix` 真改了
+`pica/sif/mlag/mlag_mgr.cc`），然后 `build` 两次 `BUILD_FAILED exit=128`，真跑约 5.5 分钟
+才失败。
+
+失败原文（build.log 尾部）：
+
+```
+fatal: couldn't find remote ref refs/heads/4.19.y-picos-main
+[exit 128]
+```
+
+**根因**：`git worktree add` **不初始化子模块**，worktree 里的 `linux` 是一个空目录。
+`build.sh:407` 那段是
+
+```sh
+(cd linux && git remote set-branches origin ${LINUX_BRANCH} && git fetch --depth 1 && \
+  git checkout ${LINUX_BRANCH} && ...)
+```
+
+在空目录里 `cd linux` 成功，但 `git` 会向上找到**父仓库** `pica8`，于是
+`git remote set-branches` 改的是 `pica8` 的 refspec，`git fetch` 去 `pica8` 的远端找
+`refs/heads/4.19.y-picos-main`（那是 kernel 仓库的分支，`pica8` 里没有）⇒ `exit 128`。
+
+**干净实验复现**（不动真仓库）：
+
+```
+git worktree add -b probe-submod-test <wt> 191f32c84254...
+ls <wt>/linux | wc -l                      -> 0        （无 .git）
+cd <wt>/linux && git remote set-branches origin 4.19.y-picos-main   -> rc=0
+cd <wt>/linux && git fetch --depth 1                                -> rc=128
+fatal: couldn't find remote ref refs/heads/4.19.y-picos-main
+```
+
+对照：主仓库 `<main>/linux` 是正常的（有 `.git`、37 个条目、
+`git submodule status` = `+88ab240f27... linux (heads/4.19.y-picos-main)`）。
+
+**为什么这是平台级阻塞而不是某个仓库的配置问题**：任何「bug 修复要编译」的流程都会
+经 `git.prepare_workspace` 建 worktree，而 `pica8` 把内核放在子模块里。所以这不是
+bug20861 特有，是**每次真编译都会踩**。历史上 `ISSUE-GIT-MOTD-1` 记录过同一处
+`build.sh:407` 把父仓库 refspec 改坏的现象，当时归因为 MOTD 污染 stdout；实际同一段
+代码还有一个更根本的触发条件——worktree 没有子模块。
+
+**修法**
+
+1. `_READ_ONLY_VERBS` 加 `"submodule"` 与 `"config"`（`submodule update` 只做 checkout，
+   不会 rebase，属只读意图）。
+2. 新增模块级 `_init_submodules(runner, workspace, timeout)`：先
+   `git -C <workspace> submodule status --recursive`，取 `startswith("-")` 的项
+   （前导 `-` = 未初始化），有待办就
+   `git -C <workspace> submodule update --init --checkout -- <paths>`。
+3. `GitPrepareWorkspaceCapability.run` 在 reuse 校验之后、组装 `outputs` 之前调用它，
+   结果写进 `outputs["submodules_ok"]` / `outputs["submodule_note"]` / `outputs["submodules"]`，
+   `summary` 有子模块时追加一句。
+
+**为什么必须带 `--checkout`**：`.gitmodules` 给 `submodule.linux` 配了
+`update = rebase`，默认策略会走 rebase。实测在容器里跑默认策略：
+
+```
+CONFLICT (add/add): Merge conflict in virt/lib/Makefile
+... init_rc=128
+```
+
+worktree 里留下 **48411 个冲突文件**。换成 `--checkout` 后 **9 秒成功**：
+
+```
+ 4caebe45d902a4703fe1a2463d23b6bd628b1c59 linux (4caebe45d9)
+```
+
+**为什么失败不 raise**：有些仓库没有子模块。把「没有子模块」升级成 `PREPARE_FAILED`
+会让本来能跑的场景跑不动。所以失败时返回 `(False, note, paths)`，把 note 写进
+`outputs["submodule_note"]`，让下游和读日志的人看到——但不阻断。
+
+**为什么查的是 worktree 而不是主仓库**：第一次实现查的是主仓库，主仓库子模块早就
+就绪，于是「跳过初始化」——worktree 里仍然是空目录。这一点单独写了用例
+（`test_submodule_check_runs_inside_the_worktree_not_the_repo`）锁住。
+
+**用例**：`tests/unit/test_worktree_submodule.py`（LF，7 例）——未初始化会被初始化、
+必须带 `--checkout`、已就绪不重复 init、多个未初始化项都要点名、失败要报不要 raise、
+无子模块不算问题、检查发生在 worktree 内。
+
+**变异验证（3 次，全部精准触发）**
+
+| 变异 | 结果 |
+| --- | --- |
+| 不调用初始化（`sub_ok, sub_note, sub_paths = True, "skipped", []`） | **6 红** |
+| `submodule status` 改查主仓库路径 | **6 红** |
+| 去掉 `--checkout` | **3 红** |
+
+**连带改动**：`tests/integration/test_e2e.py` 的 `FakeShell.run` 路由表要加
+`submodule status` / `submodule update` 两条假响应，否则 4 个 e2e 用例会多出一条
+未预期的 git 调用。
+
+**仍未覆盖**：本修法只保证「子模块被初始化到 `.gitmodules` 指定的 commit」。若某个
+仓库子模块的 url 需要凭据（`git@host:` 形式在本环境是可用的），初始化仍会失败——
+那时靠 `submodules_ok=false` + note 报出来，属可接受的人工介入点。
+
+## ISSUE-DEPLOY-EXPECT-VERSION-1：`expect_version` 是整份输出的子串匹配，刷错平台的包也判部署成功
+
+**位置**：`bugfix/capabilities/deploy.py`（部署后回读版本那一段）。
+
+**现象**：真跑 bug20861 时子 agent 报告——用一个明显不成立的期望值（`9.8.7-bugfix`）
+也能「部署成功」。旧判定是：
+
+```python
+if expect_s and expect_s not in verify_output:
+    return CapabilityResult.failure("VERSION_MISMATCH", ...)
+```
+
+`verify_output` 是整段回读文本，里面除 `Software Version :` 那一行之外还有镜像文件名、
+上次启动的版本、升级日志路径等等。于是「期望值出现在输出的某个角落」就判成功。
+
+**为什么这是真缺陷，不是「期望值写得不严谨」**：`show version` 会同时打出
+
+```
+Software Version : 9.8.7-fixbug-18897-EC2/bdc7bfe9b1
+Software Image   : /data/PicOS-9.8.7-fixbug-18897-EC1-bdc7bfe9b1.bin
+```
+
+**跑的是 EC2 的包，文件名里却有 EC1**（镜像名是上一次传上去的名字）。子串匹配下，
+期望 `...EC1` 的人会被告知「部署成功」——而这正是本项目最怕的失败形态：设备跑着
+错误平台的包，平台说一切正常，直到有人手工 `show version` 才发现。
+
+同一类问题还包括：
+- 期望值写 `9.8.7`，匹配到 `9.8.7-...-EC2`，产品码/commit 一个都没核；
+- 期望值是升级日志里出现过的旧版本号，也能「匹配」。
+
+**修法**：先取权威版本串，再按段比较。
+
+1. `_VERSION_LABEL_RE = re.compile(r"Software\s+Version\s*[:=]\s*(\S+)", re.IGNORECASE)`
+   —— 有标签就**只认标签后面那个串**，不再去别处捡数字。
+2. 无标签时退到 `_VERSION_TOKEN_RE`（形如 `4.6.1` / `9.8.7-main-abc`），兼容
+   `PicOS 4.6.1 build 20260101` 这类首行输出。
+3. `_version_match(expect, candidate)` 按 `[.\-/]` 切段比较，返回四档：
+   - `exact`：段数相同且逐段相等 —— 这才叫「跑的就是这个镜像」；
+   - `prefix`：候选以期望值开头但更长 —— 版本号核到了，产品码/commit 没核；
+   - `contained`：期望值是 **commit 缩写**（`[0-9a-f]{7,}`）且出现在候选里；
+   - `""`：不匹配。
+4. 只有 `""` 判 `VERSION_MISMATCH`；`prefix` / `contained` 照常成功，但把程度写进
+   `outputs["version_match"]`、日志、`ctx.log_warn`、以及 `summary` 的一句
+   「（与期望只匹配到 prefix）」。理由：人常常只知道 `9.8.7`，为此判失败会把正常
+   部署卡死；但必须让人看见这次没核到产品码。
+5. 错误信息从「回读的版本不含期望值 X」改成「读到 A、B、C」——排查时首先要看的是
+   **设备实际在跑什么**，而不是「不含期望值」。
+
+**为什么 `contained` 只对 commit 开放**：这是我第一版的错误。最初按「任意段包含」
+实现，于是期望值 `8.7` 在 `9.8.7-fixbug-...` 里也「包含」得进去，刷错大版本照样通过
+——正好把刚修掉的洞又开回来。收紧成「单段 + 形如 git 缩写」后：
+`bdc7bfe9b1` 判 `contained`（保留「我只记得那个 commit」的真实用法），
+`18897` 判 `""`（那是 bug 号形状，不是 commit）。
+
+**用例**：`tests/unit/test_deploy_version_match.py`（LF，18 例）——纯函数层锁
+候选提取与四档语义（含大小写、EC1 vs EC2、`8.7` 不能蒙过、`18897` 不算 commit），
+端到端层锁「输出里出现 EC1 但跑的是 EC2 必须失败」、`exact` 通过、`prefix` 通过但
+摘要点明、无版本串判失败、不给 `expect_version` 时不做判定。
+
+**变异验证（3 次，全部精准触发）**
+
+| 变异 | 结果 |
+| --- | --- |
+| 判定退回 `expect_s not in verify_output` | **1 红**（`test_image_name_in_the_output_does_not_prove_the_running_version`） |
+| 候选提取不优先标签（直接扫全文 token） | **2 红**（同上 + `test_candidates_prefer_the_labelled_version_over_other_lines`） |
+| `contained` 放宽成任意段包含 | **4 红**（`EC1` vs `EC2`、`8.7`、`18897`、端到端） |
+
+**schema 同步**：`schemas/bug_fix_input.json` 的 `expect_version.description` 从
+「回读输出里必须包含它」改成说明分段比较、写完整串才能核到产品码、只写版本号时
+`version_match` 记 `prefix`、只写 commit 也认、不写则不做版本判定。
+
+**仍未覆盖**
+- 只支持 `Software Version :` 这一种标签。换平台若把标签换成 `Version:`，
+  `_VERSION_LABEL_RE` 命中不了，会退到 token 兜底——那时比较仍然发生，只是
+  可信度降一档（会落到 `prefix` 而不是 `exact`）。
+- 多行都带版本标签时取**全部**候选，任一命中即通过。这在「设备同时打当前版本和
+  待生效版本」的场景下偏宽松，但那种输出本身就有歧义，判失败只会制造人工工单。
+
+## ISSUE-BUILD-LONG-TASK-1：全量编译 3~5 小时，而 build 节点 1 小时超时、MCP 调用 30 分钟超时
+
+**位置**：`definitions/bug_fix.yaml` 的 `build` 节点（`timeout_sec: 3600`）；`dsh-bundle/cordis.patch.yml`（`toolCallTimeoutMs: 1800000`）；`bugfix/engine/engine.py` 的推进模型。
+
+**现象**：真跑 bug20861 时暴露——链路上每一环单独看都没问题，合在一起就是跑不完。
+
+**三层时间预算互不相容**
+
+| 层 | 上限 | 出处 |
+| --- | --- | --- |
+| MCP 工具调用 | 30 分钟 | `dsh-bundle/cordis.patch.yml` 的 `toolCallTimeoutMs: 1800000` |
+| build 节点 | 1 小时 | `definitions/bug_fix.yaml` 的 `timeout_sec: 3600` |
+| 全量 `build.sh` 实测 | 2~5 小时 | 本机历史 7401 秒（2.05 小时，且有全部增量缓存）；worktree 从零 + s5860 无 `BUILD_LITE`，实测已跑 5 小时未完成 |
+
+**为什么这不是「把数字调大」就能解决**
+
+引擎是**同步推进**的：`submit_agent_result` 返回前，引擎会把 `build` → `deploy` → `verify_fix` → `regression` 全部跑完（`bugfix/engine/engine.py` 的 `_advance` 循环）。所以：
+
+- 把节点 `timeout_sec` 调到 6 小时 ⇒ 那次 MCP 调用要挂 6 小时 ⇒ 先被 `toolCallTimeoutMs` 切断；
+- 把 `toolCallTimeoutMs` 也调到 6 小时 ⇒ 客户端、反代、Harness 的超时链路里还有别的 30 分钟级限制，且一个 MCP 调用挂 6 小时期间没有心跳、没有进度，调用方无从判断是「在编」还是「挂了」；
+- 而且 worktree 每次都是全新目录（`git.prepare_workspace` 建 `bugfix-<run_id>`），`build/` 4.4G 缓存与 `pica`/`xorp` 已配置产物都带绝对路径（`Makefile:278 abs_srcdir`），**拷过去也不能增量用** ⇒ 每个 run 都从零编。
+
+**当前可用的绕法（已实测可行）**
+
+人工在容器里后台编，编完把产物放进 tftp/Apache 根，然后让工作流从 `deploy` 开始：
+
+```
+标记 build 为 skip_node（设计 §7.3 的正规枚举）
+  reason: 镜像已由人工在 <路径> 编出、sha256=...、跳过以免重复编译 3~5 小时
+→ deploy（method=pull，设备自己从 source_url 拉）
+→ verify_fix / regression 用真实设备回读
+```
+
+这条路走的是平台自己的 `skip_node` 语义，不是偷偷改库，代价是 build 节点没有自动产物证据（`artifacts` 为空、门禁 `build_result` 被跳过）。
+
+**根治方向（需产品定，本轮不做）**
+
+1. **异步 build**：`build.run` 提交即返回 `{task_id, log_path}`，引擎进入 `WAITING_FOR_EXTERNAL`，由轮询/回调推进。这是架构级改动，涉及 `contracts.py` 的节点状态机与 `engine` 的推进模型（冻结层）。
+2. **共享构建缓存**：让 worktree 复用主仓库的 `build/`，前提是把 `Makefile`/`.d` 里的绝对路径改成相对路径（`pica8` 侧的改动，按用户 m03224 的「只改业务代码」约束不可行）。
+3. **只编受影响的子树**：改 `pica/sif/mlag/*.cc` 时其实只需要 `make -C os-dev DRIVER` 或 `utils`，几分钟即可出结果。但那样出的不是可刷机镜像，`deploy` 无法验证 —— 属「编译验证」而非「端到端验证」，两种目标要分开设计。
+
+**已知相关记录**：`definitions/bug_fix.yaml` 的 `build` 节点 `timeout_sec: 3600` 是设计阶段定的，当时按「增量编译」估的；worktree 模型是后来加的，两者没有对齐过。
+
+## ISSUE-UPGRADE-FOREGROUND-SLEEP-1：厂商 `upgrade` 在 ssh 会话里前台 `sleep 1800`，正好撞满 deploy 节点超时
+
+**位置**：设备侧 `/usr/sbin/upgrade-functions` 的 `upgrade_by_inband_serial()`（设备上 `:438-470`）；平台侧 `definitions/bug_fix.yaml` 的 `deploy` 节点 `timeout_sec: 1800`。
+
+**设备脚本原文**（dut4 实测，`sed -n '438,470p' /usr/sbin/upgrade-functions`）
+
+```sh
+upgrade_by_inband_serial()
+{
+    is_serial=$(tty | grep -c 'ttyS')
+    if [[ ! -x "/bin/systemctl" ]] || [[ -x "/bin/systemctl" && "$is_serial" -eq 0 ]]; then
+        # s3000,ssh/serial upgrade
+        # s58xx,ssh upgrade
+        echo "Upgrading system..."
+        echo "The connection may be interrupted. Please wait a moment to complete the upgrading procedure."
+        sudo nohup bash -c '
+        . /usr/sbin/upgrade-functions
+        echo "Stopping PicOS..." &&
+        stop_picos_service && ... (run_bin "$@" || true);
+        sync; sudo reboot -f
+        ' -- "$@" >nohup.out 2>&1 &
+        # wait reboot,avoid entering shell during ZTP update process
+        sleep 1800
+    else
+        # s58xx,serial upgrade
+        check_stop_service
+        run_bin "$@" "$self"
+    fi
+}
+```
+
+**后果**：`is_serial` 靠 `tty | grep -c ttyS` 判断——ssh 会话下是 0，走上面这条分支。真正的刷机被 `nohup ... &` 甩到后台，但脚本自己**前台 `sleep 1800`**（注释写明「wait reboot, avoid entering shell during ZTP update process」）。
+
+于是写 `upgrade_cmd: "sudo upgrade /data/PicOS.bin"` 时：
+
+1. `deploy.run` 用 `deploy_runner.run(upgrade_cmd_s, timeout=timeout)` 同步等它，`timeout` 来自节点 `timeout_sec: 1800`；
+2. 设备那条命令**正好睡 1800 秒**才返回；
+3. 平台的 `_looks_like_disconnect()` 匹配不到断连特征（连接其实一直活着），于是既不是「干净退出」也不是「预期断连」，落进 `UPGRADE_FAILED`；
+4. 而 deploy 节点 `max_attempts: 1`（设计 §1.10：部署不重试），一次就终局。
+
+**这不是设备 bug**：脚本的 `sleep 1800` 是为交互式 ssh 用户设计的（防呆在重启窗口里敲命令），行为正确。**是平台对 `upgrade_cmd` 的约定没考虑到它会长时间不返回。**
+
+**修法（平台侧，本轮采用第一种）**
+
+1. **把刷机命令自己后台化**，让 `upgrade_cmd` 立即返回：
+   ```
+   nohup sudo upgrade /data/PicOS.bin </dev/null >/tmp/upgrade.log 2>&1 & echo UPGRADE_STARTED
+   ```
+   `deploy.run` 看到 `exit 0` 判 `upgrade_submitted=True`，随后按 `reconnect_wait_sec` 间隔探测 ssh 恢复——这正是它设计的「提交 vs 完成」两段式。**注意**：外层再套 `nohup ... &` 后，那个 `sleep 1800` 也留在后台，不影响平台。
+2. 配套把 `reconnect_wait_sec` 调小、`reconnect_attempts` 调大，让「等待窗口」覆盖重启时间但不吃满节点超时。实测 dut3 重启约 3~4 分钟，按 `30s × 20 次 = 10 分钟` 足够，且总耗时（拉包 + 10 分钟）稳在 `timeout_sec: 1800` 内。
+
+**待定（需产品定）**：`deploy` 节点是否应把 `timeout_sec` 与 `reconnect_wait_sec × reconnect_attempts` 做一致性校验——现在两个参数各自独立，写大了就是「等到一半被节点超时砍掉」，报出来的错还是 `UPGRADE_FAILED`，与真实原因（探测窗口超过节点预算）差得很远。这与 ISSUE-BUILD-LONG-TASK-1 是同一类问题：**节点级超时与内部多段等待没有互相约束。**
+
+**★ 代码事实与既有实测记录冲突，本条未定论（必须实测才能结论）**
+
+- **代码事实（已核实）**：`upgrade_by_inband_serial()` 在 ssh 会话（`tty | grep -c ttyS` = 0）下走 `sudo nohup bash -c '...' &` + 前台 `sleep 1800`。`ssh.service` 是**独立 unit**，`stop_picos_service()` 只 `systemctl stop picos`（`upgrade-functions:3079-3089`），不动 sshd ⇒ 单看代码，这条命令会在前台待到 1800 秒，`deploy_runner.run(..., timeout=1800)` 正好卡在边界上。
+- **既有实测记录（`bugfix/capabilities/deploy.py:46-52` 的注释）**：写下那段注释时实测的是「`sudo upgrade <bin>` 在 ssh 会话里**会立刻断开**……设备约 3 分钟回来」，`DEFAULT_RECONNECT_WAIT_SEC = 300` 就是按这个行为定的。
+- 两者不能同时为真。可能的解释（**均未验证，属推断**）：真刷机跑到 `reboot -f` 时 ssh 连接被掐断，`ssh` 客户端以 255 退出，平台看到的就是「立刻断开」；而 `sleep 1800` 那 30 分钟并不总是等满——取决于 `run_bin` 有多快结束。
+- **结论：本条按「风险已知、行为未定」记录，不作为已确认缺陷。** 唯一确定的是：把刷机命令放后台化后，两种情形都不会踩节点超时。
+
+**验证**：设备脚本原文如上（dut4 `192.0.2.24`，2026-11-30 15:41 抓取）；`picos.service` 的 `TimeoutStopSec=960s`、`ssh.service` 独立于 `picos`（同上设备 `systemctl cat picos` 输出）；`deploy.py` 的 `up = deploy_runner.run(upgrade_cmd_s, timeout=timeout)` 在 `bugfix/capabilities/deploy.py:557`，`_looks_like_disconnect` 在 `:186`。
+
+## ISSUE-BUILD-PARAMS-1：`build_command` 是自由字符串，平台名写错要等编译几小时才发现
+
+### 现象
+
+给一个真实 run 填 `build_command` 时，平台名只能靠人肉查表。填错的两种后果都很难在
+提交那一刻发现：
+
+- 填了一个**合法但不匹配的**平台名（例如目标是 S5860 却写 `s3410`）：`create_run`
+  照收，`prepare_repo` 成功，`build` 节点在容器里真编译，几分钟后因为工具链/配置不对
+  而失败 —— 报错是 `arm-linux-gnueabi-gcc: command not found` 或 `NOT supported model`，
+  看不出「平台名写错了」这一层。
+- 更糟的一种：编出来的包**能刷**，但产品码/机型对不上。此时 `deploy` 的 `expect_version`
+  又是一次子串匹配（见 ISSUE-DEPLOY-EXPECT-VERSION-1），`verify_fix` 拿到的是一台跑着
+  错误固件的设备。
+
+### 根因
+
+`schemas/bug_fix_input.json` 的 `build_command` 是 `{"type": "string"}`，**没有 enum
+也没有任何校验**。这是设计上的有意选择（`Bug_Fix工作流_V1.1_设计补全.md` §1.7：命令
+不许硬编码在能力里，必须来自 `bug_input`），但它把「平台名必须正确」这件事完全交给了
+调用方 —— 而平台名并非不言自明：
+
+- 型号到平台名的映射不是一对一（`S3100`/`S3910`/`S3410L` 都要传 `s3410`）；
+- 有些型号在表里查不到（`S3410L-48TF` 就是，需要查
+  `os-dev/installer_common/machine_common*.conf` 的 `MACHINE_NAME_ARRAY`）；
+- 镜像还得跟平台匹配：`^s3[0-9]0` 走 `picos-buildroot-arm:v0`，`^s58` 走
+  `picos-build:debian-bookworm-arm`，用错镜像会缺工具链。
+
+`picos-build-params` skill 已经把这些规则整理成一张可执行的表，但它此前**只是给人看的**：
+工作流里没有任何一处调用它，`build_command` 仍然是调用方自己拼。
+
+### 修法
+
+新增能力 `build.params`（`bugfix/capabilities/buildparams.py`）与同名节点：
+
+- 能力调用 skill 的 `scripts/lookup_model.py <型号> --json`，把结果转成节点输出。
+  **不把平台表抄进本仓库**：那张表来自 `pica8/run.sh` 与 `pica8/build.sh` 的分派逻辑，
+  会随 pica8 版本变；抄一份进来必然漂移，而漂移的方向是「安静地给出旧答案」——
+  正是本 issue 要防的事。
+- 输出 `build_command` / `build_artifact_globs` **与 `bug_input` 字段同名**，可以直接拼进
+  输入；另给 `build_resolved`（只含这两项）供 `input_from` 写回。
+- 节点 `when: "inputs.build_command == null and (inputs.platform != null or inputs.model != null)"`：
+  已经给了 `build_command` 就不覆盖（人可能有表里没有的平台或 `--driver n3132` 这类特殊参数），
+  没给 platform/model 就没有可查的东西。跳过记 SKIPPED。
+- 查不到判 **`PLATFORM_NOT_FOUND`（retryable=False）**，并带 `reason`/`candidates`/`hint`。
+  不返回「成功但没答案」：这个节点的目的就是产出 `build_command`，交不出来就是没完成；
+  若返回 ok=True，下游 build 只会报「缺少 build_command」，那句话离真正原因隔了一个节点。
+- `schemas/bug_fix_input.json` 新增 `platform` 与 `model` 两个可选字段。
+  **两者同时给时 platform 优先** —— 它是直接对着 `build.sh` 的那个维度。
+
+节点数 14 → **15**（`order` 里紧贴 `build` 之前）。
+
+### 一个必须注意的坑
+
+`lookup_model.py` 在「型号查不到」时**以退出码 1 结束，但同时打出一份完整合法的 JSON**
+（`{"resolved": false, "reason": ...}`）。只看退出码会把「查过了，没这个型号」误判成
+「脚本坏了」，而这两件事的处置完全相反：前者要人补型号，后者要人修环境。因此
+`_looks_like_json()` 先判内容再判退出码。第一版就是只看退出码，用例
+`test_unknown_model_fails_with_reason_not_a_guess` 直接抓到。
+
+### 覆盖
+
+`tests/unit/test_build_params.py`（9 例）：型号→平台→命令的完整映射、平台名直查、
+派生值（`arch`/`cross_compile`/镜像名）、arm 与 x86 必须区分、查不到报
+`PLATFORM_NOT_FOUND` 且给 reason/hint、缺参数即拒、skill 缺失时 fail-closed
+（不回落默认值）、输出键名与 schema 一致、platform 优先、
+`build_resolved` 只含两项不夹带 `raw`/`run_sh`/`build_sh`。
+
+`tests/unit/test_build_params_node.py`（6 例）：只给型号时 `./build.sh s5860`
+真的到了 build 节点、显式 `build_command` 不被覆盖且节点记 SKIPPED、
+两者都没给时 SKIPPED、生产 YAML 里 `build_params` 紧贴 `build` 之前且声明
+`input_from: build_resolved`、能力输出里真有那个被声明的键。
+
+第 6 例 `test_production_build_reads_the_field_this_node_writes` 专门盯「两端同名字段」：
+build_params 写 `build_command`、build 节点读 `{{ inputs.build_command }}`，任何一边改名
+都不会报错，症状是 build 拿到 None 然后报「缺少命令」。
+
+**变异 5 次全部精准触发**（恢复后 16 passed）：
+
+| 变异 | 结果 |
+| --- | --- |
+| `order` 里把 `build_params` 挪到 `build` 之后 | 1 红（`test_production_definition_places_the_node_before_build`） |
+| 删掉 YAML 的 `input_from: build_resolved` | 2 红（同上 + `test_capability_emits_the_declared_writeback_key`） |
+| 能力输出把 `build_resolved` 改名 | 3 红（含 `test_build_resolved_carries_exactly_what_input_from_writes_back`） |
+| `when` 去掉 `inputs.build_command == null` | 1 红（生产定义断言） |
+| build 节点读的字段改名成 `inputs.build_cmd` | 1 红（`test_production_build_reads_the_field_this_node_writes`） |
+
+### 仍未覆盖
+
+- 只对 `S5860-48XMG-U` / `x86h` / `s5860` / `S3410L-48TF` 做过实测；16 个平台参数
+  没有逐个跑过（表本身由 skill 维护，这里只验证「查表结果能被工作流用上」）。
+- 依赖 skill 安装在 `~/.agents/skills` 或 `$DSH_HOME/skills`。装在别处时用
+  `BUGFIX_SKILLS_DIR` 指过去；没装则节点报 `SKILL_NOT_FOUND` 并停下 —— 属有意设计
+  （猜平台名的代价是编几小时出废包或刷错机器），但意味着**部署环境必须装这个 skill**。
+- `model` 与 `platform` 同时给出且互相矛盾时不做交叉校验（platform 直接胜出）。
+  真正的矛盾（例如 model=S5860 但 platform=x86h）仍要靠人在输入阶段避免。
+
+## ISSUE-REMOTE-PATH-1（远端日志与小文件落盘位置：不许写 `/tmp`）
+
+**现象**
+
+工作流在远端主机上产生的文件写进了系统级 `/tmp`：
+
+- `net.capture` 抓包落 `/tmp/bugfix_capture.pcap`（`net.py` 的
+  `DEFAULT_CAPTURE_PATH`）；
+- `deploy` 把刷机命令包成 `setsid nohup ... >/tmp/bugfix-upgrade.log`。
+
+用户 2026-11-30 提出硬性要求：工作流产生的日志与调试文件**全部落在登录用户的
+个人目录**，不要影响整台服务器，放在个人目录下也便于自己操作。
+
+**为什么这是缺陷而不只是偏好**
+
+`/tmp` 在单机上用着没问题，问题只在共享实验服上才显形，而三条后果都落在
+「证据」上：
+
+1. **名字会撞。** 目录是系统级、名字是固定的，两个人同时跑就互相覆盖。
+   刷机日志被覆盖意味着失败原因永久丢失。
+2. **会被系统清理。** `/tmp` 通常有定期清理任务。pcap 与刷机日志是审查要看的
+   东西，审查前消失等于这次复现白做。
+3. **容量算别人的。** `/tmp` 常是 tmpfs 或独立小分区，一个几百 MB 的 pcap 会
+   把同机其他人的临时空间吃掉——这正是用户说的「影响整个服务器」。
+
+还有一个可操作性理由：出问题时要人去 `/tmp` 翻，而那是**所有人的**垃圾堆，
+不是「我的东西」。
+
+**根因**
+
+两处各自硬编码绝对路径，没有一个统一的落盘位置概念：
+
+- `bugfix/capabilities/net.py:85` `DEFAULT_CAPTURE_PATH = "/tmp/bugfix_capture.pcap"`
+- `bugfix/capabilities/deploy.py` 的 `_UPGRADE_DETACH_TEMPLATE` 里
+  `>/tmp/bugfix-upgrade.log`
+
+**修法**
+
+新增 `bugfix/remotepaths.py` 作为唯一出处：
+
+- `DEFAULT_REMOTE_DIR = "$HOME/bugfix-logs"`，可由新增参数
+  `BUGFIX_REMOTE_DIR` 覆盖；`~` 与 `~/x` 归一成 `$HOME`。
+- `prepare(runner)` 在远端执行 `mkdir -p "<dir>" && cd "<dir>" && pwd`，
+  **建好目录并回传绝对路径**，返回 `(absolute_dir, error)`，失败不抛异常。
+- `remote_dir()` / `remote_file(name)` / `validate_name(name)` 表示「逻辑路径」
+  与文件名校验；`quote()` 只用于 `prepare` 内部那条命令。
+
+`net.capture` 与 `deploy` 都改成先 `prepare()` 再拼**绝对路径**使用。
+
+**两个必须记下来的技术判断**
+
+1. **不能把含 `$HOME` 的串直接交给 shell。** 后续读文件
+   （`ShellRunner.read_file` 内部用 `shlex.quote`）、`rm -f`、重定向全部会加
+   **单引号**，而单引号抑制展开——`'$HOME/x'` 会落到一个名字就叫 `$HOME` 的
+   相对目录。故障表现是「文件不存在」而不是「变量没展开」，极难排查。
+   所以真实流程是「先 `cd` 进去再 `pwd` 拿绝对路径」，之后一律用绝对路径。
+   这也是 `prepare()` 要返回 `(path, error)` 而不是返回一个字符串的原因。
+2. **目录准备失败时刷机不提交。** `UPGRADE_LOG_UNAVAILABLE`（不可重试）。
+   刷机跑起来了却没有日志，等于下次出问题只能靠猜；而设备重启后那条日志是
+   唯一能说明「到底刷成功没有」的东西。抓包则相反——`CAPTURE_DIR_UNAVAILABLE`
+   直接失败但不重试，因为抓包本来就常被跳过，没有落点就没必要发命令。
+   两个能力的处置不同，是各自语义决定的，不是不一致。
+
+**另外补的两处**
+
+- `net.capture` 的 `outputs` 增加 `pcap_path`（设备上那份原始文件的位置），
+  `deploy` 的 `outputs` 增加 `upgrade_log_path`。既然文件落在人的目录里，
+  就得让人知道去哪儿看。
+- 给 `pcap_path` 保留「显式传绝对路径就用它」的逃生口：有人可能故意要放到
+  `/data` 或 U 盘上，平台不该替他决定。默认值才走 `BUGFIX_REMOTE_DIR`。
+
+**覆盖**
+
+`tests/unit/test_remote_paths.py` 新增 23 例：
+默认目录在 `$HOME` 下、默认路径里不出现 `/tmp`、env 覆盖、`~` 归一、尾斜杠、
+空串回落、文件名合法/危险各 8 种、`prepare` 建目录并回传绝对路径、MOTD 在前
+时取最后一行、失败不抛、相对路径被拒、空回显被拒。
+`test_deploy_upgrade.py` 增 2 例（日志落 `$HOME` 且不是 `/tmp`、目录不可用不提交），
+`test_capabilities_b.py` 增 2 例（pcap 落 `$HOME` 且不是 `/tmp`、目录不可用不抓包）。
+
+**变异验证（5 次，全部精准触发）**
+
+| 变异 | 结果 |
+| --- | --- |
+| `DEFAULT_REMOTE_DIR` 改回 `"/tmp"` | 5 红 |
+| `deploy` 把 `upgrade_log_path` 写回 `/tmp/...` | 1 红（`test_upgrade_log_goes_under_home_not_tmp`） |
+| `net` 把 `pcap_path` 写回 `/tmp/...` | 3 红 |
+| `prepare()` 去掉绝对路径校验 | 1 红（`test_prepare_rejects_a_relative_path_...`） |
+| `deploy` 忽略 `dir_error` 继续提交 | 1 红（`test_upgrade_is_not_submitted_when_...`） |
+
+**真机验证（两台，不同账号）**
+
+- 编译机 `build-host.example.internal`（构建账号 `your-name`）：`$HOME` 指向
+  该账号家目录，`prepare` 回 `<home>/bugfix-logs`，属主即该账号、权限 `755`，
+  写入/删除成功。
+- 交换机 dut3（设备账号 `admin`）：`$HOME` → `<home>`，`prepare` 回
+  `<home>/bugfix-logs`，属主即该账号、权限 `755`，写入/删除成功。
+  ⇒ 同一份代码在两种账号下都落在「谁执行就落谁家」，这正是选 `$HOME` 而非
+  绝对路径的理由。
+
+**存量清理**
+
+编译机 `/tmp` 下有 6 个本工作流产生的文件（两个子 agent 留下的编译日志与脚本，
+共约 58 MB），已迁到 `<home>/bugfix-logs/legacy-tmp/`，`/tmp` 清空。
+
+**仍未覆盖**
+
+1. `BUGFIX_REMOTE_DIR` 指到 `/tmp` 时不做拦截——用户可能确实有理由这么配。
+   风险是重新踩回本 ISSUE，故在 `.env.example` 与 `docs/CONFIG.md` 的描述里
+   写明「不要指向 /tmp 或系统目录」。
+2. 只改了「远端」落盘。**本地**（运行平台那台机器）的产物仍按
+   `BUGFIX_ARTIFACTS` 走相对路径，不受本 ISSUE 影响。
+3. 设备侧 `/data` 上的部署落地文件（`deploy_dest`）不在此列：那是设备自己的
+   数据分区，且刷机要求它在那里，不属于「日志」。
+
+## ISSUE-BUILD-STALE-CACHE-1：同一个 worktree 换平台编译，残留 `build/` 缓存让 make 去找上一个平台的 sysroot
+
+- **模块**：`bugfix/capabilities/build.py`
+- **状态**：已修复（`platform_cache` 参数 + 平台戳）
+
+### 现象
+
+真机（`build-host.example.internal`，arm 仓库 worktree）按 `./build.sh s5860` 编译，跑了几十分钟后在 SDK 阶段失败：
+
+```
+make[2]: *** No rule to make target
+'/opt/host/arm-buildroot-linux-gnueabi/sysroot/usr/include/stdc-predef.h',
+needed by 'build/sdk/arm_epdm/blackfin/libs/phymod/phymod.o'.  Stop.
+```
+
+`/opt/host/arm-buildroot-...` 是 **s3410**（buildroot 镜像）的 sysroot；这次要编的是 s5860，用的是 debian 的 `arm-linux-gnueabi-`。同一个 worktree 上一次编的是 s3410。
+
+### 根因
+
+`build/` 在 pica8 里是**跨平台共用目录**：`build/sdk`、`build/linux`、`build/arm`、`build/s3410` 都平铺在里面，而 make 生成的 `.d` 依赖文件里写的是 sysroot 的**绝对路径**。换平台后旧 `.d` 仍在，make 按它去找旧 sysroot 下的头文件，找不到就停。
+
+子 agent 当时手工删了 `build/arm` 与 `build/linux/arm`，没删 `build/sdk` —— 所以第二次仍然失败在同一处。
+
+### 为什么不是简单的 `rm -rf build/`
+
+- `build/installer`、`build/rootfs.tar.gz` 与平台无关，清掉等于让下一次编译白跑几十分钟；
+- 反过来「从不清」也不成立：`build/` 会被 be bug 工作流反复复用（同一个 `bugfix-<run_id>` worktree 在多轮迭代里反复编译）。
+
+### 修法
+
+`bugfix/capabilities/build.py` 新增三个模块级函数与一个常量：
+
+- `_PLATFORM_STAMP_NAME = ".bugfix-platform"` —— 落在 `<workdir>/build/` 下，记录「这份缓存是给哪个平台编的」。
+- `_PLATFORM_CACHE_DIRS = ("sdk", "arm", "linux", "s3410", "s5860", "s5810", "s3270")` —— 只清这几个跨平台共用的子目录。
+- `_platform_signature(commands, globs)` —— 取**命令串 + 产物 glob** 的 sha256 前 16 位。不解析平台名：`build.sh s5860` 里有平台名，`--driver n3132` 这种形态没有，解析必然漏；哈希对两种都成立。产物名也跟着平台走（`-S3410.bin` / `-S5860.bin`），所以 glob 也算进签名。
+- `_read_stamp(runner, build_dir, timeout)` —— 读戳，不存在返回空串。
+- `_prepare_platform_cache(ctx, runner, workdir, commands, globs, *, timeout, policy)` —— 在**编译命令执行之前**调用。
+
+策略三档（`params.platform_cache`，默认 `auto`）：
+
+| 值 | 行为 |
+| --- | --- |
+| `auto` | 戳存在且与本次签名不同才清；戳不存在则**不清**、只补写戳 |
+| `always` | 无条件清（人确认缓存脏了） |
+| `never` | 从不清（共享缓存、确认同平台复用） |
+
+失败分类也加了：日志里同时出现 `No rule to make target` 与 `sysroot` 时，错误码判 `BUILD_STALE_CACHE` 且 `retryable=False` —— 重试同一条件还会失败，该做的是清缓存重编，而不是自动重试。
+
+### 两个判断
+
+**没有戳时不清。** 首次在新 worktree 编译时戳本来就不存在，这时候清缓存纯属浪费几十分钟。而如果缓存确实来自别的平台，make 会自己报错，报错里有 sysroot 字样，能被 `_looks_like_stale_cache` 认出来 —— 那时候给人一句可执行的下一步，比事先无差别清缓存划算。**第一版实现写错了**（`policy != "always"` 落进清理分支），是 `test_first_build_without_a_stamp_does_not_clear` 抓到的。
+
+**清缓存失败不中断编译。** 只 `log_warn` 然后继续。静默继续是不行的（人会以为已经清了），但为此中断编译也不对（多半还能编成功）。
+
+### 覆盖
+
+`tests/unit/test_build_platform_cache.py`（15 例）：签名随平台变/不随重跑变/跟着 glob 变、换平台清缓存且 installer 之类不在清理清单、同平台不清、无戳只写戳、`always` 无条件清、`never` 不清、清理失败不中断、残留缓存特征识别、普通编译错误不误判、失败文案与 `retryable=False`、YAML 接线默认 `auto`、schema 三档齐全。
+
+变异验证 4 次（全部精准触发）：
+
+| 变异 | 结果 |
+| --- | --- |
+| 同平台也清（去掉 `old == signature` 短路） | 1 红 |
+| 无戳也清（去掉 `not old` 短路） | 1 红 |
+| 不认残留缓存特征 | 2 红 |
+| 签名恒定（不含命令与 glob） | 3 红 |
+
+真机验证（编译机临时目录，验证完已删）：首次无戳只写戳、同平台不动、换平台清掉 `sdk`/`arm` 且**保留 `installer`**、`policy=never` 不动。
+
+### 仍未覆盖
+
+1. **清理清单是写死的平台名**。新增平台（比如以后的 arm64）要记得加进 `_PLATFORM_CACHE_DIRS`，否则那一个目录不会被清。没有改成「除了白名单以外全清」，是因为 `build/` 里与平台无关的东西（`installer`、`rootfs.tar.gz`、`exlib`、`frr`）不少，全清代价太大。
+2. **戳与缓存的一致性没有校验**。如果人在 worktree 里手工换了缓存内容却没动戳，这边的判断仍是「同平台」。
+3. **只验证了 s3410→s5860 这一个真实场景**。s5810/s3270 走同一机制但没有实测过。
+
+## ISSUE-WORKTREE-SYMLINK-1：worktree 源码树里残留上一平台的悬空 autotools 软链，换镜像编译必炸在 xorplus
+
+**现象**：同一个 worktree 先用 buildroot 镜像（`picos-buildroot-arm:v0`，s3410）编过一次，
+再换 debian 镜像（`picos-build:debian-bookworm-arm`，s5860）重编，`build.sh` 在
+`>>> Start building xorplus` 阶段失败：
+
+```
+aclocal: error: aclocal: file 'm4macros/lt~obsolete.m4' does not exist
+autoreconf: aclocal failed with exit status: 1
+ERROR: Failed in building XORPLUS
+```
+
+**根因**：`rootfs/package/kea/m4macros/` 下 5 个软链（`libtool.m4`、`lt~obsolete.m4`、
+`ltoptions.m4`、`ltsugar.m4`、`ltversion.m4`）全部指向
+
+```
+/opt/host/share/aclocal/libtool.m4 …
+```
+
+`/opt/host` 是 **buildroot 镜像**里的 host 工具链目录。debian 镜像里没有它
+（`ls /opt/host` → `No such file or directory`，`aclocal --print-ac-dir` → `/usr/share/aclocal`），
+于是这 5 个软链成了悬空链接。`kea/configure.ac:26` 是 `AC_CONFIG_MACRO_DIR([m4macros])`，
+`aclocal` 只在该目录找宏，找不到 `lt~obsolete.m4` 直接报错。
+
+谁留下的：上一轮 s3410 编译在 buildroot 容器里跑 `autoreconf`，`libtoolize` 把
+`/opt/host/share/aclocal/*.m4` 链进了源码树。而这些 `*.m4` 被 `.gitignore` 的
+`m4/`、`*.m4`、`aclocal.m4`、`autom4te.cache/`、`Makefile.in`、`configure` 排除 ⇒
+`git worktree add` 不会带过来、`git submodule update` 也不会动，只有
+`git clean -xfd` 会清掉。所以「换镜像重编」就一定踩。
+
+**这不是 `build/` 缓存问题**：ISSUE-BUILD-STALE-CACHE-1 解决的是 `build/` 目录里
+带绝对路径的 `.d` 文件，清了 `build/` 就好；本条的问题在**源码树**里，
+`build/` 清空对它无效。两者必须都处理。
+
+**已做的手工绕过**（真机验证可行）：
+
+```
+# 1. 删掉 kea 下 5 个悬空宏链
+find <worktree>/rootfs/package/kea/m4macros -xtype l -delete
+# 2. xorp 的 m4 目录整个不在（xorp/m4 是 untracked，worktree 里没有）
+mkdir -p <worktree>/xorp/m4
+docker exec -u 1064:1067 -w <worktree>/xorp <container> autoreconf -fis
+```
+
+两步之后 `./build.sh s5860` 可以从 pcre2 一路往前走。
+
+**待修（平台侧）**：`build.py` 在执行编译前应识别「源码树里指向不存在路径的软链」，
+比 `_prepare_platform_cache` 更保守——只清理**autotools 宏目录**下的悬空链
+（`rootfs/package/*/m4macros`、`xorp/m4`），不要全仓扫。全仓
+`find <worktree> -xtype l` 在本 worktree 上有 46512 条，绝大多数是
+`pica/etc/x86/.../data-models/*.yang` 这类正常的模板链，全删会砸掉别的东西。
+
+**为什么不能全量清理**：上面的 46512 条里，真正坏的是「指向 `/opt/host/...`」的那些。
+判定条件应该是「目标是绝对路径且不在当前环境里」，而不是「链接断了」——后者会把
+本该指向相对路径的模板链一起干掉。
+
+**已落地**：`bugfix/capabilities/build.py` 新增 `_clean_dangling_macro_links()`，
+在编译前扫 `rootfs/package/*/m4macros`、`rootfs/package/*/m4`、`xorp/m4` 三处，
+只删「是软链 **且** 已断 **且** `readlink` 结果是绝对路径」的项，逐个回显
+`@@DANGLING@@ <路径> -> <目标>`；顺带 `mkdir -p <worktree>/xorp/m4`（幂等）。
+失败只记警告不中断。编译失败时若尾部同时含 `aclocal failed` 与 `does not exist`，
+分类为 `BUILD_DANGLING_MACROS`（不可重试）并给出排查提示。
+用例 `tests/unit/test_build_symlink.py`（13 例）+ 3 次变异验证。
+
+**仍未覆盖**：
+- 只实测了 `kea` 与 `xorp` 两处；其它包（`frr`、`gnmi`、`pcre2`）若也有同样的
+  `libtoolize` 产物，理论上同样会踩，未逐一验证。
+- 判据里「目标是绝对路径」这一条能挡住正常的相对模板链，但**不能**识别
+  「绝对路径存在、只是指向了另一个镜像的同名文件」这种更隐蔽的错配。
+
+## ISSUE-WORKTREE-AUX-1：worktree 里缺 untracked 的 autotools 辅助脚本，`configure` 直接退出
+
+**现象**：bug20861 的 s5860 编译（run_bdc53b5655f145ce），悬空软链那条修好之后
+（ISSUE-WORKTREE-SYMLINK-1），`>>> Start building xorplus` 阶段换成另一种失败：
+
+```
+configure.ac:24: installing '../../compile'
+configure.ac:6: installing '../../missing'
+configure: WARNING: using cross tools not prefixed with host triplet
+configure: error: cannot find install-sh, install.sh, or shtool in "." "./.." "./../.."
+configure: error: ./configure failed for xorp
+
+ERROR: Failed in building XORPLUS
+```
+
+**根因**：`git worktree add` 只还原 **Git 跟踪**的文件。而 pica8 的 `install-sh`、
+`missing`、`compile`、`depcomp`、`config.guess`、`config.sub`、`ltmain.sh`、`ar-lib`
+都是 autoreconf / libtoolize 的产物，被 `.gitignore` 的 `*.m4`、`aclocal.m4`、
+`configure`、`Makefile.in` 一系规则排除：
+
+```
+$ git ls-files -- install-sh missing compile configure aclocal.m4   # 0 条
+$ git status --porcelain --ignored | head -4
+!! aclocal.m4
+!! compile
+!! config.guess
+```
+
+于是**同一份 commit、同一个容器**：主工作区能编、worktree 编不了，差别只在这几个
+untracked 文件上。实测差异（2026-11-30）：
+
+| 位置 | 主仓库 | worktree |
+| --- | --- | --- |
+| `./install-sh` `./missing` `./compile` `./config.guess` `./config.sub` `./ltmain.sh` | 有（软链） | **全缺** |
+| `rootfs/package/libnss-tacplus/config/*` | 7 个 | **全缺** |
+| `rootfs/package/pam_tacplus-1.3.8/config/*` | 7 个 | **全缺** |
+| `xorp/config/*` | 23 个 | 有（`autoreconf` 会重建） |
+
+`xorp/configure.ac:4` 是 `AC_CONFIG_AUX_DIR(config)`，`xorp/config/` 存在就不受影响；
+炸的是仓库根 `configure.ac:4` 的 `AC_CONFIG_SUBDIRS([xorp pica])`——它先在自己的
+`ac_aux_dir` 里找 `install-sh`，而仓库根那几个被 gitignore 排除、worktree 里没有。
+
+**与 ISSUE-WORKTREE-SYMLINK-1 的区别**：那条是「有文件但指向别处镜像」；本条是
+「文件压根不存在」。同一个机制（untracked 的 autotools 产物），两种病。
+
+**修法**：`bugfix/capabilities/git.py` 新增 `_mirror_build_aux(runner, repo, workspace, timeout)`，
+在建好 worktree、初始化子模块之后调用，把主仓库里这 8 个名字的文件**按相对路径**
+补进 worktree：
+- 只补 worktree 里**不存在**的路径（`[ -e "$W/$rel" ] && continue`），已存在的一律不动
+  ——worktree 才是本轮要编的东西，覆盖等于冲掉改动；
+- 跳过 `build/*`、`linux/*`、`.worktrees/*`（前者 4~5 GB 产物、中者是子模块、
+  后者是别的 run 的工作区，都不是模板来源）；
+- `cp -a` 保留软链形态（主仓库的 `install-sh` 本身指向
+  `/usr/share/automake-1.16/install-sh`），「换镜像后链接悬空」交给
+  `build._clean_dangling_macro_links` 处理；
+- 失败只上报不中断（有些仓库/平台确实不需要这些文件）。
+
+`outputs` 新增 `build_aux` / `build_aux_ok` / `build_aux_note`。
+
+**用例**：`tests/unit/test_worktree_aux.py`（7 例）锁三件事——真的复制了、
+只补缺的、不扫 `build/` `linux/` `.worktrees/`；另有「源是主仓库、目标是 worktree」
+「8 个名字全覆盖」「失败不抛」「全就绪不噪音」。
+
+**变异验证**（3 次全部精准触发，恢复后 851 passed）：
+
+| 变异 | 结果 |
+| --- | --- |
+| 解析回显时 `if False and line.startswith(_AUX_MARK)`（不认复制结果） | 1 红 |
+| 脚本里 `[ -e "$W/$rel" ] && continue` 改成 `true`（不判存在） | 1 红 |
+| 接线改成 `aux_ok, aux_note, aux_paths = True, 'skipped', []`（不镜像） | 6 红 |
+
+### 第二轮：真机复跑暴露了修法自己的两个缺陷（已修）
+
+第一版落地后全量测试全绿，但**在真仓库上连跑两次都报「补齐 14 个」**——同样 14 个
+文件被反复重拷。查下去是两个独立的错：
+
+**缺陷 A：判「已存在」只用了 `-e`，而 `-e` 会跟随软链。**
+
+```sh
+[ -e "$W/$rel" ] && continue      # 错
+```
+
+主仓库里这些辅助脚本本身就是软链。worktree 里已经复制过去的那份仍是软链，目标
+（`/opt/host/share/automake-1.15/...`）在 debian 镜像里不存在，于是 `-e` 返回**假**，
+下一轮又当成「不存在」重新复制。实测 `[ -e ]` = FALSE 而 `[ -L ]` = TRUE。
+
+修法：`if [ -e "$W/$rel" ] || [ -L "$W/$rel" ]; then continue; fi`。
+
+> 这个缺陷的性质值得记一笔：它**不会报错**，只会在每次运行里多做 14 次无害的拷贝。
+> 单测里断言的是「脚本里有 `[ -e ... ] && continue`」——**断言了实现，没断言语义**，
+> 所以它对缺陷 A 完全无感。
+
+**缺陷 B：把源自己的断链原样复制过去。**
+
+主仓库有 3 个包（`libnss-tacplus`、`pam_tacplus-1.3.8`、`kea`）的 `config/` 下共
+11 个链接指向 `/opt/host/share/automake-1.15/*`（**buildroot 镜像**的路径）。原来的
+`cp -a` 把它们照原样搬进 worktree，结果是 worktree 里多出同样打不开的文件——
+而 `configure` 报的是「找不到 install-sh」，看不出「文件在但链接烂了」。
+
+修法：源是断链（`[ -L "$f" ] && [ ! -e "$f" ]`）就跳过，并用独立标记
+`@@AUXDEAD@@` 回显，落在 `summary` 里：
+
+```
+补齐 N 个 autotools 辅助脚本；跳过 11 个源断链（指向镜像外的绝对路径，复制过去也打不开）：...
+```
+
+**为什么选择「跳过」而不是「修好」**：断链指向的是 buildroot 镜像的 automake-1.15，
+而当前容器是 debian 的 automake-1.16；把 1.15 的脚本换成 1.16 的版本是**改上游构建
+输入**，属于用户 m03224 明确禁止的「为绕开平台问题改 pica8 非业务代码」。跳过是
+唯一不越界的处置，代价是这几个包在 debian 镜像下可能仍编不过——那属于 pica8 自己
+的构建脚本问题，不是平台该替他决定的。
+
+**四处实测证据（2026-11-30，arm 仓库 + `picos-build:debian-bookworm-arm`）**：
+
+| 观察 | 结果 |
+| --- | --- |
+| 主仓库根 8 个 aux | 6 个 `OK -> /usr/share/automake-1.16/*`、`depcomp`/`ar-lib` 缺 |
+| `pam_tacplus-1.3.8/config/` 12 个 | **全部 `BROKEN -> /opt/host/share/automake-1.15/*`** |
+| `-e` vs `-L`（断链） | `-e` = FALSE、`-L` = TRUE |
+| 容器内 | `automake --print-libdir` = `/usr/share/automake-1.16`；`/opt/host` 不存在 |
+| 修好后连跑两次 | `first: ok=True n=0`、`second: ok=True n=0`（此前两次都是 n=14） |
+
+**新增用例**（`tests/unit/test_worktree_aux.py` 从 7 → 9 例）：
+
+- `test_only_missing_paths_are_filled` 改成断言 `[ -e "$W/$rel" ] || [ -L "$W/$rel" ]`
+  （断言语义而非某一种写法）；
+- `test_dangling_source_links_are_not_copied`：喂一条 `@@AUXDEAD@@`，断 `build_aux`
+  里不含它、`summary` 含「跳过 1 个源断链」且带上目标路径；
+- `test_mirror_script_skips_dead_sources`：断脚本里有 `[ -L "$f" ] && [ ! -e "$f" ]`
+  与 `@@AUXDEAD@@`（不能只靠 Python 侧过滤回显）。
+
+**变异验证**（3 次，全部精准，恢复后 857 passed）：
+
+| 变异 | 结果 |
+| --- | --- |
+| 判存在退回 `[ -e "$W/$rel" ] && continue`（缺陷 A 原样） | 1 红（`test_only_missing_paths_are_filled`） |
+| 删掉断链跳过那 4 行（缺陷 B 原样） | 1 红（`test_mirror_script_skips_dead_sources`） |
+| 解析回显只认 `_AUX_MARK`（不上报断链） | 1 红（`test_dangling_source_links_are_not_copied`） |
+
+**仍未覆盖**：
+- 只实测了 `install-sh`/`missing`/`compile`/`config.guess`/`config.sub`/`ltmain.sh`/
+  `depcomp`/`ar-lib` 这 8 个名字；其它 autotools 产物（`ylwrap`、`texinfo.tex`、
+  `test-driver`…）若某个包需要，仍会缺，未逐一验证。
+- 按**文件名**而非按「是不是 untracked 生成物」判定，理论上可能把用户手写的同名
+  脚本也复制过去；实际这几名字在 autotools 项目里有约定俗成的语义，风险低但未消除。
+- 只覆盖「主仓库有、worktree 没有」这一个方向；反过来（worktree 里有主仓库没有的
+  生成物）不在修法范围内。
+
+## ISSUE-EXEC-WRAP-NEWLINE-1：以换行结尾的多行脚本被包装器改坏（已修）
+
+- **现象**：能力里用三引号拼出来的 shell 脚本（末尾天然带一个换行）整条以 rc=2 失败，
+  stderr 只有：
+  ```
+  bash: -c: line 18: syntax error near unexpected token `;'
+  bash: -c: line 18: `; __bugfix_rc=$?; printf '%s\n' '@@BUGFIX-OUTPUT-END@@'; exit $__bugfix_rc'
+  ```
+  报错文本只提 bash，看不出是被平台的输出标记层改坏的，第一反应都会去查脚本本身。
+- **根因**：`bugfix/capabilities/_exec.py` 的 `_wrap_with_marks(command)` 是
+  `f"printf '%s\n' {_BEGIN_MARK!r}; {command}; __bugfix_rc=$?; ..."`。
+  `command` 以 `\n` 结尾时拼出来就是 `... echo @@DONE@@\n; __bugfix_rc=$?`，
+  `;` 落在行首是 bash 语法错误。多行脚本恰恰是最常见的形态。
+- **修法**：拼之前 `body = command.rstrip()`，docstring 记全文。
+- **为什么以前没暴露**：绝大多数调用传的是单行命令；真机上 `_mirror_build_aux`
+  用 `while IFS= read -r -d ''` 拼的多行脚本第一次踩到。
+- **用例**：`tests/unit/test_exec_wrap.py` 新增 4 例
+  （多行脚本能跑通 / 包装结果里不出现行首 `;` / 退出码仍透传 / stderr 仍分离）。
+- **变异验证**：把 `body = command.rstrip()` 改回 `body = command` → **3 红**
+  （`test_multiline_script_ending_with_newline_runs`、
+  `test_trailing_newline_never_produces_a_stray_semicolon`、
+  `test_multiline_script_stderr_is_still_separate`），恢复后 28 passed。
+- **仍未覆盖**：只有本地通道真跑过；ssh 通道上的同一现象未复现（包装串相同，
+  理论上一致）。`command` 中间行尾随空白不做处理——`x  \n;` 才是错的，
+  而 `x ;` 在 bash 里合法，不做过度规整。
+
+## ISSUE-LAB-EVIDENCE-OVERWRITE-1：复现证据被下一次运行覆盖（已修）
+
+**现象**：`tools/lab/mlag_20861_verify.py verify` 的证据文件名是固定格式
+`verify-<role>-<name>.txt`。跑「触发前 → 触发后 → 回退后」三轮，目录里只剩最后一轮，
+而这三者**恰恰是要对比的东西**：
+
+| 轮次 | `show mlag link summary` |
+| --- | --- |
+| 配置一致 | `1  ae1  FULL  UP  UP  Yes` |
+| 触发后（未修复固件） | `1  ae1  ASDOWN  DOWN  DOWN  No` |
+| 回退后 | `1  ae1  FULL  UP  UP  Yes` |
+
+第一次发现时我只能证明「回退后是 FULL」，中间的 ASDOWN 已经被覆盖掉了——
+**bug 本身复现过，但复现记录自己没了**。这类「跑一次就对一次的产物」在排查里
+等于没有。
+
+**修法**：文件名加轮次标记 `verify-<tag>-<role>-<name>.txt`；`tag` 默认 UTC
+时间戳，可用 `BUGFIX_LAB_RUN_TAG=before-unfixed` 之类的人读标记覆盖。判定输出
+末尾会打印本轮证据路径，免得人去 `ls` 猜。
+
+**验证**（真机，dut3/dut4）：
+
+```
+BUGFIX_LAB_RUN_TAG=baseline-consistent  → 1  ae1  FULL   UP    UP    Yes
+BUGFIX_LAB_RUN_TAG=before-unfixed       → 1  ae1  ASDOWN DOWN  DOWN  No
+BUGFIX_LAB_RUN_TAG=restored             → 1  ae1  FULL   UP    UP    Yes
+```
+
+三份证据同时留在 `artifacts/lab-20861/`，可直接对比。
+
+**仍未覆盖**：只改了 `verify`；`baseline` 阶段仍是固定名（它本来就只采一次，
+重跑覆盖不算损失，但同一目录混着两种命名规则）。清理旧的无标记文件靠人工。
+
+## ISSUE-REPORT-SUMMARY-1：修复总结报告缺位，交付时没人知道改动在哪个 worktree
+
+**现象**（用户 m14591 第 1、3 条）。跑完一轮 16 节点，`report.generate` 出的
+`bug_fix_report.md` 是**过程报告**：复现结果、门禁判定、未验证项清单，面向
+"这次运行发生了什么"。而团队归档与代码审查要的是另一份东西——
+`picos-bug-summary` skill 定义的四段式（问题描述 / 根本原因 / 影响范围 /
+修复代码引入影响范围）。这一份此前**没有任何节点产出**，只能人工再写一遍。
+
+同一处还缺第二件事：`handoff` 是 `type: noop`，`engine.py:487` 只写
+`{"ok": True}`。跑完 16 个节点，最后一屏没告诉人"改动在哪个 worktree、哪个
+分支、改了哪几个文件"。用户要拿着这几个值去 `git commit`，只能自己翻
+`prepare_repo` 的节点输出。
+
+**根因**
+
+1. 职责划分漏了一层。`report.generate` 的设计依据是 `docs/TEAM_SPEC.md` §3
+   规则 1（报告内容只能来自上游节点真实输出）+ V1.1 §8.6（模板渲染），它解决
+   的是"把本次运行摊开讲清楚"，没有人负责"把这次修复讲成一份能进评审文档的
+   交付物"。两者读者不同：前者是排查这次运行为什么卡住的人，后者是审查这段
+   代码能不能合的人。
+2. `handoff` 当初写成 noop 的理由是"让 `_finalize` 时 `current_node` 落在明确
+   的交付点上"（YAML 注释原话）——那是个**指针占位**需求，不是交付信息需求。
+   需求方变了（现在要报 worktree），noop 就不够了。
+
+**修法**
+
+- 新增 `bugfix/capabilities/summary.py`（`report.summary`）。`render_summary`
+  按 skill 的五节模板渲染，读 `inputs/analysis/plan/applied/diff/verify/
+  regression/repo` 七个区块。缺字段一律走 `_missing(label, what)` 输出
+  `**缺失**：{label}；需要补充：{what}`——skill 的「核心原则」明确禁止
+  「待填写」这类敷衍。
+- 新增 `bugfix/capabilities/handoff.py`（`handoff.report`）。输出
+  `workspace/branch/base_commit/files/patch_sha256/ready_to_commit`，并写
+  `handoff.md` 证据。**`ok=bool(workspace)`**：拿不到 worktree 路径就失败，
+  不能"交付成功但没说在哪儿提交"。
+- `definitions/bug_fix.yaml`：`order` 加 `summary`（在 `report` 之后
+  `handoff` 之前），`handoff` 从 `type: noop` 改为 `capability: handoff.report`
+  + `bindings: {nodes: "{{ nodes }}"}`。节点数 15 → **16**。
+
+**`{{ nodes }}` 能不能插值**：实测可以。`interpolate(dict(node.params), scope)`
+把整个 nodes 映射展开成 dict，不需要引擎为这个场景加特殊通道。
+
+**用例** `tests/unit/test_report_summary.py`（11 例）分三组：
+
+| 组 | 断言 |
+|---|---|
+| 渲染内容 | 五节标题齐全、根因与改前改后来自上游、缺根因写清"重跑 analyze"、缺 `files_changed` 写清"重跑 apply_fix"、worktree 路径进报告、**无 worktree 时写明缺失** |
+| 能力行为 | 写 artifact 并报字节数与 sha256、`suggested_path` 形如 `bug-reports/bug-<id>-fix-summary.md`、handoff 的 `ready_to_commit is True`、handoff 无 workspace 时 `not r.ok` 且 summary 点名 `prepare_repo` |
+| 生产接线 | `summary` 紧跟 `report`、`handoff` 紧跟 `summary`、`node.when is None`（每轮必出，不能加条件）、`handoff.type == "capability"` |
+
+**变异验证 3 次**
+
+| 变异 | 结果 |
+|---|---|
+| 根因缺失时留空（不写「需要补充」） | 1 红 |
+| 渲染里 worktree 的缺失占位符删掉 | **第一次 0 红** → 补 `test_without_worktree_the_report_says_it_is_missing` 后 1 红 |
+| `handoff` 的 `ok=bool(workspace)` 改 `ok=True` | 1 红 |
+
+第二次变异第一次跑没红，是本轮最值得记的一处：用例里只构造了"有 worktree"
+的 bindings，缺失分支根本走不到。**只测正常路径的用例，删掉错误处理它照样绿。**
+
+**覆盖不到的地方**
+
+- `render_summary` 只认 `plan["changes"][0]` 的 before/after。多文件改动时
+  其余文件的改前改后不进报告正文（进的是第四节的文件清单）。要全量需要在
+  skill 模板里加循环，属模板设计决定，未擅自改。
+- `handoff.report` 的 `files` 依赖 `apply_fix` 产出的 `files_changed`；
+  agent 少写就是空清单，此时回落成"未逐个列出，共 N 个文件，见
+  collect_diff"，仍是**不完整但不撒谎**的交代。
+- 报告落 `artifacts/<run>/<nr>/bug-<id>-fix-summary.md`（`save_text` 的既定
+  布局），不是直接写工作区 `bug-reports/`。要落到仓库里需人工复制或多加一个
+  输出路径参数——没有擅自决定写到工作区，因为那会让每次跑测试都在源码树里
+  留文件。
+
 ## 仍未处理（记录在案，未纳入本轮）
 
 无。本轮清单已全部收口。

@@ -1,112 +1,283 @@
 # Bug Fix 工作流平台
 
-把「接到 Bug → 分析 → 复现 → 定方案 → 改代码 → 编译 → 部署 → 验证 → 回归 → 出报告」这条固定流程做成可配置、可观测、断了能续的执行引擎。
+把「接到 Bug → 分析 → 复现 → 定方案 → 改代码 → 编译 → 部署 → 验证 → 回归 → 出报告 → 交付」这条固定流程做成可配置、可观测、断了能续的执行引擎。
+
+Agent（Codex / DSH / 任何支持 MCP 的客户端）通过 MCP 领任务：平台负责状态机、门禁、设备锁、证据链；Agent 只负责三件真正需要智力的事——分析根因、定方案、改代码。
 
 - 需求来源：[Bug_Fix工作流_V1_需求与设计说明.md](Bug_Fix工作流_V1_需求与设计说明.md)
 - 设计决策：[Bug_Fix工作流_V1.1_设计补全.md](Bug_Fix工作流_V1.1_设计补全.md)
-- 并行开发协作契约：[docs/TEAM_SPEC.md](docs/TEAM_SPEC.md)
+- 运维参数逐项说明：[docs/CONFIG.md](docs/CONFIG.md)
+- 接 Harness / MCP 的细节：[docs/HARNESS_INTEGRATION.md](docs/HARNESS_INTEGRATION.md)
 
 ## 这个平台不做什么
 
-- 不接 Bugzilla。Bug 信息由 Harness 用已有 Skill 取到后，规范成 `schemas/bug_fix_input.json` 的结构提交进来。
+- 不接 Bugzilla。Bug 信息由 Agent 用 `picos-bug-analyzer` skill 取到后，规范成 `schemas/bug_fix_input.json` 的结构提交进来。
 - 不管研发任务分配、不管代码模块划分。
-- **不改你的 git 历史**：只建 worktree，绝不 commit / push / merge。改动留在工作区等你审查。
+- **不改你的 git 历史**：只建 worktree，绝不 commit / push / merge。改动留在工作区，`handoff` 节点把 worktree 路径摆给你，你自己决定怎么提交。
+
+## 目录
+
+```
+bugfix/
+  contracts.py       数据契约（冻结层，见 docs/TEAM_SPEC.md）
+  runtime.py         对外的统一门面
+  envfile.py         38 个 BUGFIX_* 运维参数的定义与解析
+  db/                schema.sql + store.py
+  engine/            engine.py 状态机 / loader.py 定义加载 / gates.py 门禁 / expr.py 表达式 / redact.py 脱敏
+  capabilities/      30 个能力实现 + _exec.py ShellRunner + registry.py 注册表
+  mcp/               MCP 工具层（14 个工具，给 Agent 用）
+  api/               FastAPI + 单页控制台
+definitions/         工作流 YAML 定义（bug_fix.yaml 是生产定义）
+schemas/             输入与 Agent 结果的 JSON Schema
+skills/              工作流会用到的 4 个 picos-* skill（见下文）
+dsh-bundle/          把 MCP 接进 DSH 的 bundle
+examples/            拓扑示例与输入样例
+bug-reports/         产出的修复总结报告
+tools/               环境变量文档生成器、提交守卫、实验室脚本
+```
+
+## 工作流长什么样
+
+16 个节点，其中 3 个是 Agent 节点（交给 Agent 处理），4 个挂了强制门禁：
+
+```
+intake → resolve_device → prepare_repo → ┌─ analyze ─┐ → plan_fix → apply_fix → collect_diff
+                                         │ reproduce │                                ↓
+                                         └─ 循环 ────┘            build_params → build → deploy
+                                                                                  ↓         ↓
+                                                                    verify_fix → regression → report
+                                                                                  ↓
+                                                          summary → handoff
+```
+
+| 节点 | 谁干 | 说明 |
+|---|---|---|
+| `intake` | 平台 | 归一化 `bug_input`，把补出来的默认值写回 run 的输入（`input_from`） |
+| `resolve_device` | 平台 | 用 `inventory.get` 把 `device`（如 `dut3`）换成管理地址与架构；没给 `topology` 就跳过 |
+| `prepare_repo` | 平台 | 在编译机上建 `git worktree` + 分支 `bugfix-<run_id>`，并初始化子模块 |
+| `analyze` / `reproduce` | **Agent** / 平台 | 分析判「得先上机看一眼」就置 `needs_repro`，平台去跑复现再把结果交回；有轮次上限 |
+| `plan_fix` / `apply_fix` | **Agent** | 定方案、改代码。两个节点都会拿到各自的 `result_schema` 与 `instructions` |
+| `collect_diff` | 平台 | `git diff` 实算改动（代码由 Agent 改，Diff 由 Git 算） |
+| `build_params` | 平台 | 查 `picos-build-params` skill，型号 → `./build.sh s5860` 与产物名 |
+| `build` | 平台 | 在编译机上跑 `build_command`；换平台时清跨平台缓存 |
+| `deploy` | 平台 | 默认 `pull`（设备自己拉包）；给了 `upgrade_cmd` 就走刷机 + 等重启 |
+| `verify_fix` / `regression` | 平台 | 跑测试命令，结果必须匹配 pytest 汇总行格式 |
+| `report` | 平台 | 过程报告（复现/门禁/未验证项） |
+| `summary` | 平台 | 交付报告，按 `picos-bug-summary` 的四段式 |
+| `handoff` | 平台 | 报 worktree / 分支 / base_commit / 变更文件，照着就能提交 |
+
+**分析 ↔ 复现循环**是这一版的核心：Agent 分析后如果判断「得先上机看一眼」，就把 `needs_repro` 置真并给出复现步骤；引擎去执行复现，把观察结果交回给 Agent 再分析一轮。有轮次上限（默认 3），防止死循环。跑满上限说明根因还没确认，此时**停下来等人**，因为自动猜着改代码违反「每个结论都要有出处」。
 
 ## 快速开始
 
+### 1. 装依赖
+
 ```bash
-# 依赖（只需一次）
 uv venv .venv --python 3.12
 uv pip install --python .venv/Scripts/python.exe fastapi uvicorn pyyaml jinja2 httpx mcp pytest pytest-asyncio
-
-# 启动（Windows 本地）
-# --mcp 把 MCP Server 挂到 /mcp（Harness 走这个口），不给值默认 /mcp；
-# 整个参数缺省就只起 HTTP API + Web UI，不挂 MCP。
-.venv/Scripts/python.exe -m bugfix --port 8080 --mcp
 ```
 
-打开 <http://127.0.0.1:8080> 就是控制台，MCP 端点是
-<http://127.0.0.1:8080/mcp>（三者同端口，见设计 §1.3）。
+不用 `uv` 的话，普通 `python -m venv .venv && .venv/Scripts/pip install ...` 一样可以，依赖列表在 `pyproject.toml`[^1]。
+
+[^1]: 仓库目前没有 `pyproject.toml`，依赖就是上面这一行。真要装成包再加。
+
+### 2. 装 skill
+
+`build_params` 节点会去 `~/.agents/skills/picos-build-params/scripts/lookup_model.py` 查编译参数，查不到就**失败而不是猜**。仓库里带了一份：
+
+```bash
+# Linux / macOS
+mkdir -p ~/.agents/skills
+cp -r skills/picos-* ~/.agents/skills/
+
+# Windows（PowerShell）
+New-Item -ItemType Directory -Force "$HOME\.agents\skills"
+Copy-Item skills\picos-* "$HOME\.agents\skills\" -Recurse -Force
+```
+
+装到别处也行，用环境变量指过去：`BUGFIX_SKILLS_DIR=/opt/skills`。
+
+四个 skill 各管一段，都是**可以被 Agent 直接调用**的：
+
+| skill | 干什么 | 谁用 |
+|---|---|---|
+| `picos-bug-analyzer` | 从 Bugzilla 取 bug、分析根因、提修复假设 | Agent（拿 `bug_input`） |
+| `picos-bug-summary` | 按四段式出修复总结报告 | `summary` 节点的模板 |
+| `picos-build-params` | 型号/平台名 → `run.sh`/`build.sh` 参数与镜像名 | `build_params` 节点 |
+| `picos-env-configurer` | 下发 PicOS 配置、复现环境 | Agent（复现环节） |
+
+> `picos-bug-analyzer` 的 Bugzilla 账号密码**不写死在仓库里**，从 `BUGZILLA_USER` / `BUGZILLA_PASS` 环境变量读。第一次用之前 export 一次。
+
+### 3. 配环境参数
+
+```bash
+cp .env.example .env
+```
+
+`.env` 已被 `.gitignore` 排除。38 个键分七组：部署形态、编译机、被测设备、资产库、超时、重试等待、上限。逐项说明见 [docs/CONFIG.md](docs/CONFIG.md)。
+
+**最少要改的是这几项**（编译机与设备的地址/账号）：
+
+```bash
+BUGFIX_BUILD_HOST=10.10.50.16
+BUGFIX_BUILD_USER=winston.chen
+BUGFIX_BUILD_WORKDIR=/disk/winston.chen/zjy/code/x86h/pica8
+BUGFIX_DEVICE_HOST=10.28.167.22
+BUGFIX_DEVICE_USER=admin
+BUGFIX_DEVICE_PASSWORD=pica8
+```
+
+地址也可以在 `definitions/bug_fix.yaml` 的 `targets` 里改（那里已经写了本实验室的实际值），或用 `definitions/targets.local.yaml` 覆盖（这个文件 gitignore，适合放个人凭据）。三者优先级：`targets.local.yaml` / `$BUGFIX_TARGETS_OVERLAY` > `.env` > 定义里的值。
+
+### 4. 起服务
+
+```bash
+# 只要 HTTP API + Web UI
+.venv/Scripts/python.exe -m bugfix
+
+# HTTP API + Web UI + MCP（MCP 挂在 /mcp，与你给的路径同端口）
+.venv/Scripts/python.exe -m bugfix --mcp
+```
+
+打开 <http://127.0.0.1:8080> 就是控制台，MCP 端点是 <http://127.0.0.1:8080/mcp>。
 
 ```bash
 # 跑测试
 .venv/Scripts/python.exe -m pytest tests/ -q
 ```
 
-## 工作流长什么样
+## 接入 Codex
 
-13 个节点，其中 3 个是 Agent 节点（交给 Harness 处理），4 个挂了强制门禁：
+平台对外只有 MCP，所以任何支持 stdio MCP 的客户端都能接。Codex 的接法是在 `~/.codex/config.toml` 里加一段：
+
+```toml
+[mcp_servers.bugfix]
+# 用 venv 里的解释器绝对路径，不要靠 PATH —— GUI 进程解析 npx/shim 是最常见的失败原因
+command = "D:\\dsh-workspace\\bug-workflow\\.venv\\Scripts\\python.exe"
+args = ["-m", "bugfix.mcp.server", "--transport", "stdio"]
+# cwd 必须是仓库根：`-m bugfix.mcp.server` 要能 import 到包，
+# 而 .env（38 个运维参数）也是按 cwd 找的
+cwd = "D:\\dsh-workspace\\bug-workflow"
+# 一次 create_run / resume_run 会同步把工作流往前推进，包含连编译机跑 git、
+# 连设备拉包。默认 60 秒不够。
+tool_timeout_sec = 1800
+```
+
+Linux / macOS 上把 `command` 换成 `<repo>/.venv/bin/python`、路径分隔符换成正斜杠即可。
+
+重启 Codex 后 `codex mcp list` 里能看到 `bugfix`，14 个工具可用：
+
+| 工具 | 用途 |
+|---|---|
+| `bugfix_create_run` | 建 run（校验 `bug_input`），返回 `run_id` 与状态 |
+| `bugfix_claim_agent_task` | 领待办任务，**返回体里带真的 `result_schema` 与 `instructions`** |
+| `bugfix_submit_agent_result` | 交结果（按 schema 校验；不过返回 `accepted:false` 且**不消耗租约**） |
+| `bugfix_heartbeat` | 长任务续租（默认租约 1800 秒） |
+| `bugfix_get_run` | 看状态、节点执行记录、产物 |
+| `bugfix_list_runs` | 列 run |
+| `bugfix_pause_run` / `bugfix_resume_run` / `bugfix_cancel_run` | 暂停 / 恢复 / 取消 |
+| `bugfix_get_logs` | 增量拉事件日志（带 `since_seq`） |
+| `bugfix_list_artifacts` / `bugfix_read_artifact` | 列 / 读证据文件 |
+| `bugfix_get_pending_human` / `bugfix_submit_human_action` | 看待办 / 处置（`approve` `reject` `provide_info` `skip_node` `retry_node`） |
+
+用 DSH 的话更省事：`dsh-bundle/` 是一个现成的 bundle，`plugin_manager install_bundle` 装上即可，不用手写上面那段 TOML。详见 [dsh-bundle/README.md](dsh-bundle/README.md)。
+
+### 一次典型的调用顺序
 
 ```
-intake → prepare_repo → ┌─ analyze ─┐ → plan_fix → apply_fix → collect_diff → build → deploy
-                        │ repro     │                                          ↓       ↓
-                        └─ 循环 ────┘                                    verify_fix  regression
-                                                                             ↓          ↓
-                                                                          report → handoff
+bugfix_create_run({bug_id, title, repo, device, topology, model})
+  → status=WAITING_FOR_AGENT
+bugfix_claim_agent_task("my-worker")
+  → {task_id, claim_token, node_key: "analyze", result_schema: {...}, instructions: "..."}
+  按 result_schema 写结果
+bugfix_submit_agent_result(task_id, claim_token, result)
+  → {accepted: true, next: {...}}      再领下一个（plan_fix → apply_fix）
+  → 三个 agent 节点都交完后，平台自己跑 build → deploy → verify → regression → summary → handoff
+bugfix_get_run(run_id)                  → WAITING_FOR_REVIEW
+bugfix_list_artifacts(run_id)           → 报告、补丁、构建产物、拓扑快照
 ```
 
-`collect_diff` 用 `git.diff` 实算改动（V1 §11-7：代码由 Harness 改，Diff 由 Git 算），报告 §6 优先展示这份确定性证据，Agent 自述只作补充。
+## 需要填哪些参数
 
-**分析 ↔ 复现循环**是这一版的核心：Agent 分析后如果判断「得先上机看一眼」，就把 `needs_repro` 置真并给出复现步骤；引擎去执行复现，把观察结果交回给 Agent 再分析一轮。有轮次上限（默认 3），防止死循环。跑满上限说明根因还没确认，此时**停下来等人**，因为自动猜着改代码违反「每个结论都要有出处」。
+### 每次运行都要给的（`bug_input`）
+
+入口只强制 `bug_id` 与 `title`，其余按需。要跑完整链路，通常要给全这些：
+
+| 字段 | 必填 | 说明 | 示例 |
+|---|---|---|---|
+| `bug_id` | ✅ | Bugzilla 缺陷号 | `"20861"` |
+| `title` | ✅ | 缺陷标题 | `"MLAG design: packet loss"` |
+| `description` | | 缺陷正文 | |
+| `component` | | Bugzilla Component，影响分析路由 | `"MLAG"` |
+| `version` | | 发现版本 | `"main"` |
+| `repo` | | 代码仓库路径（编译机上的绝对路径） | `"/disk/winston.chen/zjy/code/arm/pica8"` |
+| `base_ref` | | 从哪个 ref 建 worktree | `"main"` |
+| `device` | | 要验证哪台设备，**必须与拓扑里 `devices[].name` 完全一致** | `"dut3"` |
+| `topology` | | 拓扑文件路径（YAML/JSON） | `"examples/lab_topology.lab.yaml"` |
+| `model` | | 设备型号，查构建参数用 | `"S5860-48XMG-U"` |
+| `platform` | | 直接给 `build.sh` 平台名（与 `model` 二选一，`platform` 优先） | `"s5860"` |
+| `build_command` | | 编译命令。给了就不查 skill | `"./build.sh s5860"` |
+| `build_artifact_globs` | | 产物 glob | `["build/*.bin"]` |
+| `deploy_method` | | `pull`（默认）/ `tftp` / `scp` / `usb` / `local` / `manual` | `"pull"` |
+| `source_url` | | `pull` 时设备下载的地址 | `"http://10.10.50.16/vic/PicOS.bin"` |
+| `deploy_dest` | | 落点（除 tftp 外必填），含义随 method 变 | `"/data/PicOS.bin"` |
+| `upgrade_cmd` | | 给了才真刷机 | `"sudo upgrade /data/PicOS.bin"` |
+| `deploy_verify_cmd` | | 回读版本的命令 | `"cli -c 'show version'"` |
+| `expect_version` | | 期望版本，按 `Software Version :` 后的值**按段比较** | `"9.8.7-bugfix-run_xxx-EC1/191f32c842"` |
+| `verify_suite` | | 验证命令，**必须是能直接执行的命令** | `"pytest tests/ -q"` |
+| `regression_suite` | | 回归命令，同上（写 `smoke` 会报 `MISSING_SUITE`） | `"pytest tests/ -q"` |
+| `device_host` | | 手填设备 IP，不用 `topology` 时给 | `"10.28.167.23"` |
+| `platform_cache` | | `auto`（默认）/ `always` / `never`，换平台时清 `build/` 缓存 | `"always"` |
+| `extra` | | 透传给能力的附加字段 | |
+
+完整定义见 [schemas/bug_fix_input.json](schemas/bug_fix_input.json)，样例见 [examples/bug_input_22012.json](examples/bug_input_22012.json)。
+
+### 一次性配好的（`.env` / `targets`）
+
+| 项 | 在哪 | 说明 |
+|---|---|---|
+| 编译机地址/账号/仓库根 | `.env` 的 `BUGFIX_BUILD_*` 或 `definitions/bug_fix.yaml` 的 `targets.code_linux` | 已写入本实验室实际值 |
+| 设备地址/账号/登录方式 | `.env` 的 `BUGFIX_DEVICE_*` 或 `targets.device_picos` | `login_shell` 必须 `plain` |
+| 每台设备各自的密码 | `targets.device_picos.extra.device_credentials` | 6 台同型号但密码不同 |
+| 各类超时与重试 | `.env` 的 `BUGFIX_*_TIMEOUT_SEC` / `_MAX_ATTEMPTS` / `_BACKOFF_SEC` | |
+| 资产库路径 | `.env` 的 `BUGFIX_TOPOLOGY` | 指向拓扑文件 |
+| 技能目录 | `BUGFIX_SKILLS_DIR` | 默认 `~/.agents/skills` |
 
 ## 关键设计
 
 | 问题 | 选择 | 为什么 |
 |---|---|---|
-| 调度模型 | 引擎挂起 → Harness 主动拉任务 | Agent 可能一整天不在线，主流 workflow 引擎「引擎推给在线 worker」的模型对不上 |
+| 调度模型 | 引擎挂起 → Agent 主动拉任务 | Agent 可能一整天不在线，主流 workflow 引擎「引擎推给在线 worker」的模型对不上 |
 | 状态存储 | SQLite（WAL）+ 追加写事件日志 | 单人单机够用，不引 Kafka/PG；事件日志让断连后可恢复 |
-| 拿任务的方式 | 拉取 + 租约 + claim_token | Harness 断线重连能接着说；迟到的提交用 token 挡住 |
-| 代码隔离 | `git worktree`，不用切分支 | 不打扰你当前工作区，多个 bug 可并行 |
+| 拿任务的方式 | 拉取 + 租约 + claim_token | Agent 断线重连能接着说；迟到的提交用 token 挡住 |
+| 代码隔离 | `git worktree`，不用切分支 | 不打扰当前工作区，多个 bug 可并行 |
 | 设备独占 | 节点声明 `device` 就抢悲观锁，执行期心跳续租 | 实验室交换机有限，两个 bug 同时上机互相干扰，验证结果不可信（设计 §1.8） |
-| 执行代理 | 系统 `ssh`，kind 只有 local / ssh | 复用 `~/.ssh/config`，平台不存任何凭据 |
-| Agent 结果 | 必须过 JSON Schema | 「看起来修好了」不算结果 |
+| 执行代理 | 系统 `ssh`，kind 只有 local / ssh | 复用 `~/.ssh/config`，平台不把凭据写进日志 |
+| Agent 结果 | 必须过 JSON Schema，且**交付时把 schema 一起给 Agent** | 「看起来修好了」不算结果；schema 只在校验方手里是最难自查的失败 |
 | 通过判定 | verdict==pass + 证据 sha256 校验一致 + 必需证据类型齐全 | 缺一即 undetermined，不放行 |
 | 表达式 | 自研白名单求值器 | 定义文件可能来自非受信来源，不能有任意代码执行 |
+| 凭据 | `.env` / `targets.local.yaml`，日志与库里的参数按 key 名脱敏 | 同组共用设备，但密码不该进 git 历史 |
 
-## 目录
+## 已知限制
 
-```
-bugfix/
-  contracts.py       数据契约（冻结）
-  runtime.py         对外的统一门面（冻结）
-  db/                schema.sql + store.py（冻结）
-  engine/            engine.py 状态机 / loader.py 定义加载 / gates.py 门禁 / expr.py 表达式
-  capabilities/      各类能力实现 + _exec.py ShellRunner + registry.py 注册表
-  mcp/               MCP 工具层（给 Harness 用）
-  api/               FastAPI + 单页控制台
-definitions/         工作流 YAML 定义
-schemas/             输入与 Agent 结果的 JSON Schema
-report/              报告模板
-```
+- **真编译很慢**：全量 `./build.sh s5860` 实测 3.5 小时，远超 MCP 工具超时与 `build` 节点的 `timeout_sec`（3600 秒）。当前做法是人工后台编，然后用 `bugfix_submit_human_action(action="skip_node")` 越过 build，deploy 走 `pull`。根治需要把 build 做成异步节点（改冻结层的状态机），见 `docs/ISSUES.md` 的 ISSUE-BUILD-LONG-TASK-1。
+- **一次只跑一个 bug**：设备锁是全局的，同一条设备不能被两个 run 同时占。
+- **不自动刷机**：`deploy` 默认只把包落到设备上；给了 `upgrade_cmd` 才会刷，刷机会重启设备、断开 ssh，平台最多等 `reconnect_attempts × reconnect_wait_sec`（默认 30 分钟）。
+- **刷机不会清配置**：`/pica/config` 在 ubi 分区上，`upgrade` 只换 rootfs。
 
-## 接 Harness
+## 开发
 
-平台通过 MCP 暴露工具，Harness 侧只需要三步：
-
-```
-bugfix_create_run(bug_input)          → run_id
-bugfix_claim_agent_task(worker_id)    → task（含 result_schema 和 instructions）
-bugfix_submit_agent_result(task_id, claim_token, result)
+```bash
+.venv/Scripts/python.exe -m pytest tests/ -q          # 868 个用例
+.venv/Scripts/python.exe tools/gen_env_docs.py        # 改了 PARAM_SPECS 后重新生成 .env.example / docs/CONFIG.md
+.venv/Scripts/python.exe tools/gen_env_docs.py --check  # 只检查是否漂移
+python tools/check_no_internal_ids.py                 # 提交前扫凭据
 ```
 
-拿不到任务说明当前没有待办；拿到之后断了也没关系，租约到期后任务会回到队列，另一个 worker 可以接着领。早先那个 worker 手里的 token 就失效了，它再提交会被拒（`STALE_CLAIM`）。
+`tools/check_no_internal_ids.py` 只拦**凭据**（GitLab/GitHub 令牌、私钥、AWS key），**不拦内网 IP** —— 本仓库只在内网用，地址按实际写是刻意的。要启用 pre-commit 钩子：
 
-`bug_input` 会在入口按 `schemas/bug_fix_input.json` 校验：缺 `bug_id` / `title`、
-或字段类型不对（例如 `build_artifact_globs` 必须是数组）会直接报
-`InputValidationError`，不会建出一个跑不动的 run。schema 由定义里的
-`inputs_schema` 指定，改 schema 就改了入口契约，不用改代码。
+```bash
+git config core.hooksPath .githooks
+```
 
-## 配置
-
-所有环境相关的东西都在 `definitions/bug_fix.yaml`：
-
-- `targets`：代码在哪台机器（ssh）、控制端是本机，命令在哪跑
-- `command`：编译命令来自输入或定义，代码里没有任何硬编码的构建命令
-- `defaults`：超时、重试次数、退避间隔、耗尽后的行为、设备锁租约（`device_lock_ttl_sec`）
-
-节点声明了 `device`（`reproduce` / `deploy` / `verify_fix` / `regression`）就会在执行前抢该设备的
-独占锁，执行期间后台线程每 `ttl/3` 秒续租，结束（含异常）立即释放。拿不到锁默认**不等待**、
-直接判 `DEVICE_BUSY` 交人工；要改成排队等一会儿，给节点加 `wait_sec: 60`。注意能力节点是
-在调度线程里同步执行的，`wait_sec` 调大会拖住整个调度循环。
-
-凭据不进 YAML，也不进日志 —— ssh 走密钥，需要在报告里出现的敏感值由调用方决定是否提供。
+改代码的约定：注释写一行说清「为什么」，不复述代码在做什么。冻结层（`docs/TEAM_SPEC.md:44-53`）改动前先看那份文档。

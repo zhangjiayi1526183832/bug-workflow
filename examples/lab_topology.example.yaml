@@ -1,0 +1,122 @@
+# 实验室拓扑示例（脱敏）
+#
+# 用途：演示 `bugfix/capabilities/inventory.py` 期望的数据结构，兼作手写模板。
+#
+# 脱敏约定（本文件必须遵守）：
+#   - 管理地址一律用 RFC 5737 文档地址段 192.0.2.0/24；
+#   - 主机名/站点一律用 RFC 2606 保留域名 *.example.internal；
+#   - 不出现真实内网 IP、主机名、用户名、密码、序列号。
+#   真实拓扑请放在仓库之外（例如调度侧传 params.topology_path），不要提交进来。
+#
+# 结构说明：
+#   devices[]  设备。name/arch 必填；ports 列了才能被 links 引用。
+#   links[]    链路。端点用结构化 {device, port}，不用 "SW1:eth1/1"
+#              （端口名本身可能含 ':'，字符串切分不唯一）。
+#   version    人给的拓扑版本标签；平台另算 topology_id（内容指纹）用于快照追溯。
+#
+# 端口写法（重要）：
+#   拓扑图上习惯写面板简写 ge1 / te24 / xe2，交换机 CLI 认的是带插槽层次的全名
+#   ge-1/1/1 / te-1/1/24 / xe-1/1/2。两种写法都可以写进本文件，校验时按折叠后的
+#   形态比较（ge5 与 ge-1/1/5 视为同一个口），不影响引用完整性判断。
+#   加载结果里每个端点会带 port_cli、每台设备会带 ports_cli，下游拼命令直接取用。
+#
+# 可达性（`extra.access`，重要）：
+#   有 mgmt_ip 不等于能 ssh 上去。真机上存在「地址配了、只有串口通」的机器。
+#   `inventory.for_arch` 默认要求**既能 ssh 又有地址**才参与挑选：
+#     extra.access: ssh      可 ssh（不写时的默认值，老拓扑照旧可用）
+#     extra.access: console  只能串口 —— 挑架构时按 no_ssh 排除
+#     require_mgmt_ip: false 调用方明确说「只要 console 也行」，两条判据都失效
+#
+#   与 access 分开的另一个字段：`extra.available`（**策略**，不是事实）
+#     extra.available: false   这台机器**不参与自动选机**，for_arch 记 no_ssh 之后
+#                              再加一条 unavailable 排除。缺省 true。
+#     extra.available: true / 不写   正常参与选机（老拓扑没这个字段，必须仍可用）
+#   ⚠️ 不要把「暂时别用它」写成 `access: console`——access 记的是**能不能连、怎么连**
+#      的事实，写成 console 会在库里留一条假事实（明明 ssh 通，却记成只能串口），
+#      下一个人会去找串口线。停用请用 `available: false`。
+#   ⚠️ `available: false` **不受** `require_mgmt_ip: false` 影响：前者说「不许跑自动化」，
+#      后者说「串口也行」，是两件事。
+#   漏写 access 的机器按 ssh 处理；写成 console 才不会在下发阶段才超时。
+#
+#   port_notation: {unit: 1, slot: 1}   声明简写默认落在哪个插槽。
+#   1U 固定盒式设备都是 1/1，不写也按 1/1 解释（但会记一条 warning 提示这是假设）；
+#   机箱式设备（板卡在 slot 2）必须显式声明，否则简写会被折到错误的插槽上。
+
+name: lab-topology-example
+version: "2026.11-example"
+
+devices:
+  - name: lab-sw-01
+    model: PicOS-VM-x86
+    arch: x86
+    mgmt_ip: 192.0.2.11
+    console: console.example.internal:2001
+    os_version: "4.5.0-example"
+    role: dut
+    site: lab-a
+    rack: R01
+    u: 12
+    tags: [dut, l2, smoke]
+    ports: [eth1/1, eth1/2, eth1/3, mgmt0]
+
+  - name: lab-sw-02
+    model: PicOS-VM-x86
+    arch: x86
+    mgmt_ip: 192.0.2.12
+    console: console.example.internal:2002
+    os_version: "4.5.0-example"
+    role: peer
+    site: lab-a
+    rack: R01
+    u: 13
+    tags: [peer, l2]
+    ports: [eth1/1, eth1/2, mgmt0]
+
+  # 专用验证机：inventory.for_arch 会优先选它（tags 含 build-host）
+  - name: lab-verify-x86h
+    model: PicOS-Build-x86h
+    arch: x86h
+    mgmt_ip: 192.0.2.21
+    console: console.example.internal:2011
+    os_version: "4.5.0-example"
+    role: build-host
+    site: lab-a
+    rack: R02
+    u: 3
+    tags: [build-host, x86h, verify]
+    ports: [eth1/1, mgmt0]
+
+  - name: lab-arm-01
+    model: PicOS-ARM64-board
+    arch: arm
+    mgmt_ip: 192.0.2.31
+    console: console.example.internal:2021
+    os_version: "4.4.2-example"
+    role: dut
+    site: lab-b
+    rack: R05
+    u: 8
+    tags: [dut, arm]
+    ports: [eth1/1, mgmt0]
+
+links:
+  - a: {device: lab-sw-01, port: eth1/1}
+    b: {device: lab-sw-02, port: eth1/1}
+    speed: 10G
+    media: fiber
+    note: 直连链路
+
+  - a: {device: lab-sw-01, port: eth1/2}
+    b: {device: lab-verify-x86h, port: eth1/1}
+    speed: 1G
+    media: copper
+    note: 验证机接入
+
+  - a: {device: lab-sw-02, port: eth1/2}
+    b: {device: lab-arm-01, port: eth1/1}
+    speed: 1G
+    media: copper
+
+notes: |
+  示例拓扑，仅用于演示结构与校验规则。
+  所有地址均为 RFC 5737 文档地址，所有主机名均为 RFC 2606 保留域名。

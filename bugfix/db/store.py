@@ -342,6 +342,34 @@ class Store:
                     (json.dumps(loop_state, ensure_ascii=False), run_id),
                 )
 
+    def update_run_input(self, run_id: str, bug_input: dict[str, Any]) -> None:
+        """整体替换 run 的 ``bug_input``（见 ISSUE-INTAKE-DEAD-1）。
+
+        存在理由：``{{ inputs.x }}`` 读的是 ``workflow_run.bug_input_json``，
+        这份值在 ``create_run`` 之后就不会再变。而 ``intake.normalize`` 做的
+        类型归一与默认值填充全写在自己的节点输出里，没有任何节点读那个输出
+        （全仓 ``nodes.intake`` 零命中）——归一结果因此等于丢进了死信箱，
+        ``inputs`` 里还是调用方给的原样，默认值一个都没有生效。
+
+        为什么是「整体替换」而不是增量补丁：归一化后的 dict 是完整的一份
+        （未知字段也原样保留在 ``_unrecognized`` 里），两份合并反而会出现
+        「旧值覆盖新值」这种难查的错。调用方负责给完整对象。
+
+        刻意不接受 ``None``：那是「清空输入」，不是本方法的语义，
+        传 None 更可能是调用方算错了值，应当当场报错而不是把 run 弄坏。
+        """
+        if bug_input is None:
+            raise StoreError("update_run_input 不接受 None；要清空输入请显式给 {}")
+        if not isinstance(bug_input, dict):
+            raise StoreError(
+                f"update_run_input 需要 dict，实际是 {type(bug_input).__name__}"
+            )
+        with self.tx() as cur:
+            cur.execute(
+                "UPDATE workflow_run SET bug_input_json = ? WHERE id = ?",
+                (json.dumps(bug_input, ensure_ascii=False), run_id),
+            )
+
     def list_runs(
         self, status: RunStatus | str | None = None, limit: int = 20
     ) -> list[dict[str, Any]]:
@@ -831,6 +859,41 @@ class Store:
         with self.tx() as cur:
             cur.execute("DELETE FROM device_lock WHERE expires_at <= ?", (utcnow(),))
             return cur.rowcount
+
+    def list_device_locks(self, now: str | None = None) -> dict[str, dict[str, Any]]:
+        """列出当前**有效**的设备锁快照（只读，不清理、不加锁）。
+
+        为什么需要这个方法：能力层不得读数据库（TEAM_SPEC §3 硬规则 2），
+        但「这台机器现在有没有被别的 run 占着」是能力必须知道的事实——
+        否则 ``switch.configure`` 会在别人跑回归时照样下发配置。
+        ``acquire_device`` 只能回答「我能不能拿到这一台」，回答不了
+        「列出所有占用」，所以由引擎在构造 ``CapabilityContext`` 前查一次、
+        放进只读 context，能力读快照而不碰 store。
+
+        过期条目直接排除：那些是进程崩溃残留，``sweep_expired_locks`` 迟早会
+        删掉；能力层若把过期锁当占用，一台机器会被一条死锁永久挡住。真正的
+        互斥由 ``acquire_device`` 的 UPSERT 保证，快照只用于「提前告诉调用方
+        该换一台」，不是安全边界。
+
+        返回 ``{device_id: {run_id, node_run_id, acquired_at, expires_at}}``。
+        空表返回 ``{}``，不是 ``None``——调用方少一个分支。
+        """
+        current = now or utcnow()
+        with self.read() as cur:
+            cur.execute(
+                "SELECT device_id, run_id, node_run_id, acquired_at, expires_at"
+                " FROM device_lock WHERE expires_at > ? ORDER BY device_id",
+                (current,),
+            )
+            return {
+                row["device_id"]: {
+                    "run_id": row["run_id"],
+                    "node_run_id": row["node_run_id"],
+                    "acquired_at": row["acquired_at"],
+                    "expires_at": row["expires_at"],
+                }
+                for row in cur.fetchall()
+            }
 
     # ------------------------------------------------------------ 人工介入
 

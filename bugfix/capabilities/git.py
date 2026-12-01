@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import posixpath
+import re
 import shlex
 from typing import Any
 
@@ -36,20 +37,24 @@ __all__ = [
     "GitStatusCapability",
 ]
 
-#: 允许执行的 git 子命令。``worktree`` 是唯一会写仓库元数据的动词（§1.5 明确要求），
-#: 其余全是只读。commit/push/merge/rebase/reset 一律不在名单里。
+#: 允许执行的 git 子命令。``worktree`` / ``submodule`` 是会写仓库元数据的动词
+#: （§1.5 明确要求 worktree），其余全是只读。commit/push/merge/rebase/reset
+#: 一律不在名单里——``submodule update`` 只做 checkout 不做 rebase，见
+#: ``_init_submodules`` 里对 ``--checkout`` 的解释。
 _READ_ONLY_VERBS = frozenset(
     {
         "rev-parse",
         "status",
         "diff",
         "worktree",
+        "submodule",
         "log",
         "show",
         "ls-files",
         "merge-base",
         "for-each-ref",
         "cat-file",
+        "config",
     }
 )
 
@@ -127,11 +132,36 @@ def _is_repo(runner: ShellRunner, repo: str, timeout: int) -> tuple[bool, str]:
     return True, ""
 
 
+#: commit SHA 的形状。``git rev-parse <ref>^{commit}`` 成功时只输出这一行。
+_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$|^[0-9a-f]{64}$")
+
+
+def _pick_commit(stdout: str) -> str | None:
+    """从输出里挑出 commit SHA；挑不到返回 ``None``。
+
+    为什么不能直接取第一行（ISSUE-GIT-MOTD-1）：``bash -lc`` 会加载
+    ``/etc/profile``，而本仓实测的编译机在 profile 里打印 MOTD，于是
+    ``rev-parse`` 的 stdout 以 ``System information as of time: ...`` 开头。
+    取第一行会把这个当 commit SHA 传给 ``git worktree add``，报
+    ``fatal: not a valid object name``——而错误信息指向「对象不存在」，
+    排查方向完全偏了。
+
+    执行层（``ShellRunner``）已经用起止标记剥掉标记外内容，这里是第二道防线：
+    只要输出里存在一行合法的 SHA 就认它，不存在就明确返回 ``None``
+    （而不是拿「看起来像第一个」的东西顶上）。
+    """
+    for line in stdout.splitlines():
+        token = line.strip()
+        if _COMMIT_RE.match(token):
+            return token
+    return None
+
+
 def _rev_parse(runner: ShellRunner, repo: str, ref: str, timeout: int) -> str | None:
     r = _git_in(runner, repo, f"rev-parse {_quote(ref)}^{{commit}}", timeout=timeout)
     if not r.ok:
         return None
-    return r.stdout.strip().splitlines()[0] if r.stdout.strip() else None
+    return _pick_commit(r.stdout)
 
 
 def _worktree_paths(runner: ShellRunner, repo: str, timeout: int) -> list[str]:
@@ -150,6 +180,203 @@ def _dir_exists(runner: ShellRunner, path: str, timeout: int) -> bool:
     # 用 test -d 而不是去列举目录内容：只关心存在性，避免大目录扫描
     r = runner.run(f"test -d {_quote(path)} && echo yes || echo no", timeout=timeout)
     return r.stdout.strip().endswith("yes")
+
+
+def _init_submodules(
+    runner: ShellRunner, workspace: str, timeout: int
+) -> tuple[bool, str, list[str]]:
+    """在 worktree 里初始化子模块，返回 ``(ok, note, submodule_paths)``。
+
+    为什么必须在建 worktree 之后立刻做（ISSUE-WORKTREE-SUBMODULE-1）：
+
+    ``git worktree add`` **不会**初始化子模块——新建的 worktree 里 ``linux/``
+    是个空目录（实测 0 条目、无 ``.git``）。而 pica8 的 ``build.sh:407`` 是::
+
+        (cd linux && git remote set-branches origin ${LINUX_BRANCH} && git fetch --depth 1 ...)
+
+    空目录里没有 ``.git``，``git`` 就向上找到**父仓库** ``pica8``，把父仓库的
+    refspec 改成只追 ``refs/heads/4.19.y-picos-main``，而 pica8 的远端没有这个
+    分支 ⇒ ``fatal: couldn't find remote ref`` ⇒ ``[[ $? != 0 ]] && error"``。
+    症状是「编译跑到第 5 分钟突然 exit 128」，且**父仓库的 refspec 被改坏**，
+    下一次在别处 fetch 也会受影响。
+
+    为什么用 ``--checkout`` 而不是默认策略：
+
+    ``.gitmodules`` 给 ``submodule.linux`` 配了 ``update = rebase``，默认
+    ``git submodule update --init`` 会走 rebase。而 linux 子模块的 ODB 里
+    同时有两个历史（``88ab240f27`` 与 ``4caebe45d9``），rebase 会撞
+    ``CONFLICT (add/add)`` 并留下 rebase 中间态（实测 ``init_rc=128``、
+    48411 个冲突文件）。``--checkout`` 直接 checkout 超级项目记录的那个
+    commit，不做 rebase。实测同一 worktree 上 ``--checkout`` 9 秒成功。
+
+    失败不阻塞（返回 ``ok=False`` 只上报）：有些仓库没有子模块，也有些用户
+    的编译不依赖子模块；把它升级成硬失败会让本来能跑的场景跑不动。真正需要
+    子模块的 build 会在自己那一步报明确错误，且此时 ``outputs`` 里已经写清
+    了 ``submodules_initialized`` 供排查。
+    """
+    r = _git_in(runner, workspace, "submodule status --recursive", timeout=timeout)
+    if not r.ok:
+        return True, "取不到子模块列表，跳过初始化", []
+    paths: list[str] = []
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            paths.append(parts[1])
+    if not paths:
+        return True, "无子模块，跳过", []
+
+    # -9 前缀表示未初始化（`git submodule status` 用 '-' 标记）
+    pending = [
+        ln.split()[1]
+        for ln in r.stdout.splitlines()
+        if ln.startswith("-") and len(ln.split()) >= 2
+    ]
+    if not pending:
+        return True, f"{len(paths)} 个子模块已就绪", paths
+
+    init = _git_in(
+        runner,
+        workspace,
+        "submodule update --init --checkout -- "
+        + " ".join(_quote(p) for p in pending),
+        timeout=max(timeout, 900),
+    )
+    if not init.ok:
+        return (
+            False,
+            "子模块初始化失败（不影响本步结论，但依赖子模块的编译步骤会失败）：\n"
+            + init.tail(1500),
+            paths,
+        )
+    return True, f"初始化 {len(pending)} 个子模块: {', '.join(pending)}", paths
+
+
+#: autotools 必需的辅助脚本名。它们在 pica8 里基本都不是 Git 跟踪的：
+#: ``.gitignore`` 的 ``*.m4``/``aclocal.m4``/``configure``/``Makefile.in``
+#: 一系规则把 autoreconf/libtoolize 的产物全排除掉了。
+_AUTOTOOLS_AUX_NAMES = (
+    "install-sh",
+    "missing",
+    "compile",
+    "depcomp",
+    "config.guess",
+    "config.sub",
+    "ltmain.sh",
+    "ar-lib",
+)
+
+#: 镜像时回显用的标记，配合解析出「补了哪些文件」。
+_AUX_MARK = "@@AUX@@"
+
+#: 源本身就是断链时的标记。这些不能镜像——把断链复制过去只会让 worktree 里
+#: 多出一个同样打不开的文件，而 ``configure`` 报错时看到的是「找不到
+#: install-sh」，看不出「找到了但打不开」。
+_AUX_DEAD_MARK = "@@AUXDEAD@@"
+
+_MIRROR_AUX_SCRIPT = (
+    'R=%(repo)s\n'
+    'W=%(workspace)s\n'
+    'for n in %(names)s; do\n'
+    '  find "$R" -maxdepth 6 -name "$n" -print0 2>/dev/null |\n'
+    '  while IFS= read -r -d "" f; do\n'
+    '    rel=${f#"$R"/}\n'
+    '    case "$rel" in\n'
+    '      build/*|linux/*|.worktrees/*) continue ;;\n'
+    '    esac\n'
+    '    if [ -e "$W/$rel" ] || [ -L "$W/$rel" ]; then continue; fi\n'
+    '    if [ -L "$f" ] && [ ! -e "$f" ]; then\n'
+    '      echo "%(dead)s $rel -> $(readlink "$f" 2>/dev/null)"\n'
+    '      continue\n'
+    '    fi\n'
+    '    d=$(dirname "$W/$rel") || continue\n'
+    '    mkdir -p "$d" || continue\n'
+    '    cp -a "$f" "$W/$rel" 2>/dev/null || continue\n'
+    '    echo "%(mark)s $rel"\n'
+    '  done\n'
+    'done\n'
+    'echo @@DONE@@\n'
+)
+
+
+def _mirror_build_aux(
+    runner: ShellRunner, repo: str, workspace: str, timeout: int
+) -> tuple[bool, str, list[str]]:
+    """把主工作区里的 autotools 辅助脚本补进 worktree，返回 ``(ok, note, rel_paths)``。
+
+    为什么必须补（ISSUE-WORKTREE-AUX-1）::
+
+        configure: error: cannot find install-sh, install.sh, or shtool in "." "./.." "./../.."
+        configure: error: ./configure failed for xorp
+        ERROR: Failed in building XORPLUS
+
+    ``git worktree add`` 只还原 **Git 跟踪**的文件。而 pica8 的 ``install-sh``/
+    ``missing``/``compile``/``config.guess``/``config.sub``/``ltmain.sh`` 这些
+    autoreconf/libtoolize 的产物被 ``.gitignore`` 排除（实测 ``git ls-files``
+    对它们返回 0 条、``git status --ignored`` 全是 ``!!``），于是**主工作区
+    能编、worktree 编不了**——同一份 commit、同一个容器，差别只在这几个
+    untracked 文件上。
+
+    实测差异（主仓库 vs worktree，2026-11-30）::
+
+        rootfs/package/libnss-tacplus/config/*      主有 7 个，worktree 全缺
+        rootfs/package/pam_tacplus-1.3.8/config/*   主有 7 个，worktree 全缺
+        ./install-sh ./missing ./compile ./config.guess ...   主有，worktree 缺
+
+    为什么用 ``cp -a`` 而不是全量 rsync 主工作区：``build/`` 有 4~5 GB 缓存、
+    ``linux/`` 是子模块、``.worktrees/`` 里是别的 run，镜像它们既慢又错。
+    这里只按**文件名**在白名单里找，且只补 worktree 里**不存在**的路径，
+    已存在的文件一律不动（worktree 里的改动优先）。
+
+    ``cp -a`` 保留软链形态：主仓库根目录的 ``install-sh`` 是指向
+    ``/usr/share/automake-1.16/install-sh`` 的链接，复制过去仍是链接，目标在
+    容器里存在，能用。
+
+    **源本身是断链的一律跳过并单独上报**（``_AUX_DEAD_MARK``）：主仓库里有
+    3 个包（``libnss-tacplus``/``pam_tacplus-1.3.8``/``kea``）的 ``config/``
+    下 11 个链接指向 ``/opt/host/share/automake-1.15/*`` —— 那是 **buildroot
+    镜像**的路径，debian 镜像里没有 ``/opt/host``。把这些断链原样 ``cp -a``
+    过去，worktree 里就多出同样打不开的文件，而 ``configure`` 只会报「找不到
+    install-sh」，看不出「存在但打不开」。诊断代价远高于不复制。
+
+    失败只上报不阻塞——有些仓库/平台确实不需要这些文件。
+    """
+    if not repo or not workspace:
+        return True, "未提供仓库或工作区，跳过", []
+    script = _MIRROR_AUX_SCRIPT % {
+        "repo": _quote(repo.rstrip("/") or "/"),
+        "workspace": _quote(workspace.rstrip("/") or "/"),
+        "names": " ".join(_quote(n) for n in _AUTOTOOLS_AUX_NAMES),
+        "mark": _AUX_MARK,
+        "dead": _AUX_DEAD_MARK,
+    }
+    try:
+        r = runner.run(script, timeout=max(timeout, 120))
+    except FileNotFoundError:
+        return True, "执行通道不可用，跳过 autotools 辅助脚本镜像", []
+    if not r.ok:
+        return (
+            False,
+            "autotools 辅助脚本镜像失败（不影响本步结论，但 autoreconf 阶段可能失败）：\n"
+            + r.tail(1200),
+            [],
+        )
+    copied: list[str] = []
+    dead: list[str] = []
+    for line in (r.stdout or "").splitlines():
+        line = line.strip()
+        if line.startswith(_AUX_DEAD_MARK):
+            dead.append(line[len(_AUX_DEAD_MARK):].strip())
+        elif line.startswith(_AUX_MARK):
+            copied.append(line[len(_AUX_MARK):].strip())
+    if not copied and not dead:
+        return True, "autotools 辅助脚本已齐备", []
+    note = f"补齐 {len(copied)} 个 autotools 辅助脚本" if copied else "没有可补的辅助脚本"
+    if dead:
+        note += (
+            f"；跳过 {len(dead)} 个源断链（指向镜像外的绝对路径，复制过去也打不开）："
+            + "、".join(dead[:5])
+        )
+    return True, note, copied
 
 
 class GitPrepareWorkspaceCapability(BaseCapability):
@@ -205,7 +432,12 @@ class GitPrepareWorkspaceCapability(BaseCapability):
         root = params.get("worktree_root") or ".worktrees"
         wt_name = f"bugfix-{_branch_safe(run_id)}"
         workspace = posixpath.join(repo, str(root).strip("/"), wt_name)
-        branch = f"bugfix/{_branch_safe(run_id)}"
+        # 分支名不能带 `/`：pica8 的 build.sh 用 `git rev-parse --abbrev-ref HEAD`
+        # 直接拼镜像名（`PICOS_IMAGE=PicOS-${RELEASE}...`，build.sh:483），而
+        # `build.sh:129` 的 RELEASE 里一旦有 `/`，产物就写到 `build/PicOS-x.y-bugfix/`
+        # 这样的不存在父目录，`cp` 直接失败；`build/*.bin` 的 glob 也匹配不到。
+        # 见 docs/V2_ARCH_ISOLATION_PLAN.md §3 与 ISSUE-GIT-BRANCH-1。
+        branch = f"bugfix-{_branch_safe(run_id)}"
         reused = False
 
         created = False
@@ -266,6 +498,14 @@ class GitPrepareWorkspaceCapability(BaseCapability):
                     actual_head=head,
                 )
 
+        # ---- 子模块：worktree 不会自动初始化，必须在交给 build 之前补上
+        # （ISSUE-WORKTREE-SUBMODULE-1；详见 _init_submodules 的 docstring）
+        sub_ok, sub_note, sub_paths = _init_submodules(runner, workspace, timeout)
+
+        # ---- autotools 辅助脚本：同样是 worktree 带不过来的东西
+        # （ISSUE-WORKTREE-AUX-1；详见 _mirror_build_aux 的 docstring）
+        aux_ok, aux_note, aux_paths = _mirror_build_aux(runner, repo, workspace, timeout)
+
         outputs = {
             "workspace": workspace,
             "branch": branch,
@@ -277,6 +517,12 @@ class GitPrepareWorkspaceCapability(BaseCapability):
             "repo": repo,
             "repo_dirty": dirty,
             "head_commit": head,
+            "submodules": sub_paths,
+            "submodules_ok": sub_ok,
+            "submodule_note": sub_note,
+            "build_aux": aux_paths,
+            "build_aux_ok": aux_ok,
+            "build_aux_note": aux_note,
         }
         if add_note:
             outputs["note"] = add_note
@@ -287,6 +533,10 @@ class GitPrepareWorkspaceCapability(BaseCapability):
         )
         if dirty:
             summary += "；注意主工作区有未提交改动，worktree 基线可能不含它们"
+        if sub_paths:
+            summary += f"；子模块: {sub_note}"
+        if aux_paths:
+            summary += f"；{aux_note}"
 
         ev = self.save_text(
             ctx,

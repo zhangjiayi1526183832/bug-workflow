@@ -32,14 +32,33 @@ agent_defaults:
   max_lease_expiries: 3
 
 targets:
-  # 用户代码在远程 Linux（V1 §8：不在 WSL），构建/部署都在这台机器上跑
+  # 编译机：prepare_repo / collect_diff / build 都在这台机器上跑。
+  # 地址照实写——本仓库只在内网用，同一个组用同一套设备，隐藏地址只会让人
+  # 配置时多错一次。要换机器改这里，或用 targets.local.yaml 覆盖（gitignore）。
   code_linux:
     kind: ssh
-    # 占位符：换成你自己的构建机。host 建议写成 ~/.ssh/config 里的别名，
-    # 平台不存任何凭据（设计 §1.6），只按别名让系统 ssh 自己取密钥。
-    host: build-host.example.internal
-    user: dev
-    workdir: /home/dev/repos
+    host: 10.10.50.16
+    user: winston.chen
+    workdir: /disk/winston.chen/zjy/code/x86h/pica8
+  # PicOS 实验室设备。login_shell 必须显式关掉，否则命令会被
+  # /etc/profile.d/picos.sh 吞掉还返回 0（ISSUE-EXEC-LOGIN-1）。
+  device_picos:
+    kind: ssh
+    host: 10.28.167.22
+    user: admin
+    extra:
+      # "plain" → bash -c（不读 /etc/profile）；账号 shell 本身是 pica_sh 时用 "none"。
+      login_shell: plain
+      # 兜底凭据：没配 device_credentials 时用它。
+      password: pica8
+      # 按设备名区分的凭据表（6 台同型号、账号一样、密码不一样）。
+      device_credentials:
+        dut1: {password: pica8}
+        dut2: {password: pica8}
+        dut3: {password: admin123}
+        dut4: {password: admin123}
+        dut5: {password: pica8}
+        dut6: {password: admin123}
   # 控制端本地（交换机操作从本机发起，本机能连实验室 PICOS）
   control_local:
     kind: local
@@ -54,17 +73,20 @@ loops:
 
 order:
   - intake
+  - resolve_device
   - prepare_repo
   - analyze
   - reproduce
   - plan_fix
   - apply_fix
   - collect_diff
+  - build_params
   - build
   - deploy
   - verify_fix
   - regression
   - report
+  - summary
   - handoff
 
 nodes:
@@ -74,8 +96,46 @@ nodes:
     capability: intake.normalize
     params:
       bug: "{{ inputs }}"
+    # 归一结果写回 run inputs（见 ISSUE-INTAKE-DEAD-1）。
+    #
+    # 不写这一行的后果：`intake.normalize` 补的默认值（deploy_method）、
+    # 类型归一（comments 容忍单串/dict、build_artifact_globs 容忍单串）
+    # 全写在自己的节点输出里，而没有任何节点读 `nodes.intake.output`
+    # （全仓 `nodes.intake` 零命中）——归一化等于没做，24 处
+    # `{{ inputs.* }}` 拿到的还是调用方给的原样。
+    #
+    # 写回的是 `normalized_inputs`（normalized 摊平 + 未识别字段回填），
+    # 不是 `normalized` 整份：后者把 topology/source_url 这类 schema 之外的
+    # 字段收在 `_unrecognized` 子树里，整份替换会让 `{{ inputs.topology }}`
+    # 变成 None，比不归一更糟。
+    input_from: normalized_inputs
 
-  # 2. 准备代码环境：worktree，不碰用户当前工作区（设计 §1.5）
+  # 2. 解析设备：把 `inputs.device` 这个机器标识换成管理地址与架构。
+  #
+  # 为什么这一步必须单独成节点、且必须在任何连接发生之前：
+  # 下游 deploy/verify_fix/regression 全都要「连到那台机器上」。以前这些地址
+  # 由人写在 bug_input.device_host 里，打错一位的代价是「把固件刷到别的机器」
+  # 或「连不上白等一轮超时」，而这两件事都不该由人来保证。设备地址属于资产库
+  # 的事实，应该查出来、留快照、可复核——所以这里接上 `inventory.get`。
+  #
+  # `when` 让「没有指定 device」或「没有给拓扑」的 run 完全跳过本节点
+  # （向后兼容：老输入仍然走 device_host 手填那条路）。跳过不算失败，引擎记 skipped。
+  # 两个条件缺一不可：只给 device 没给 topology 时去查库必然 BAD_PARAMS，
+  # 那是把「这次没打算用资产库」误报成「拓扑缺失」。
+  resolve_device:
+    type: capability
+    capability: inventory.get
+    when: "inputs.device != null and inputs.topology != null"
+    params:
+      topology_path: "{{ inputs.topology }}"
+      name: "{{ inputs.device }}"
+      fields:
+        - device.mgmt_ip
+        - device.arch
+        - device.model
+        - device.extra
+
+  # 3. 准备代码环境：worktree，不碰用户当前工作区（设计 §1.5）
   prepare_repo:
     type: capability
     capability: git.prepare_workspace
@@ -121,6 +181,17 @@ nodes:
     task: bug.plan_fix
     result_schema: schemas/plan_fix_result.json
     timeout_sec: 1800
+    instructions: |
+      根据上一步的根因结论（inputs.analysis）制定修复方案。要点：
+      1. 每个改动点都要写清 file（仓库相对路径）与 intent（改什么、为什么改）；
+         涉及协议行为变化的，必须给 before / after 对照。
+      2. suspected_files 里的路径要真实存在于 inputs.workspace 指向的代码里，
+         不要凭命名习惯编造文件。
+      3. risk 按「改坏的后果」判断，不是按改动行数：动到默认参数、报文格式、
+         状态机迁移的至少是 medium。
+      4. 有更简单但不显然的做法（否决过别的方案）写进 alternatives_rejected，
+         并说明否决理由——审查者会看这一段。
+      5. 方案要能被下一步的 apply_fix 直接执行，不要把「先调研一下」写进 changes。
     inputs:
       bug: "{{ inputs }}"
       analysis: "{{ nodes.analyze.output }}"
@@ -133,6 +204,18 @@ nodes:
     task: bug.apply_fix
     result_schema: schemas/apply_fix_result.json
     timeout_sec: 3600
+    instructions: |
+      按 inputs.plan 里的 changes 逐条改代码，改动直接落在 inputs.workspace
+      指向的 worktree 里。硬约束：
+      1. **不要 commit、不要 push、不要 merge**（V1 §14）。改动留在工作区，
+         平台自己用 git diff 算证据；committed 字段恒为 false。
+      2. 只改 plan 里列出的文件。发现 plan 漏了必要的改动，不要自己扩大范围，
+         返回 applied=false 并在 reason 里说明缺什么——引擎会转人工。
+      3. 改完后 files_changed 要如实列全，每项给 path 与 summary；漏报会导致
+         collect_diff 算出的补丁与自述对不上。
+      4. 改动要保持最小可回滚：不顺手重构、不改无关格式、不升级依赖。
+      5. 没改成（比如方案不可行、代码与预期不符）就 applied=false，把原因
+         写清楚。**不要为了返回成功而写一个编译不过的改动。**
     inputs:
       plan: "{{ nodes.plan_fix.output }}"
       workspace: "{{ nodes.prepare_repo.output.workspace }}"
@@ -149,6 +232,35 @@ nodes:
       workspace: "{{ nodes.prepare_repo.output.workspace }}"
       since: "{{ nodes.prepare_repo.output.base_commit }}"
 
+  # 8. 查编译参数：型号 → build.sh 平台名 → build_command。
+  #
+  # 为什么必须成节点、而且必须查表：
+  #   `build_command` 在 schemas/bug_fix_input.json 里是自由字符串，没有 enum。
+  #   给 S5860 写 `./build.sh s3410` 会被 create_run 收下，然后编几小时、编出
+  #   一个能刷但跑在错误硬件上的包 —— 刷错架构的固件等于变砖。平台名可查而
+  #   不可猜，所以把查表做成能力（build.params 调用 picos-build-params skill
+  #   的 lookup_model.py），让工作流自己问一遍。
+  #
+  # `when` 的两个条件缺一不可：
+  #   - 已经给了 build_command，就不该覆盖它（人可能有表里没有的平台或特殊参数）；
+  #   - 没给 platform 也没给 model，就没有可查的东西。
+  #   跳过不算失败，引擎记 skipped。跳过时 build_command 仍是调用方给的原值。
+  #
+  # 查不到会**判失败**（PLATFORM_NOT_FOUND）：交不出 build_command 就是没完成，
+  # 让它带着候选与建议停在这里，比留到 build 节点报一句「缺少 build_command」好 ——
+  # 那句话离真正的原因隔了一个节点。
+  build_params:
+    type: capability
+    capability: build.params
+    when: "inputs.build_command == null and (inputs.platform != null or inputs.model != null)"
+    timeout_sec: 120
+    params:
+      model: "{{ inputs.model }}"
+      platform: "{{ inputs.platform }}"
+    # 查到的值写回 run inputs，下游 `{{ inputs.build_command }}` 才用得上
+    # （同 intake 的 ISSUE-INTAKE-DEAD-1：不写回就只是节点输出里的死数据）。
+    input_from: build_resolved
+
   # 8. 编译。命令来自 params，不硬编码（设计 §1.7）
   build:
     type: capability
@@ -160,6 +272,10 @@ nodes:
       workdir: "{{ nodes.prepare_repo.output.workspace }}"
       command: "{{ inputs.build_command }}"
       artifact_globs: "{{ inputs.build_artifact_globs }}"
+      # build/ 是跨平台共用目录，换平台后残留的 .d 会让 make 去找上一份
+      # sysroot（ISSUE-BUILD-STALE-CACHE-1）。auto = 命令变了才清；
+      # always = 无条件清（人确认缓存脏了）；never = 共用缓存复用。
+      platform_cache: "{{ inputs.platform_cache | default('auto') }}"
 
   # 9. 部署。失败不自动重试（设计 §1.10：部署 0 次重试）
   deploy:
@@ -172,14 +288,70 @@ nodes:
     params:
       target: control_local
       device: "{{ inputs.device }}"
-      device_host: "{{ inputs.device_host }}"
+      # 设备地址优先取资产库解析结果，其次回落到人填的 device_host。
+      #
+      # 为什么是这个顺序：resolve_device 已经查过拓扑并留了快照，那份地址是
+      # 资产库的事实；`inputs.device_host` 是人手抄的，抄错一位的后果是「把固件
+      # 刷到别的机器上」。同时保留回落，是因为有些 run 直接给出 device_host
+      # 而不给 device——那条老路径（resolve_device 被 when 跳过）必须还能走通。
+      #
+      # `deploy.run` 的 `_build_command` 读 `device_host` 或 `host`，所以这里
+      # 用 `device_host` 这个键承接两种来源。
+      device_host: "{{ nodes.resolve_device.output.mgmt_ip }}"
+      # 上一条插值成 null 时（resolve_device 被跳过、或设备没有 mgmt_ip）
+      # 下面的 host 会补位。`_build_command` 的回退顺序是
+      # `device_host or host`，null 会被跳过，所以两条不会互相覆盖。
+      host: "{{ inputs.device_host }}"
       artifact: "{{ nodes.build.output.artifacts }}"
       method: "{{ inputs.deploy_method }}"
+      # pull 方式（默认）：设备自己从源站下载。产物在编译机上、控制机看不到
+      # 它，所以「控制机推送」这条路本身走不通（见 ISSUE-DEPLOY-PULL-1）。
+      source_url: "{{ inputs.source_url }}"
+      dest: "{{ inputs.deploy_dest }}"
       # 部署后必须回读版本，否则无法确认设备真的在跑新版本（设计 §8.3）
       verify_cmd: "{{ inputs.deploy_verify_cmd }}"
       expect_version: "{{ inputs.expect_version }}"
+      # 部署与校验是两台机器上的事：scp/curl 必须从控制机发起（产物在编译机上，
+      # 控制机才有到设备的通路），而 verify_cmd（如 show version）只能由设备自己
+      # 回答。不写这一行，show version 会被发到控制机的 bash 上执行
+      # （见 ISSUE-DEPLOY-VERIFY-TARGET-1）。
+      #
+      # pull 方式还额外依赖这一行：下载命令必须由**设备**执行，所以
+      # `deploy.run` 在 method=pull 时要求这张通道存在，缺了直接报
+      # MISSING_DEVICE_CHANNEL（见 ISSUE-DEPLOY-PULL-1）。
+      verify_target: device_picos
+      # 6 台设备共用一份 target 定义（登录方式/账号都一样），靠这个参数区分
+      # 「这次连哪台」。不写的话永远连 target 里那个 host——报告写着在 dut3
+      # 上验证过、实际连的是 dut2，是最糟的情形。
+      verify_host: "{{ nodes.resolve_device.output.mgmt_ip }}"
+      # 光换地址不够：6 台机器账号一样、密码不一样（实测 dut1/dut2/dut5 是
+      # pica8，dut3/dut4/dut6 是 admin123）。只换 host 会拿 A 机的密码去连 B 机，
+      # 报出来却只是一个 Permission denied。这条参数让引擎按设备名去
+      # target.extra.device_credentials 里取对应的那份凭据（见 ISSUE-VERIFY-CRED-1）。
+      # 凭据表写在 targets.local.yaml（已 gitignore），不进仓库、不进拓扑库。
+      verify_device: "{{ inputs.device }}"
+      #
+      # 刷机（可选）。给了这条，`deploy.run` 会在拉完包之后执行它，然后
+      # 按 reconnect_wait_sec 间隔探测 ssh 是否恢复，最多 reconnect_attempts 次，
+      # 等设备回来才回读版本。不给则只拉包、不刷机（老行为完全不变）。
+      #
+      # 为什么必须单独探测，而不能把版本回读放在同一条命令后面：
+      # `sudo upgrade` 在 ssh 会话里的正常结局就是**连接被掐断**（设备重启），
+      # 而且它内部是 `(run_bin "$@" || true); sync; sudo reboot -f`——退出码被
+      # 吞掉、重启无条件执行。所以「命令返回了」既不能证明刷成功，也不能证明
+      # 刷失败；唯一的判据是「设备重新能连上 + 版本号变成预期」。
+      # 详见 docs/HARNESS_INTEGRATION.md 的「刷机」一节。
+      upgrade_cmd: "{{ inputs.upgrade_cmd }}"
+      reconnect_wait_sec: "{{ inputs.reconnect_wait_sec }}"
+      reconnect_attempts: "{{ inputs.reconnect_attempts }}"
 
   # 10. 修复验证。必须过门禁（V1 §4：验证节点不可省）
+  #
+  # 测试命令在控制机上执行，由测试脚本自己连设备（用户 2026-11-27 的决定）。
+  # 所以这里把设备地址通过环境变量交给脚本，而不是靠人把 IP 硬写进命令里——
+  # 命令里的 IP 一旦和设备换了就对不上，而环境变量每次由资产库现查现给。
+  # `test.run` 会丢掉值为 None 的环境变量，所以 resolve_device 被跳过时
+  # 这两个变量直接不出现，不会变成字符串 "None"。
   verify_fix:
     type: capability
     capability: test.run
@@ -190,6 +362,9 @@ nodes:
       device: "{{ inputs.device }}"
       suite: "{{ inputs.verify_suite }}"
       expect: "{{ nodes.analyze.output.expected_behavior }}"
+      env:
+        BUGFIX_DEVICE: "{{ inputs.device }}"
+        BUGFIX_DEVICE_HOST: "{{ nodes.resolve_device.output.mgmt_ip }}"
 
   # 11. 回归。必须过门禁（V1 §4：回归节点不可省）
   regression:
@@ -201,6 +376,9 @@ nodes:
       target: control_local
       device: "{{ inputs.device }}"
       suite: "{{ inputs.regression_suite }}"
+      env:
+        BUGFIX_DEVICE: "{{ inputs.device }}"
+        BUGFIX_DEVICE_HOST: "{{ nodes.resolve_device.output.mgmt_ip }}"
 
   # 12. 生成报告
   report:
@@ -222,10 +400,28 @@ nodes:
 
   # 13. 交付：保留修改，不 commit / 不 push / 不 merge（V1 §4、§14）
   #     这是 noop 节点，它的存在让 _finalize 时 current_node 落在明确的交付点上。
-  handoff:
-    type: noop
+  # 15. 修复总结（picos-bug-summary 格式）。用户 m14591 要求每轮都出这份。
+  #     与上一步 report.generate 的分工：那个是过程报告（复现/门禁/未验证项），
+  #     这个是交付报告（问题描述/根因/影响范围/引入影响），供归档与代码审查。
+  summary:
+    type: capability
+    capability: report.summary
     params:
-      note: "改动保留在 worktree 内，未提交。等待人工审查。"
+      bindings:
+        inputs: "{{ inputs }}"
+        analysis: "{{ nodes.analyze.output }}"
+        plan: "{{ nodes.plan_fix.output }}"
+        applied: "{{ nodes.apply_fix.output }}"
+        diff: "{{ nodes.collect_diff.output }}"
+
+  # 16. 交付：把 worktree 路径摆在最后一屏（用户 m14591 第 3 条：好去提交）。
+  #     仍然是「保留修改、不 commit」，只是把「去哪儿提交」显式写出来。
+  handoff:
+    type: capability
+    capability: handoff.report
+    params:
+      bindings:
+        nodes: "{{ nodes }}"
 
 final_status: WAITING_FOR_REVIEW
 

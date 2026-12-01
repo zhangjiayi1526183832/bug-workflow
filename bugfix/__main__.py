@@ -17,6 +17,7 @@ from pathlib import Path
 import uvicorn
 
 from .api.app import build_runtime, create_app
+from .envfile import env_float, env_int, env_str, load_env_files
 from .mcp.server import DEFAULT_MOUNT_PATH
 
 __all__ = ["build_parser", "main"]
@@ -32,35 +33,37 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--host",
-        default="127.0.0.1",
-        help="监听地址（默认 127.0.0.1；对外暴露请显式改成 0.0.0.0 并自行加鉴权）",
+        default=env_str("BUGFIX_HOST", "127.0.0.1"),
+        help="监听地址（对外暴露请显式改成 0.0.0.0 并自行加鉴权）",
     )
-    p.add_argument("--port", type=int, default=8080, help="监听端口（默认 8080）")
-    p.add_argument("--db", default="./bugfix.db", help="SQLite 数据库路径（默认 ./bugfix.db）")
+    p.add_argument("--port", type=int, default=env_int("BUGFIX_PORT", 8080), help="监听端口")
+    p.add_argument(
+        "--db", default=env_str("BUGFIX_DB", "./bugfix.db"), help="SQLite 数据库路径"
+    )
     p.add_argument(
         "--definitions",
-        default="./definitions",
-        help="工作流定义（YAML）目录（默认 ./definitions）",
+        default=env_str("BUGFIX_DEFINITIONS", "./definitions"),
+        help="工作流定义（YAML）目录",
     )
     p.add_argument(
         "--artifacts",
-        default="./artifacts",
-        help="产物根目录（默认 ./artifacts）",
+        default=env_str("BUGFIX_ARTIFACTS", "./artifacts"),
+        help="产物根目录",
     )
     p.add_argument(
         "--default-definition",
-        default=None,
-        help="创建运行时的默认工作流定义 id（缺省取定义目录中的第一个）",
+        default=env_str("BUGFIX_DEFAULT_DEF") or None,
+        help="默认工作流定义 id（缺省取定义目录中的第一个）",
     )
     p.add_argument(
         "--scheduler-interval",
         type=float,
-        default=5.0,
-        help="后台 Scheduler 心跳间隔秒数（默认 5；<=0 表示关闭）",
+        default=env_float("BUGFIX_SCHEDULER_INTERVAL", 5.0),
+        help="后台 Scheduler 心跳间隔秒数（<=0 表示关闭）",
     )
     p.add_argument(
         "--log-level",
-        default="info",
+        default=env_str("BUGFIX_LOG_LEVEL", "info").lower(),
         choices=["critical", "error", "warning", "info", "debug", "trace"],
         help="uvicorn 日志级别（默认 info）",
     )
@@ -68,7 +71,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--mcp",
         nargs="?",
         const=DEFAULT_MOUNT_PATH,
-        default=None,
+        default=env_str("BUGFIX_MCP_PATH") or None,
         metavar="PATH",
         help=(
             "把 MCP Server 挂到该路径（streamable-HTTP）。"
@@ -81,7 +84,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     """进程主入口。返回退出码而非直接 sys.exit，便于测试。"""
+    # 先加载 .env 再解析参数：argparse 的 default 是在 build_parser 里取的，
+    # 晚加载就白配了。已存在的环境变量优先于文件，命令行临时改值不用动文件。
+    env_path = load_env_files()
     args = build_parser().parse_args(argv)
+    if env_path is not None:
+        log.debug("已加载 env 文件 %s", env_path)
 
     logging.basicConfig(
         level=getattr(logging, args.log_level.upper(), logging.INFO),

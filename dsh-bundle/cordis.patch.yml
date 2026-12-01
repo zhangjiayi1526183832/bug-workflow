@@ -1,0 +1,31 @@
+# Bug Fix 工作流的 MCP 桥（bug-workflow 平台）。
+#
+# 用 stdio 而不是 streamable-http：DSH 直接拉起这个子进程，用户不需要先手动
+# 起一个服务、也不会出现「端口被占 / 忘了启动 / 起了旧版本」这三类问题。
+#
+# command 用 venv 里的解释器绝对路径，不靠 PATH：DSH GUI 进程解析不了 npx/shim
+# 是最常见的失败原因（@local/dsh-lark-mcp 的 patch 里记了同一条教训）。
+#
+# cwd 必须是仓库根：`python -m bugfix.mcp.server` 要在仓库根才能 import 到
+# 包，而 `.env`（37 个运维参数）也是按 cwd 找的——换目录启动会静默退回
+# 硬编码默认值。
+#
+# toolCallTimeoutMs 给到 30 分钟：一次 create_run/resume_run 会同步把工作流
+# 往前推进，其中 prepare_repo 要连编译机跑 git、deploy 要连设备拉包，真编译
+# （3~4 小时）会超过这个上限——那种情况请用 bugfix_pause_run 停在 build 前，
+# 或把这里调大。
+- insert:
+    - id: bugfix-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: bugfix
+        transport: stdio
+        command: 'D:\dsh-workspace\bug-workflow\.venv\Scripts\python.exe'
+        args:
+          - '-m'
+          - 'bugfix.mcp.server'
+          - '--transport'
+          - 'stdio'
+        cwd: 'D:\dsh-workspace\bug-workflow'
+        toolCallTimeoutMs: 1800000
+        failOnStartupError: true

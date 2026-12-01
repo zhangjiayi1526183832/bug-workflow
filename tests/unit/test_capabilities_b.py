@@ -58,8 +58,16 @@ class FakeRunner:
         self.reads: list[str] = []
 
     # 与 ShellRunner.run 的调用形状保持一致
+    #: 假设备上「准备落盘目录」那一步回显的绝对路径。
+    prepared_dir: str = "/home/tester/bugfix-logs"
+
     def run(self, command: str, *, timeout: int | None = None, **_kwargs: Any) -> ExecResult:
         self.calls.append((command, timeout))
+        if command.startswith("mkdir -p "):
+            # `net.capture` / `deploy` 提交前要先把目录建好并拿到绝对路径：
+            # 带 $HOME 的写法在 shell 里被引号包住就不展开，所以真实流程是
+            # 「建目录 → pwd 回显 → 之后一律用绝对路径」。
+            return _exec(command, exit_code=0, stdout=self.prepared_dir + "\n")
         payload = self.responses.get(command, self.default)
         if isinstance(payload, Exception):
             raise payload
@@ -287,7 +295,7 @@ def test_net_exec_requires_timeout_param_resolution(tmp_path: Path) -> None:
 def test_net_capture_saves_packet_evidence_and_counts_packets(tmp_path: Path) -> None:
     runner = FakeRunner(
         default=_exec("tcpdump", exit_code=124, stderr="[超时]"),
-        files={"/tmp/bugfix_capture.pcap": _pcap_bytes(3)},
+        files={"/home/tester/bugfix-logs/bugfix_capture.pcap": _pcap_bytes(3)},
     )
     ctx = _ctx(tmp_path)
     result = net.NetCaptureCap().run(
@@ -311,6 +319,48 @@ def test_net_capture_saves_packet_evidence_and_counts_packets(tmp_path: Path) ->
     assert (ctx.artifact_dir / pcap_ev[0].meta["rel_path"]).is_file()
 
 
+def test_net_capture_writes_the_pcap_under_home_not_tmp(tmp_path: Path) -> None:
+    """抓包落点必须在登录用户家目录：共享实验服上 /tmp 是所有人的垃圾堆。
+
+    名字会撞、会被系统清理、容量算别人的——而 pcap 是要留作证据的，
+    审查前就没了等于这次复现白做。
+    """
+    runner = FakeRunner(
+        default=_exec("tcpdump", exit_code=124, stderr="[超时]"),
+        files={"/home/tester/bugfix-logs/bugfix_capture.pcap": _pcap_bytes(2)},
+    )
+    result = net.NetCaptureCap().run(
+        _ctx(tmp_path),
+        {"device": "sw1", "iface": "ge-1/1/1", "duration_sec": 5, "__runner__": runner},
+    )
+
+    assert result.ok, result.error
+    command = result.outputs["command"]
+    assert "/tmp" not in command, command
+    assert "/home/tester/bugfix-logs/bugfix_capture.pcap" in command
+    assert result.outputs["pcap_path"] == "/home/tester/bugfix-logs/bugfix_capture.pcap"
+
+
+def test_net_capture_fails_when_the_landing_dir_is_unavailable(tmp_path: Path) -> None:
+    """目录建不出来就别抓了：抓完读不回来，只剩一条「文件不存在」。"""
+
+    class _NoDirRunner(FakeRunner):
+        def run(self, command: str, *, timeout: int | None = None, **kwargs: Any):
+            if command.startswith("mkdir -p "):
+                return _exec(command, exit_code=1, stderr="Read-only file system")
+            return super().run(command, timeout=timeout, **kwargs)
+
+    runner = _NoDirRunner(default=_exec("tcpdump"))
+    result = net.NetCaptureCap().run(
+        _ctx(tmp_path), {"device": "sw1", "iface": "ge-1/1/1", "__runner__": runner}
+    )
+
+    assert result.ok is False
+    assert result.error is not None and result.error.code == "CAPTURE_DIR_UNAVAILABLE"
+    # 一次抓包命令都不该发出去
+    assert not any(c[0].startswith("timeout ") for c in runner.calls), runner.calls
+
+
 def test_net_capture_requires_iface(tmp_path: Path) -> None:
     result = net.NetCaptureCap().run(_ctx(tmp_path), {"duration_sec": 5})
     assert result.ok is False
@@ -318,7 +368,9 @@ def test_net_capture_requires_iface(tmp_path: Path) -> None:
 
 
 def test_net_capture_empty_pcap_is_failure(tmp_path: Path) -> None:
-    runner = FakeRunner(default=_exec("tcpdump"), files={"/tmp/bugfix_capture.pcap": b""})
+    runner = FakeRunner(
+        default=_exec("tcpdump"), files={"/home/tester/bugfix-logs/bugfix_capture.pcap": b""}
+    )
     result = net.NetCaptureCap().run(
         _ctx(tmp_path), {"iface": "ge-1/1/1", "__runner__": runner}
     )
@@ -479,6 +531,53 @@ def test_repro_run_expected_symptom_text(tmp_path: Path) -> None:
     )
     assert result.outputs["reproduced"] is True
     assert result.outputs["decidable"] is True
+
+
+def test_repro_run_command_not_found_is_not_a_success(tmp_path: Path) -> None:
+    """ISSUE-REPRO-EXIT127-1：命令在执行通道上不存在时不能算「跑通了」。
+
+    实测（Windows 控制机 + `control_local` target）跑 `show interface brief`
+    得到 exit=127 + `bash: line 1: show: command not found`，而旧实现判
+    `ok=True`，回传给 analyze 的是「命令跑了但没输出」——一条假观察值。
+    """
+    missing = _exec(
+        "show interface brief", exit_code=127, stderr="bash: line 1: show: command not found"
+    )
+    runner = FakeRunner(default=missing)
+    result = repro.ReproRunCap().run(
+        _ctx(tmp_path), {"steps": ["show interface brief"], "__runner__": runner}
+    )
+
+    assert result.ok is False
+    assert result.error is not None
+    # 分类必须与「连不上」区分：前者改 target，后者看网络
+    assert result.error.code == "COMMAND_NOT_FOUND"
+    # 改 target 是人的动作，重试同样配置不会变
+    assert result.error.retryable is False
+    assert result.outputs["executed"] == 0
+
+
+def test_repro_run_partial_not_found_keeps_going(tmp_path: Path) -> None:
+    """一步命令不存在、另一步真的跑起来：节点成功，但计数只算真跑的。"""
+    runner = FakeRunner(
+        responses={
+            "show bogus": _exec(
+                "show bogus", exit_code=127, stderr="bash: line 1: show: command not found"
+            ),
+            "uname -m": _exec("uname -m", stdout="armv7l"),
+        },
+        default=_exec("uname -m", stdout="armv7l"),
+    )
+    result = repro.ReproRunCap().run(
+        _ctx(tmp_path), {"steps": ["show bogus", "uname -m"], "__runner__": runner}
+    )
+
+    assert result.ok is True
+    assert result.outputs["executed"] == 1
+    assert result.outputs["steps_done"] == 1
+    failed = result.outputs["failed_steps"]
+    assert len(failed) == 1
+    assert failed[0]["category"] == "not_found"
 
 
 def test_repro_run_all_steps_unreachable_is_failure(tmp_path: Path) -> None:

@@ -65,7 +65,25 @@
     },
     "device": {
       "type": "string",
-      "description": "复现/验证用的实验室交换机标识，例如 \"lab-sw-01\""
+      "description": "复现/验证用的实验室交换机标识，必须与拓扑库 devices[].name 完全一致（如 \"dut2\"）。给出后由 resolve_device 节点从拓扑查出管理地址与架构，无需再手填 device_host。"
+    },
+    "topology": {
+      "type": "string",
+      "description": "拓扑库文件路径（YAML/JSON）。resolve_device 用它把 device 换成管理地址；也可内联整个拓扑对象。"
+    },
+    "platform": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "build.sh 的平台名（s3410/s5810/s5860/x86h/...）。填了它（或 model）且没填 build_command 时，build_params 节点会查 picos-build-params skill 的表把 build_command 补出来。可查不可猜：平台名写错不会在 create_run 被拒，要等编译几小时或刷错机器才发现。合法值见 skill 的 16 个参数全集。"
+    },
+    "model": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "设备市场型号（如 S5860-48XMG-U），可替代 platform：查表脚本会自己映射到 build.sh 平台名。与 platform 同时给时 platform 优先。查不到会判 PLATFORM_NOT_FOUND 并给出候选与建议，不会瞎猜一个。"
     },
     "build_command": {
       "type": "string",
@@ -81,11 +99,37 @@
     "deploy_method": {
       "type": "string",
       "enum": [
+        "pull",
         "tftp",
         "scp",
+        "usb",
+        "local",
         "manual"
       ],
-      "default": "tftp"
+      "default": "pull",
+      "description": "部署方式。pull = 设备自己从 source_url 下载（推荐：产物在编译机上，控制机看不到它）；tftp/scp = 由控制机推送到设备；usb/local = 拷到 U 盘挂载点 / 控制机本地目录（不经过设备通道）；manual = 人工刷机。无论哪种，落点都由 deploy_dest 给出（tftp 可省略）"
+    },
+    "source_url": {
+      "type": "string",
+      "description": "deploy_method=pull 时的下载地址，必须是设备能访问到的源（如 http://build-host/vic/PicOS.bin，或 tftp://build-host/vic/PicOS.bin）；编译机的 http 与 tftp 共用 /srv 目录"
+    },
+    "deploy_dest": {
+      "type": "string",
+      "description": "部署落点，所有推送类方式都读它，含义随 deploy_method 变：pull = 设备上的落地路径（如 /data/PicOS.bin）；scp = 设备上的目标路径；tftp = 设备上的远端文件名（相对 TFTP 根，可省略）；usb = U 盘挂载点下的目标路径；local = 控制机本地目标路径。除 tftp 外必填，缺了节点报 MISSING_DEPLOY_PARAM"
+    },
+    "upgrade_cmd": {
+      "type": "string",
+      "description": "包下载完之后在设备上执行的刷机命令，例如 \"sudo upgrade /data/PicOS.bin\"。不填则只拉包不刷机。命令本身会因设备重启而断开连接，这属于预期。"
+    },
+    "reconnect_wait_sec": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "刷机后每次探测 ssh 是否恢复的间隔秒数，默认 300（五分钟）。仅在给了 upgrade_cmd 时有意义。"
+    },
+    "reconnect_attempts": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "刷机后最多探测几次，默认 6。与 reconnect_wait_sec 一起决定最多等多久（默认 6 × 5 分钟 = 30 分钟）。"
     },
     "verify_suite": {
       "type": "string",
@@ -93,8 +137,7 @@
     },
     "regression_suite": {
       "type": "string",
-      "default": "smoke",
-      "description": "回归测试套件"
+      "description": "回归测试命令（必须是可执行命令，不是套件别名；不填则节点报 MISSING_SUITE）"
     },
     "extra": {
       "type": "object",
@@ -102,7 +145,7 @@
     },
     "device_host": {
       "type": "string",
-      "description": "设备管理 IP 或主机名（ssh/tftp 目标）"
+      "description": "设备管理 IP 或主机名（ssh/tftp 目标）。仅在没有 topology 可查时手填；提供了 topology + device 时以资产库解析结果为准。"
     },
     "deploy_verify_cmd": {
       "type": "string",
@@ -110,7 +153,20 @@
     },
     "expect_version": {
       "type": "string",
-      "description": "期望部署上去的版本串。devops 侧回读输出里必须包含它，否则版本不匹配。"
+      "description": "期望部署上去的版本串，按 show version 里 `Software Version :` 标签后的值按段比较。写完整串（如 9.8.7-fixbug-18897-EC1/bdc7bfe9b1）才能核到产品码和 commit；只写 9.8.7 时部署仍会通过，但证据里 version_match 记为 prefix，摘要会写明产品码/commit 未核到；只写 commit 缩写也认。不写则不做版本判定。"
+    },
+    "platform_cache": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        "auto",
+        "always",
+        "never",
+        null
+      ],
+      "description": "编译缓存策略，控制 build/ 里跨平台共用的子目录（sdk/arm/linux/…）何时清理。auto（默认）= 构建命令或产物 glob 变化时清理——同一个 worktree 换平台编译会踩到上一个平台留下的 .d 依赖（里面写着 sysroot 绝对路径），不清就会在编了几十分钟后报找不到头文件；always = 无条件清理，人确认缓存脏了时用；never = 从不清，共享缓存且确认同平台复用时用。不填等同 auto。"
     }
   },
   "additionalProperties": true

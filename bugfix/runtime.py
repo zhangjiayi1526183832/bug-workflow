@@ -8,22 +8,33 @@ MCP 层与 HTTP API 层都只依赖 ``Runtime``，不直接碰 Store 或 Engine�
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
+import os
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
 from .contracts import RunStatus, WorkflowDef
+from .envfile import env_int, targets_overlay_from_env
 from .db.store import Store, new_id
 from .engine.engine import Engine, RunOutcome, validate_schema
-from .engine.loader import DefinitionError, load_workflow_def
+from .engine.loader import (
+    DefinitionError,
+    load_targets_overlay,
+    load_workflow_def,
+)
 
 __all__ = ["Runtime", "RuntimeError_", "InputValidationError"]
 
 log = logging.getLogger("bugfix.runtime")
+
+#: 这些文件名不是工作流定义，而是本地覆盖（真实地址不进仓库）。
+#: 列在这里是因为 _load_definitions 用 glob("*.y*ml") 扫目录，它们会被扫到。
+_OVERLAY_FILENAMES = frozenset({"targets.local.yaml", "targets.local.yml"})
 
 
 class RuntimeError_(Exception):
@@ -55,9 +66,15 @@ class Runtime:
         artifact_root: str | Path,
         *,
         default_definition: str | None = None,
+        targets_overlay: dict[str, Any] | None = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.definitions_dir = Path(definitions_dir)
+        # 显式覆盖（含显式「不要覆盖」）。``None`` 表示按默认位置自动发现；
+        # 传空 dict 表示「这次不要任何本地覆盖」——测试必须能这么说，否则
+        # 开发者本机放了 targets.local.yaml 之后，用例会读到真实内网地址、
+        # 而且行为随开发机而变。
+        self._targets_overlay = targets_overlay
         self.artifact_root = Path(artifact_root)
         self.artifact_root.mkdir(parents=True, exist_ok=True)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -77,9 +94,13 @@ class Runtime:
         if not self.definitions_dir.is_dir():
             log.warning("定义目录不存在，跳过加载: %s", self.definitions_dir)
             return
+        overlay = self._load_targets_overlay()
         for p in sorted(self.definitions_dir.glob("*.y*ml")):
+            # 覆盖文件本身不是定义（它只有 targets），跳过
+            if p.name in _OVERLAY_FILENAMES:
+                continue
             try:
-                wf, raw = load_workflow_def(p)
+                wf, raw = load_workflow_def(p, overlay=overlay)
             except DefinitionError as e:
                 log.error("定义加载失败 %s: %s", p.name, e)
                 continue
@@ -89,6 +110,66 @@ class Runtime:
             log.info("已加载定义 %s v%s (%s)", wf.id, wf.version, p.name)
         if self._defs and self._default_definition is None:
             self._default_definition = next(iter(self._defs))
+
+    def _load_targets_overlay(self) -> dict[str, Any] | None:
+        """汇总所有 target 覆盖（真实内网地址不进仓库）。
+
+        三个来源，后出现的覆盖先出现的：
+
+        1. ``.env`` 里的 ``BUGFIX_BUILD_*`` / ``BUGFIX_DEVICE_*``（最省事的部署
+           方式，改一个文件就够）；
+        2. ``definitions/targets.local.yaml``（推荐，随定义目录走，能表达
+           ``device_credentials`` 这类结构）；
+        3. ``$BUGFIX_TARGETS_OVERLAY`` 指向的文件（容器部署时用，优先级最高）。
+
+        可以只配其中一个，也可以配两个（例如地址放 .env、逐台密码放覆盖文件）。
+        都不存在返回 ``None``——覆盖是可选的，仓库里永远是占位符也能加载。
+
+        为什么不是「改 YAML 就行」：占位符是为了不让真实地址进公开仓库，而
+        手改 YAML 后很容易跟着 commit 推出去；覆盖文件被 .gitignore 排除，
+        提交前 git status 也看不见它。
+        """
+        if self._targets_overlay is not None:
+            # 调用方明确表态了（哪怕是空 dict），就不要再去找文件或读 env。
+            # 测试必须能这么说，否则开发者本机放了 .env 之后用例会连真机器。
+            return self._targets_overlay or None
+
+        sources: list[tuple[str, dict[str, Any]]] = []
+
+        from_env = targets_overlay_from_env()
+        if from_env:
+            sources.append((".env 的 BUGFIX_BUILD_*/BUGFIX_DEVICE_*", from_env))
+
+        local = self.definitions_dir / "targets.local.yaml"
+        if local.is_file():
+            sources.append((str(local), self._read_overlay_file(local)))
+
+        env_path = os.environ.get("BUGFIX_TARGETS_OVERLAY")
+        if env_path:
+            sources.append((env_path, self._read_overlay_file(Path(env_path))))
+
+        merged: dict[str, Any] = {}
+        applied: list[str] = []
+        for origin, overlay in sources:
+            if not overlay:
+                continue
+            merged = _merge_overlays(merged, overlay, where=origin)
+            applied.append(origin)
+        if not merged:
+            return None
+        log.info("已应用 target 覆盖: %s", ", ".join(applied))
+        return merged
+
+    def _read_overlay_file(self, path: Path) -> dict[str, Any]:
+        """读一个覆盖文件；配了却读不懂直接报错。
+
+        静默忽略等于拿占位符去连设备，报错比连错机器便宜得多。
+        """
+        try:
+            return load_targets_overlay(path)
+        except DefinitionError as e:
+            raise RuntimeError_(f"target 覆盖文件读取失败: {e}") from e
+
 
     def get_definition(self, def_id: str | None = None) -> WorkflowDef:
         key = def_id or self._default_definition
@@ -128,12 +209,67 @@ class Runtime:
         wf = self.get_definition(def_id)
         if not isinstance(bug_input, dict):
             raise RuntimeError_("bug_input 必须是对象")
+        # 先补 schema 里的 default，再校验（顺序不能反：有默认值的必填字段
+        # 应当在补齐后满足 required）。补齐后写进 bug_input_json 的是「真正
+        # 会被下游读到的输入」，与「调用方传了什么」不再相同——这是有意的：
+        # 下游 `{{ inputs.x }}` 读的就是这一份，若默认值只算在某个节点的
+        # 输出里，那些 {{ inputs.* }} 永远拿到 None（见 ISSUE-INPUT-DEFAULTS-1）。
+        bug_input = self._apply_schema_defaults(wf, bug_input)
         self._validate_input(wf, bug_input)
         run = self.store.create_run(wf.id, wf.version, bug_input)
         self.store.append_event(
             run["id"], "run.created", {"input": bug_input, "def": wf.id}
         )
         return run
+
+    # --------------------------------------------- 输入默认值（ISSUE-INPUT-DEFAULTS-1）
+
+    def _schema_of(self, wf: WorkflowDef) -> dict[str, Any]:
+        """取出定义声明的 ``inputs_schema``（内联 dict 或文件引用）。"""
+        raw = wf.inputs_schema
+        if not raw:
+            return {}
+        if isinstance(raw, dict):
+            return raw
+        schema = self._load_schema_file(wf, str(raw))
+        return schema if isinstance(schema, dict) else {}
+
+    def _apply_schema_defaults(
+        self, wf: WorkflowDef, bug_input: dict[str, Any]
+    ) -> dict[str, Any]:
+        """按 ``inputs_schema`` 里声明的 ``default`` 补齐缺失字段。
+
+        为什么必须在这里补，而不是靠 ``intake.normalize``：``{{ inputs.x }}``
+        读的是 ``run["bug_input"]``，这份值在 ``create_run`` 之后就固定了。
+        ``intake.normalize`` 补出来的默认值写在自己的节点输出
+        （``context.intake.output.normalized``）里，而生产定义里**没有任何
+        节点读那个输出**——12 处 ``{{ inputs.* }}`` 全部插值成 ``None``
+        （``deploy_method``/``regression_suite``/``verify_suite``/``repo``/
+        ``device`` 等等）。默认值只有落到 ``bug_input`` 才算真的生效。
+
+        只补「缺失」的键：调用方显式传了 ``None`` 也不覆盖。理由——``null``
+        在这套定义里有明确语义（``resolve_path`` 用它表示「没配」），把调用方
+        写的 ``null`` 悄悄换成默认值，等于替他做了一个他没做的决定。
+
+        只补第一层：嵌套默认值需要深层合并语义，而本仓 schema 目前没有任何
+        嵌套 ``default``（``properties.*.default`` 只出现在顶层）。真需要时
+        再按当时的用例加，不预先写一套没人验证过的合并规则。
+
+        返回新 dict，不改入参——调用方手里的 ``bug_input`` 可能还被别处引用。
+        """
+        schema = self._schema_of(wf)
+        props = schema.get("properties") if isinstance(schema, dict) else None
+        if not isinstance(props, dict) or not props:
+            return dict(bug_input)
+
+        merged = dict(bug_input)
+        for key, spec in props.items():
+            if key in merged:
+                continue
+            if not isinstance(spec, dict) or "default" not in spec:
+                continue
+            merged[key] = copy.deepcopy(spec["default"])
+        return merged
 
     # ------------------------------------------------------- 输入校验（V1 §11-2）
 
@@ -152,14 +288,8 @@ class Runtime:
         （type / required / properties / additionalProperties / items / enum /
         const / oneOf / minimum / maximum / minLength / maxLength）。
         """
-        raw = wf.inputs_schema
-        if not raw:
-            return
-        if isinstance(raw, dict):
-            schema = raw
-        else:
-            schema = self._load_schema_file(wf, str(raw))
-        if not isinstance(schema, dict) or not schema:
+        schema = self._schema_of(wf)
+        if not schema:
             return
 
         errs = validate_schema(bug_input, schema)
@@ -258,9 +388,37 @@ class Runtime:
             "lease_expires_at": task.lease_expires_at,
             "instructions": task.instructions or node.instructions,
             "inputs": task.inputs,
-            "result_schema": task.result_schema
-            or (node.result_schema if isinstance(node.result_schema, dict) else None),
+            "result_schema": self._task_result_schema(run["def_id"], node),
         }
+
+    def _task_result_schema(
+        self, def_id: str, node: Any
+    ) -> dict[str, Any] | None:
+        """把节点声明的 ``result_schema`` 变成 Harness 能直接用的一份 schema。
+
+        定义里写的是文件名（``schemas/analyze_result.json``），而
+        ``submit_agent_result`` 校验时读的是同一个文件——所以这里必须把文件
+        读成 dict 一起发出去。曾经只判 ``isinstance(..., dict)``，于是字符串
+        声明全被当成「没有 schema」，领任务的一方拿到 ``result_schema: null``，
+        只能照着 ``instructions`` 里的自然语言猜字段类型（实测按提示写了
+        ``confidence: "high"``，提交时报 ``$.confidence: 类型应为 number``）。
+        校验方手里有 schema、被校验方看不到，是最难自查的一种失败。
+        """
+        raw = node.result_schema
+        if isinstance(raw, dict) and raw:
+            return raw
+        if isinstance(raw, str) and raw.strip():
+            try:
+                schema = self._load_schema_file(
+                    self.get_definition(def_id), raw.strip()
+                )
+            except RuntimeError_:
+                # 读不到就当没声明：与引擎侧 ``submit_agent_result`` 的
+                # 「文件不存在 -> 不校验」保持一致，
+                # 不在领任务这一步把失败提前成另一种形态。
+                return None
+            return schema or None
+        return None
 
     def heartbeat(self, task_id: str, claim_token: str) -> dict[str, Any]:
         renewed = self.store.heartbeat_agent_task(
@@ -314,8 +472,8 @@ class Runtime:
         try:
             limit = int(val)
         except (TypeError, ValueError):
-            return 3
-        return limit if limit > 0 else 3
+            return env_int("BUGFIX_MAX_LEASE_EXPIRIES", 3)
+        return limit if limit > 0 else env_int("BUGFIX_MAX_LEASE_EXPIRIES", 3)
 
     # ------------------------------------------------------------ 人工干预
 
@@ -451,3 +609,47 @@ class Runtime:
 
     def close(self) -> None:
         self.store.close()
+
+
+def _merge_overlays(
+    base: dict[str, Any], patch: dict[str, Any], *, where: str
+) -> dict[str, Any]:
+    """把两份覆盖合并成一份（按 target key 逐字段，``extra`` 浅合并）。
+
+    这里**不**校验「target 是否在定义里声明」——那是
+    :func:`bugfix.engine.loader.merge_targets_overlay` 并入定义时的职责。
+    两份覆盖各自可能只提到一部分 target（例如 .env 只配编译机、覆盖文件只配
+    设备），在这里报未声明会误伤。
+    """
+    extra_keys = set(patch) - {"targets"}
+    if extra_keys:
+        raise RuntimeError_(
+            f"{where}: 覆盖只支持 targets，不支持 {sorted(extra_keys)}"
+            "（nodes/gates/loops 属于工作流逻辑，不因环境而变）"
+        )
+    patch_targets = patch.get("targets") or {}
+    if not isinstance(patch_targets, dict):
+        raise RuntimeError_(f"{where}: targets 必须是映射")
+
+    out = {k: (dict(v) if isinstance(v, dict) else v) for k, v in base.items()}
+    out_targets = {
+        k: (dict(v) if isinstance(v, dict) else v)
+        for k, v in (out.get("targets") or {}).items()
+    }
+    for key, fields in patch_targets.items():
+        if not isinstance(fields, dict):
+            raise RuntimeError_(f"{where}: target {key!r} 的覆盖值必须是映射")
+        current = dict(out_targets.get(key) or {})
+        for name, value in fields.items():
+            if name == "extra" and isinstance(value, dict):
+                merged_extra = dict(current.get("extra") or {})
+                merged_extra.update(value)
+                current["extra"] = merged_extra
+            else:
+                current[name] = value
+        out_targets[key] = current
+
+    result = dict(out)
+    if out_targets:
+        result["targets"] = out_targets
+    return result

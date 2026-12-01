@@ -186,7 +186,7 @@ def test_git_prepare_workspace_creates_worktree(tmp_path: Path) -> None:
     ws = f"{repo}/.worktrees/bugfix-run1"
     responses = _prepare_responses(repo)
     responses[
-        _git_in(repo, f"worktree add -b bugfix/run1 {ws} {_SHA}")
+        _git_in(repo, f"worktree add -b bugfix-run1 {ws} {_SHA}")
     ] = _exec("", stdout="")
     responses[_git_at(ws, "rev-parse HEAD^{commit}")] = _exec("", stdout=f"{_SHA}\n")
     runner = FakeRunner(responses)
@@ -199,12 +199,50 @@ def test_git_prepare_workspace_creates_worktree(tmp_path: Path) -> None:
     assert result.outputs["workspace"] == ws
     # ISSUE-CAPA-1 已定稿：统一用设计 §8.1 的 workspace，workdir 别名已删除
     assert "workdir" not in result.outputs
-    assert result.outputs["branch"] == "bugfix/run1"
+    assert result.outputs["branch"] == "bugfix-run1"
     assert result.outputs["base_commit"] == _SHA
     assert result.outputs["worktree"] is True
     assert result.outputs["created"] is True
     assert result.outputs["reused"] is False
     _assert_evidence_on_disk(ctx, result)
+
+
+def test_git_prepare_workspace_ignores_login_banner_before_sha(
+    tmp_path: Path,
+) -> None:
+    """编译机 ``bash -lc`` 打 MOTD 时，``base_commit`` 仍必须是那个 40 位 SHA。
+
+    ISSUE-GIT-MOTD-1 的真实故障：MOTD 混进 stdout，``_rev_parse`` 取首行拿到
+    ``System information as of time: ...``，于是 ``worktree add`` 报
+    ``fatal: not a valid object name``。这里让假 runner 返回「MOTD + SHA」，
+    锁死解析不能依赖「第一行就是答案」。
+    """
+    ctx = _ctx(tmp_path)
+    repo = tmp_path.as_posix()
+    ws = f"{repo}/.worktrees/bugfix-run1"
+    banner = (
+        "System information as of time: Sat Nov 28 01:31:26 PM CST 2026\n"
+        "System load: 2.29\n"
+    )
+    responses = _prepare_responses(repo)
+    # 注意：真实 ``ShellRunner`` 已在执行层剥掉标记外内容，这里刻意保留 MOTD
+    # 是为了让本用例在「执行层没剥」时也能暴露问题——两道防线都要能站住。
+    responses[_git_in(repo, "rev-parse HEAD^{commit}")] = _exec(
+        "", stdout=banner + f"{_SHA}\n"
+    )
+    responses[
+        _git_in(repo, f"worktree add -b bugfix-run1 {ws} {_SHA}")
+    ] = _exec("", stdout="")
+    responses[_git_at(ws, "rev-parse HEAD^{commit}")] = _exec("", stdout=f"{_SHA}\n")
+    runner = FakeRunner(responses)
+
+    result = git_cap.GitPrepareWorkspaceCapability().run(
+        ctx, {"repo": repo, "run_id": "run1", "__runner__": runner}
+    )
+
+    assert result.ok, result.summary
+    assert result.outputs["base_commit"] == _SHA
+    assert "System information" not in str(result.outputs["base_commit"])
 
 
 def test_git_prepare_workspace_reuses_existing_worktree(tmp_path: Path) -> None:
@@ -406,8 +444,11 @@ def test_build_artifact_script_uses_compgen_not_quoted_for_list(tmp_path: Path) 
     )
 
     assert result.ok, result.summary
-    assert len(runner.calls) == 2, "构建 1 次 + 产物收集 1 次"
-    collect_script = runner.calls[1][0]
+    # 不按调用序号取：build.run 还会读写平台戳（ISSUE-BUILD-STALE-CACHE-1），
+    # 序号随实现变化，而这里要验的是「产物收集脚本长什么样」。
+    collect_calls = [c[0] for c in runner.calls if "compgen -G" in c[0]]
+    assert len(collect_calls) == 1, f"产物收集脚本应当恰好一条，实际 {len(collect_calls)}"
+    collect_script = collect_calls[0]
 
     # 展开必须交给 compgen -G，且模式参数仍被 shlex.quote 包成 '*.bin'
     assert 'compgen -G "$pat"' in collect_script
@@ -523,8 +564,10 @@ def test_build_artifact_script_prefixes_every_output_line(tmp_path: Path) -> Non
         },
     )
 
-    # 找到产物收集那条命令（构建命令是第一条，收集是第二条）
-    collect_cmd = runner.calls[1][0]
+    # 按内容找产物收集命令（平台戳的读写让调用序号不再固定）
+    collect_cmds = [c[0] for c in runner.calls if "compgen -G" in c[0]]
+    assert len(collect_cmds) == 1, collect_cmds
+    collect_cmd = collect_cmds[0]
     assert 'printf "@@ART@@' in collect_cmd, collect_cmd
     assert "compgen -G" in collect_cmd
 
@@ -607,6 +650,110 @@ def test_deploy_without_verify_cmd_is_not_success(tmp_path: Path) -> None:
     assert result.error is not None
     assert result.error.code == "MISSING_VERIFY_CMD"
     assert result.error.retryable is False
+
+
+class _ChannelSpy:
+    """记录每条命令与 workdir 的执行通道，用于区分「部署通道」与「设备通道」。"""
+
+    def __init__(self, key: str, *, verify_stdout: str = "") -> None:
+        self.key = key
+        self.verify_stdout = verify_stdout
+        self.calls: list[tuple[str, str | None]] = []
+
+    def run(
+        self, command: str, *, timeout: int | None = None,
+        workdir: str | None = None, **_kwargs: Any,
+    ) -> Any:
+        self.calls.append((command, workdir))
+        out = self.verify_stdout if "show version" in command else ""
+        return _exec(command, stdout=out)
+
+
+def test_deploy_verify_cmd_uses_verify_runner_not_deploy_runner(tmp_path: Path) -> None:
+    """verify_cmd 必须由设备自己回答，不能发到部署通道（控制机）上跑。
+
+    见 ISSUE-DEPLOY-VERIFY-TARGET-1：``scp``/``curl`` 从控制机发起，
+    ``show version`` 只能由设备回答；旧实现两条命令都交给同一个 runner，
+    于是设备版本校验实际上是在控制机上跑的。
+    """
+    ctx = _ctx(tmp_path)
+    deploy_spy = _ChannelSpy("control_local")
+    verify_spy = _ChannelSpy("device_picos", verify_stdout="PicOS 4.6.1\n")
+
+    result = deploy_cap.DeployRunCapability().run(
+        ctx,
+        {
+            "device": "sw1",
+            "method": "local",
+            "source": "/build/picos.bin",
+            "dest": "/tftp/",
+            "verify_cmd": "show version",
+            "expect_version": "4.6.1",
+            "__runner__": deploy_spy,
+            "__verify_runner__": verify_spy,
+        },
+    )
+
+    assert result.ok, result.summary
+    deploy_cmds = [c[0] for c in deploy_spy.calls]
+    verify_cmds = [c[0] for c in verify_spy.calls]
+    assert any("cp -f /build/picos.bin" in c for c in deploy_cmds), deploy_cmds
+    assert "show version" not in deploy_cmds, deploy_cmds
+    assert verify_cmds == ["show version"], verify_cmds
+
+
+def test_deploy_verify_runner_gets_no_workdir(tmp_path: Path) -> None:
+    """workdir 属于部署通道；带给设备会撞 `exit 97` 被误判成基础设施失败。"""
+    ctx = _ctx(tmp_path)
+    deploy_spy = _ChannelSpy("control_local")
+    verify_spy = _ChannelSpy("device_picos", verify_stdout="PicOS 4.6.1\n")
+
+    deploy_cap.DeployRunCapability().run(
+        ctx,
+        {
+            "device": "sw1",
+            "method": "local",
+            "source": "/build/picos.bin",
+            "dest": "/tftp/",
+            "workdir": "/srv/repos/picos",
+            "verify_cmd": "show version",
+            "expect_version": "4.6.1",
+            "__runner__": deploy_spy,
+            "__verify_runner__": verify_spy,
+        },
+    )
+
+    assert [c[1] for c in verify_spy.calls] == [None], verify_spy.calls
+    # 部署通道仍然带 workdir（它的目录确实存在）
+    assert any(c[1] == "/srv/repos/picos" for c in deploy_spy.calls), deploy_spy.calls
+
+
+def test_deploy_without_verify_runner_warns_but_still_works(tmp_path: Path) -> None:
+    """没配 verify_target 时回落部署通道（向后兼容），但必须在日志里点明。"""
+    ctx = _ctx(tmp_path)
+    runner = FakeRunner(
+        {
+            "cp -f /build/picos.bin /tftp/": _exec("", stdout=""),
+            "show version": _exec("show version", stdout="PicOS 4.6.1\n"),
+        }
+    )
+
+    result = deploy_cap.DeployRunCapability().run(
+        ctx,
+        {
+            "device": "sw1",
+            "method": "local",
+            "source": "/build/picos.bin",
+            "dest": "/tftp/",
+            "verify_cmd": "show version",
+            "expect_version": "4.6.1",
+            "__runner__": runner,
+        },
+    )
+
+    assert result.ok, result.summary
+    log_text = _artifact_path(ctx, result.outputs["log_artifact_id"]).read_text(encoding="utf-8")
+    assert "verify_cmd 将走部署通道" in log_text, log_text
 
 
 # --------------------------------------------------------------------------

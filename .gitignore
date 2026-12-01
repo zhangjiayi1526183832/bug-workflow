@@ -47,3 +47,20 @@ desktop.ini
 
 # 内网标识扫描的站点规则（含本单位主机名/人员账号，不进仓库）
 .githooks/internal_ids.local
+
+# 本地 target 覆盖（真实构建机/设备地址，不进仓库）
+definitions/targets.local.yaml
+definitions/targets.local.yml
+
+# 本地环境参数（真实构建机/设备地址、账号密码，不进仓库）
+# 仓库里只保留 .env.example 作为模板
+.env
+
+# 临时探测脚本与本地产物（常含真实地址/凭据，绝不进仓库）
+# 守卫只扫已跟踪文件，未跟踪的草稿没人兜底 —— 这里靠 .gitignore 挡住误 add。
+checks/
+_probe*.py
+_probe*/
+_probe_*.sh
+_mut_*.py
+_ins_*.py

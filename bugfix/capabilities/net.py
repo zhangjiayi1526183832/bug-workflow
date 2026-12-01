@@ -35,6 +35,9 @@ from ..contracts import (
     EvidenceRef,
     EvidenceType,
 )
+from ..envfile import env_int
+from ..remotepaths import prepare as prepare_remote_dir
+from ..remotepaths import remote_dir as remote_dir_of
 from ._exec import ExecError, ExecResult, ShellRunner
 from .registry import BaseCapability, register
 
@@ -59,6 +62,20 @@ DEFAULT_TIMEOUT_SEC = 60
 #: 抓包会让交换机 CPU 和磁盘承压，超过这个时长一律拒绝（要更长就调这个常量）。
 MAX_CAPTURE_SEC = 1800
 
+def default_timeout_sec() -> int:
+    """单条命令的默认超时（秒），可由 ``BUGFIX_NET_TIMEOUT_SEC`` 覆盖。
+
+    写成函数而不是模块级 ``X = env_int(...)``：模块级只在 import 时
+    求值一次，之后 ``load_env_files()`` 再改环境就不生效，测试也没法
+    逐例覆盖。
+    """
+    return env_int("BUGFIX_NET_TIMEOUT_SEC", DEFAULT_TIMEOUT_SEC)
+
+
+def max_capture_sec() -> int:
+    """抓包时长上限（秒），可由 ``BUGFIX_MAX_CAPTURE_SEC`` 覆盖。"""
+    return env_int("BUGFIX_MAX_CAPTURE_SEC", MAX_CAPTURE_SEC)
+
 #: 抓包结束后等待 ssh 回传的余量。
 CAPTURE_TIMEOUT_MARGIN_SEC = 60
 
@@ -67,7 +84,17 @@ CAPTURE_TIMEOUT_MARGIN_SEC = 60
 DEFAULT_CAPTURE_TEMPLATE = "timeout --signal=INT {duration} tcpdump -i {iface} -w {out} {filter}"
 
 #: 设备侧临时文件默认位置（可被 params.pcap_path 覆盖）。
-DEFAULT_CAPTURE_PATH = "/tmp/bugfix_capture.pcap"
+#:
+#: 逻辑写法，含 ``$HOME``；运行时由 :func:`bugfix.remotepaths.prepare` 换成
+#: **绝对路径**再交给 shell。原因见 ``bugfix/remotepaths.py`` 的模块说明：
+#: 后面的读文件/清理都用 ``shlex.quote``，而单引号会抑制 ``$HOME`` 展开。
+#:
+#: 落点是登录用户家目录而不是 ``/tmp``：这是共享实验服，``/tmp`` 是所有人的
+#: 垃圾堆，名字会撞、会被系统清理、还会占用别人的临时空间。
+#: 抓包文件名。名字固定，目录由 ``BUGFIX_REMOTE_DIR`` 决定。
+DEFAULT_CAPTURE_NAME = "bugfix_capture.pcap"
+
+DEFAULT_CAPTURE_PATH = remote_dir_of().rstrip("/") + "/" + DEFAULT_CAPTURE_NAME
 
 #: 只读命令的前缀。net.show 的语义就是「看」，比 net.exec 更窄。
 _SHOW_PREFIXES = frozenset({"show", "display", "get"})
@@ -287,6 +314,20 @@ _SSH_FAIL_PATTERNS = (
     "host key verification failed",
 )
 
+#: 退出码 127 / 126 的 stderr 特征：命令根本不存在或不可执行。
+#:
+#: 为什么这算基础设施问题而不是「命令失败了」：复现步骤里的命令是给人看的
+#: 设备 CLI（`show interface brief`）。如果这条命令在**执行通道**上不存在，
+#: 那么它压根没到设备上——把它当成「跑了、但输出是空」会回传给 analyze 一条
+#: 假观察值（见 ISSUE-REPRO-EXIT127-1）。实测 Windows 控制机上跑
+#: `show interface brief` 就是 exit=127 + `bash: line 1: show: command not found`。
+_NOT_FOUND_PATTERNS = (
+    "command not found",
+    ": not found",
+    "no such file or directory",
+    "is not recognized as",
+)
+
 
 # --------------------------------------------------------------------------
 # 通用小工具（diag / repro 复用）
@@ -318,8 +359,14 @@ def failure_result(
     )
 
 
-def resolve_timeout(params: dict[str, Any], default: int = DEFAULT_TIMEOUT_SEC) -> int:
-    """读取并校验超时参数。非法值必须报错，不能悄悄退回默认值。"""
+def resolve_timeout(params: dict[str, Any], default: int | None = None) -> int:
+    """读取并校验超时参数。非法值必须报错，不能悄悄退回默认值。
+
+    ``default=None`` 表示「按本模块的默认值」，此时读
+    ``BUGFIX_NET_TIMEOUT_SEC``。调用方显式给值时以显式值为准。
+    """
+    if default is None:
+        default = default_timeout_sec()
     raw = params.get("timeout_sec", params.get("timeout"))
     if raw is None:
         return default
@@ -379,7 +426,7 @@ def resolve_runner(
     ctx: CapabilityContext,
     params: dict[str, Any],
     *,
-    default_timeout: int = DEFAULT_TIMEOUT_SEC,
+    default_timeout: int | None = None,
 ) -> tuple[Any | None, str | None]:
     """拿到执行通道，返回 ``(runner, 错误说明)``。
 
@@ -399,6 +446,34 @@ def resolve_runner(
             "（target 必须由工作流定义声明，见设计 §1.6）",
         )
     return ShellRunner(target, default_timeout=default_timeout), None
+
+
+def infra_failure_kind(result: ExecResult) -> str | None:
+    """把「命令没跑成」细分成可运维的几类，返回 ``None`` 表示命令自己失败。
+
+    分类的意义在报错文案：``unreachable`` 要人去看网络/凭据，``not_found``
+    要人去看「这条命令该在哪台机器上跑」（target 配错了，或设备上没有这个
+    命令）。两者处置完全不同，混成一句「设备不可达」会把人带偏。
+
+    **故意不复用 ``looks_like_infra_failure`` 的结论**：那个函数是给「设备类
+    能力」用的，``switch.gdb`` 依赖它把 127 留在业务层判 ``GDB_MISSING``。
+    复现步骤面对的是设备 CLI 命令（`show interface brief`），127 只可能是
+    「命令没到这个机器上」，所以在复现场景里必须单独判。
+    """
+    if result.timed_out:
+        return None
+    if result.exit_code == 97:
+        return "unreachable"
+    if result.exit_code in (126, 127):
+        stderr = (result.stderr or "").lower()
+        if any(pattern in stderr for pattern in _NOT_FOUND_PATTERNS) or not stderr.strip():
+            return "not_found"
+        return None
+    if result.exit_code == 255:
+        stderr = (result.stderr or "").lower()
+        if any(pattern in stderr for pattern in _SSH_FAIL_PATTERNS) or not stderr.strip():
+            return "unreachable"
+    return None
 
 
 def looks_like_infra_failure(result: ExecResult) -> bool:
@@ -839,10 +914,11 @@ class NetCaptureCap(BaseCapability):
                 "INVALID_PARAMS",
                 f"duration_sec 必须是整数，实际为 {params.get('duration_sec')!r}",
             )
-        if duration <= 0 or duration > MAX_CAPTURE_SEC:
+        cap = max_capture_sec()
+        if duration <= 0 or duration > cap:
             return CapabilityResult.failure(
                 "INVALID_PARAMS",
-                f"duration_sec 必须在 1..{MAX_CAPTURE_SEC} 秒之间，实际为 {duration}",
+                f"duration_sec 必须在 1..{cap} 秒之间，实际为 {duration}",
             )
 
         try:
@@ -858,7 +934,22 @@ class NetCaptureCap(BaseCapability):
             return CapabilityResult.failure("NO_RUNNER", error or "缺少执行通道")
 
         device = str(params.get("device") or "")
-        pcap_path = str(params.get("pcap_path") or DEFAULT_CAPTURE_PATH)
+        explicit_path = str(params.get("pcap_path") or "").strip()
+        if explicit_path:
+            # 调用方给了绝对路径就照用，不强加家目录：有人可能故意要放到
+            # /data 或 U 盘上，平台不该替他决定。
+            pcap_path = explicit_path
+        else:
+            remote_dir_abs, dir_error = prepare_remote_dir(runner)
+            if dir_error:
+                return failure_result(
+                    dir_error,
+                    "CAPTURE_DIR_UNAVAILABLE",
+                    retryable=False,
+                    outputs={"device": device, "remote_dir": remote_dir_of()},
+                )
+            pcap_path = f"{remote_dir_abs}/{DEFAULT_CAPTURE_NAME}"
+
         filter_text = str(params.get("filter") or "").strip()
         template = str(params.get("capture_command") or DEFAULT_CAPTURE_TEMPLATE)
         command = _render_template(
@@ -938,6 +1029,9 @@ class NetCaptureCap(BaseCapability):
 
         outputs = {
             "pcap": pcap_ev.meta["rel_path"],
+            # 设备上那份原始文件的位置。留给人去看：证据已经读回来了，
+            # 但要复查（比如用 wireshark 打开）得知道它在设备哪儿。
+            "pcap_path": pcap_path,
             "bytes": pcap_ev.meta["bytes"],
             "packet_count": packet_count,
             "iface": iface,

@@ -32,6 +32,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from ..contracts import RunStatus
+from ..envfile import env_float, env_str, load_env_files, unknown_env_keys
 from ..db.store import InvalidTransition, StoreError
 from ..runtime import Runtime, RuntimeError_
 
@@ -118,22 +119,30 @@ def build_runtime(
     )
 
 
-def create_app_from_env() -> FastAPI:
-    """从环境变量构造 app，供 ``uvicorn --factory`` 使用。
+def create_app_from_env(*, env_root: str | Path | None = None) -> FastAPI:
+    """从 ``.env`` + 环境变量构造 app，供 ``uvicorn --factory`` 使用。
 
-    环境变量：``BUGFIX_DB`` / ``BUGFIX_DEFINITIONS`` / ``BUGFIX_ARTIFACTS`` /
-    ``BUGFIX_DEFAULT_DEF`` / ``BUGFIX_SCHEDULER_INTERVAL``。
+    参数全部走 :mod:`bugfix.envfile`，见那里的 ``PARAM_SPECS`` 目录。先加载
+    ``.env``（已存在的环境变量优先，命令行临时改值不用动文件），再取值。
     """
+    load_env_files(env_root)
+    _warn_unknown_env_keys("bugfix.api")
     runtime = build_runtime(
-        os.environ.get("BUGFIX_DB", "./bugfix.db"),
-        os.environ.get("BUGFIX_DEFINITIONS", "./definitions"),
-        os.environ.get("BUGFIX_ARTIFACTS", "./artifacts"),
-        default_definition=os.environ.get("BUGFIX_DEFAULT_DEF") or None,
+        env_str("BUGFIX_DB", "./bugfix.db"),
+        env_str("BUGFIX_DEFINITIONS", "./definitions"),
+        env_str("BUGFIX_ARTIFACTS", "./artifacts"),
+        default_definition=env_str("BUGFIX_DEFAULT_DEF") or None,
     )
-    interval = float(
-        os.environ.get("BUGFIX_SCHEDULER_INTERVAL", DEFAULT_SCHEDULER_INTERVAL)
-    )
-    return create_app(runtime, scheduler_interval=interval)
+    interval = env_float("BUGFIX_SCHEDULER_INTERVAL", DEFAULT_SCHEDULER_INTERVAL)
+    mcp_path = env_str("BUGFIX_MCP_PATH") or None
+    return create_app(runtime, scheduler_interval=interval, mcp_path=mcp_path)
+
+
+def _warn_unknown_env_keys(who: str) -> None:
+    """启动时提示拼错的 ``BUGFIX_*``：拼错的键没有代码读，配置静默不生效。"""
+    unknown = unknown_env_keys()
+    if unknown:
+        log.warning("%s: 这些 BUGFIX_* 变量没有对应的读取点，可能是拼错: %s", who, unknown)
 
 
 # --------------------------------------------------------------------------
