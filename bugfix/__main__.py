@@ -25,6 +25,36 @@ __all__ = ["build_parser", "main"]
 log = logging.getLogger("bugfix")
 
 
+#: 仓库根（``bugfix`` 包的上一级）。``python -m bugfix`` 可以在任意目录执行，
+#: 但定义/产物目录是相对路径 —— 默认值必须能指向仓库里那份，否则从别处启动
+#: 会「静默按空定义运行」，控制台 404 一片却不知原因。
+_PACKAGE_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _default_path(raw: str) -> str:
+    """相对路径的默认值：cwd 里没有就退回仓库根那份。
+
+    只对「默认值」生效 —— 用户显式传了 ``--definitions`` 就按他给的算，
+    不做猜测（猜错等于把配置指向别的目录）。
+    """
+    path = Path(raw).expanduser()
+    if path.is_absolute() or path.exists():
+        return raw
+    candidate = _PACKAGE_ROOT / path
+    return str(candidate) if candidate.exists() else raw
+
+
+def _default_data_path(raw: str) -> str:
+    """数据库/产物目录的相对路径**总是**落到仓库根。
+
+    与 ``_default_path`` 不同：这两类一开始常常不存在，「cwd 里没有就退回」这条
+    判据失效，结果是从 ``C:\\Users\\xxx`` 启动会在那里新建一个空库和空产物目录，
+    看着服务起来了、实际看不到任何历史 run。运行数据不该跟着 cwd 到处散。
+    """
+    path = Path(raw).expanduser()
+    return raw if path.is_absolute() else str(_PACKAGE_ROOT / path)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """构造命令行参数解析器（单测可复用，避免 main() 里解析真实 sys.argv）。"""
     p = argparse.ArgumentParser(
@@ -38,16 +68,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--port", type=int, default=env_int("BUGFIX_PORT", 8080), help="监听端口")
     p.add_argument(
-        "--db", default=env_str("BUGFIX_DB", "./bugfix.db"), help="SQLite 数据库路径"
+        "--db", default=_default_data_path(env_str("BUGFIX_DB", "./bugfix.db")), help="SQLite 数据库路径"
     )
     p.add_argument(
         "--definitions",
-        default=env_str("BUGFIX_DEFINITIONS", "./definitions"),
+        default=_default_path(env_str("BUGFIX_DEFINITIONS", "./definitions")),
         help="工作流定义（YAML）目录",
     )
     p.add_argument(
         "--artifacts",
-        default=env_str("BUGFIX_ARTIFACTS", "./artifacts"),
+        default=_default_data_path(env_str("BUGFIX_ARTIFACTS", "./artifacts")),
         help="产物根目录",
     )
     p.add_argument(

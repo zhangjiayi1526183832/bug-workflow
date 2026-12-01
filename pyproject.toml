@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bug-workflow"
+version = "1.0.0"
+description = "MCP 驱动的 Bug 修复工作流平台：状态机 + 门禁 + 设备锁 + 证据链"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Proprietary" }
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "pyyaml>=6.0",
+    "jinja2>=3.1",
+    "httpx>=0.27",
+    "mcp>=1.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "pytest-asyncio>=0.24"]
+
+[project.scripts]
+bugfix = "bugfix.__main__:main"
+
+[tool.setuptools]
+packages = [
+    "bugfix",
+    "bugfix.api",
+    "bugfix.capabilities",
+    "bugfix.db",
+    "bugfix.engine",
+    "bugfix.mcp",
+]
+
+[tool.setuptools.package-data]
+"bugfix.api" = ["static/*.html"]
+"bugfix.db" = ["schema.sql"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"

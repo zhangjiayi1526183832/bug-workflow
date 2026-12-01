@@ -74,12 +74,29 @@ intake → resolve_device → prepare_repo → ┌─ analyze ─┐ → plan_fi
 
 ```bash
 uv venv .venv --python 3.12
-uv pip install --python .venv/Scripts/python.exe fastapi uvicorn pyyaml jinja2 httpx mcp pytest pytest-asyncio
+uv pip install --python .venv/Scripts/python.exe -e ".[dev]"
 ```
 
-不用 `uv` 的话，普通 `python -m venv .venv && .venv/Scripts/pip install ...` 一样可以，依赖列表在 `pyproject.toml`[^1]。
+不用 `uv` 的话，`python -m venv .venv` 之后 `.venv/Scripts/pip install -e ".[dev]"` 一样。依赖与入口都写在 [pyproject.toml](pyproject.toml) 里。
 
-[^1]: 仓库目前没有 `pyproject.toml`，依赖就是上面这一行。真要装成包再加。
+`-e`（editable，可编辑安装）不能省。省了会得到这一串报错：
+
+```
+PS C:\\Users\\ezra.zhang> python -m bugfix
+C:\\...\\Python315\\python.exe: No module named bugfix
+```
+
+原因有两个，都会导致同一个报错：
+
+1. **没装包**。`bugfix` 不是标准库，`python -m bugfix` 得能 import 到它。要么 `pip install -e .`，要么 `cd` 到仓库根再执行（当前目录在 `sys.path` 里）。
+2. **`python` 不是 venv 里的那个**。上面那行 `Python315\python.exe` 是系统 Python，它不知道 `.venv` 里装了什么。要么用 `.venv/Scripts/python.exe`，要么先 `.venv\Scripts\activate`。
+
+装好之后两条命令等价，在**任意目录**都能跑：
+
+```bash
+.venv/Scripts/python.exe -m bugfix --help
+.venv/Scripts/bugfix.exe --help          # 同一个入口，装包时生成
+```
 
 ### 2. 装 skill
 
@@ -135,11 +152,19 @@ BUGFIX_DEVICE_PASSWORD=pica8
 # 只要 HTTP API + Web UI
 .venv/Scripts/python.exe -m bugfix
 
-# HTTP API + Web UI + MCP（MCP 挂在 /mcp，与你给的路径同端口）
+# HTTP API + Web UI + MCP（MCP 挂在 /mcp，与 API 同端口）
 .venv/Scripts/python.exe -m bugfix --mcp
 ```
 
 打开 <http://127.0.0.1:8080> 就是控制台，MCP 端点是 <http://127.0.0.1:8080/mcp>。
+
+起服务的位置不重要 —— 定义目录、库、产物目录的相对默认值都会**落到仓库根**，不会在 `C:\Users\xxx` 下新建一个空库：
+
+```
+INFO bugfix | 启动 bugfix: db=D:\\...\\bugfix.db definitions=D:\\...\\definitions ...
+```
+
+显式传 `--definitions` / `--db` 就按你给的算，不做猜测。
 
 ```bash
 # 跑测试
@@ -196,6 +221,93 @@ bugfix_submit_agent_result(task_id, claim_token, result)
 bugfix_get_run(run_id)                  → WAITING_FOR_REVIEW
 bugfix_list_artifacts(run_id)           → 报告、补丁、构建产物、拓扑快照
 ```
+
+### 完整走一遍：修 bug 20861，用 dut3 验证
+
+装上 MCP、把上一节的项目级提示词放进 `AGENTS.md` 之后，你只需要说这一句：
+
+> 用 bug-workflow 修一下 bug 20861，仓库 `/disk/winston.chen/zjy/code/arm/pica8`，用 dut3 验证。
+
+底下发生的事（也是 Agent 会做的事）：
+
+**第 1 步 · 补齐输入。** 从这句话里能拿到三个值，其余 Agent 会自己问或自己查：
+
+| 你说了 | 落到哪里 |
+|---|---|
+| bug 20861 | `bug_id="20861"` |
+| `/disk/winston.chen/zjy/code/arm/pica8` | `repo`、`base_ref="main"` |
+| 用 dut3 验证 | `device="dut3"` |
+
+还需要 `topology`（dut3 的管理地址从这张表里查）与 `model`（查编译参数用）。前者的值是 `examples/lab_topology.lab.yaml`，后者的值是 `S5860-48XMG-U` —— 都可以在 `AGENTS.md` 里一次性写死，省得每次说：
+
+```markdown
+本组的默认值：`topology` 用 `examples/lab_topology.lab.yaml`；设备型号查
+`picos-build-params` skill，用 `model` 字段传（如 dut3/dut4 是 `S5860-48XMG-U`）。
+```
+
+**第 2 步 · 建运行。**
+
+```json
+{
+  "bug_id": "20861",
+  "title": "MLAG design: packet loss",
+  "repo": "/disk/winston.chen/zjy/code/arm/pica8",
+  "base_ref": "main",
+  "device": "dut3",
+  "topology": "examples/lab_topology.lab.yaml",
+  "model": "S5860-48XMG-U",
+  "build_artifact_globs": ["build/*.bin"],
+  "deploy_method": "pull",
+  "deploy_dest": "/data/PicOS.bin",
+  "deploy_verify_cmd": "cli -c 'show version'"
+}
+```
+
+`build_command` 不用给 —— `build_params` 节点会查 skill 得到 `./build.sh s5860`。给了也可以，会跳过查表。
+
+**第 3 步 · 三个 Agent 节点。** 平台把任务挂出来，Agent 依次领走：
+
+```
+analyze    → {root_cause, confidence, needs_repro, suspected_files, ...}
+plan_fix   → {changes: [{file, intent, before, after}], risk, alternatives_rejected}
+apply_fix  → {applied, files_changed, committed: false}
+```
+
+每个节点的 `instructions` 和 `result_schema` 随 `claim` 一起下发，所以 Agent 不需要背格式。`analyze` 里如果把 `needs_repro` 置真，平台会先去跑复现、把观察结果交回来再分析一轮（最多 3 轮）。
+
+`apply_fix` 改的是 worktree 里的代码，**不 commit**。
+
+**第 4 步 · 平台自己往下跑。**
+
+```
+collect_diff → build_params → build → deploy → verify_fix → regression → report → summary → handoff
+```
+
+- `build` 在编译机上跑 `./build.sh s5860`。**全量约 3.5 小时**，会超过节点的 `timeout_sec`，见下文「已知限制」。
+- `deploy` 让设备自己从 `source_url` 拉包；要真刷机就把 `upgrade_cmd` 也给了（`sudo upgrade /data/PicOS.bin`），平台会等设备重启回来再回读版本。
+- `verify_fix` / `regression` 跑你给的测试命令，结果要能解析出 `=== N passed in Xs ===` 这样的汇总行。
+
+**第 5 步 · 拿结果。**
+
+```
+bugfix_get_run(run_id)          → status=WAITING_FOR_REVIEW
+bugfix_list_artifacts(run_id)   → 报告 / 补丁 / 构建产物 / 拓扑快照
+```
+
+`handoff` 节点的输出直接告诉你去哪儿提交：
+
+```
+workspace:     <repo>/.worktrees/bugfix-run_xxx
+branch:        bugfix-run_xxx
+base_commit:   191f32c84254c0c91c977b4852f4f0890f73caa3
+patch_sha256:  3218a711...
+```
+
+进去 `git diff` 看一眼、跑一下测试、自己决定怎么提交。平台不碰你的 git 历史。
+
+> 这一遍真跑过：run `run_bdc53b5655f145ce`，前 7 节点全 SUCCEEDED，`apply_fix` 真改了
+> `pica/sif/mlag/mlag_mgr.cc`，`collect_diff` 算出 `+7/-1`。卡在 `build`（平台缺陷，
+> 已修，见 `docs/ISSUES.md` 的 ISSUE-WORKTREE-SUBMODULE-1）。
 
 ## 给 Agent 的提示词，以及怎么看进度
 
