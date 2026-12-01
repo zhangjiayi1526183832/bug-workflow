@@ -306,9 +306,18 @@ patch_sha256:  3218a711...
 
 进去 `git diff` 看一眼、跑一下测试、自己决定怎么提交。平台不碰你的 git 历史。
 
-> 这一遍真跑过：run `run_bdc53b5655f145ce`，前 7 节点全 SUCCEEDED，`apply_fix` 真改了
-> `pica/sif/mlag/mlag_mgr.cc`，`collect_diff` 算出 `+7/-1`。卡在 `build`（平台缺陷，
-> 已修，见 `docs/ISSUES.md` 的 ISSUE-WORKTREE-SUBMODULE-1）。
+**第一次跑会慢在 `prepare_repo`。** 建 worktree 之后要把 `linux` 子模块克隆进来，
+约 2.8 GB、五六分钟；之后再跑同一仓库就快了。这是 `git worktree` 不共享子模块导致的，
+见 `docs/ISSUES.md` 的 ISSUE-WORKTREE-SUBMODULE-1。
+
+> 这一遍真跑过两次：
+>
+> - `run_bdc53b5655f145ce`（旧）：前 7 节点全 SUCCEEDED，`apply_fix` 真改了
+>   `pica/sif/mlag/mlag_mgr.cc`，`collect_diff` 算出 `+7/-1`；卡在 `build`（平台缺陷，已修）。
+> - `run_ef83f7e8a318449f`（上面这份输入）：`intake` → `resolve_device`（查到 dut3
+>   `10.28.167.23`、`arch=arm`、`S5860-48XMG-U`）→ `prepare_repo`（worktree
+>   `bugfix-run_ef83f7e8a318449f`、子模块 `linux` 初始化成功）全通过，停在
+>   `analyze` 等 Agent —— 输入校验通过、设备解析对、仓库能建，是这条链路目前能验证到的边界。
 
 ## 给 Agent 的提示词，以及怎么看进度
 
