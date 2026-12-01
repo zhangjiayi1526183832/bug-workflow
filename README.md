@@ -78,7 +78,11 @@ uv venv .venv --python 3.12
 uv pip install --python .venv/Scripts/python.exe -e ".[dev]"
 ```
 
-不用 `uv` 的话，`python -m venv .venv` 之后 `.venv/Scripts/pip install -e ".[dev]"` 一样。依赖与入口都写在 [pyproject.toml](pyproject.toml) 里。
+不用 `uv` 的话，`python -m venv .venv` 之后 `.venv/Scripts/pip install -e ".[dev]"` 一样。
+依赖与入口都写在 [pyproject.toml](pyproject.toml) 里。
+
+> `uv venv` 造的 venv **不带 pip**（本仓库的 `.venv` 就是），那种情况只能用 `uv pip install`；
+> 用 `python -m venv` 造的才有 `.venv/Scripts/pip.exe`。
 
 `-e`（editable，可编辑安装）不能省。省了会得到这一串报错：
 
@@ -92,12 +96,19 @@ C:\\...\\Python315\\python.exe: No module named bugfix
 1. **没装包**。`bugfix` 不是标准库，`python -m bugfix` 得能 import 到它。要么 `pip install -e .`，要么 `cd` 到仓库根再执行（当前目录在 `sys.path` 里）。
 2. **`python` 不是 venv 里的那个**。上面那行 `Python315\python.exe` 是系统 Python，它不知道 `.venv` 里装了什么。要么用 `.venv/Scripts/python.exe`，要么先 `.venv\Scripts\activate`。
 
-装好之后两条命令等价，在**任意目录**都能跑：
+装好之后这三种写法等价，在**任意目录**都能跑：
 
-```bash
+```powershell
+# PowerShell（Windows）
+.venv\Scripts\activate                   # 之后 python 就是 venv 里那个
+python -m bugfix --help
+
+# 不 activate，直接用全路径
 .venv/Scripts/python.exe -m bugfix --help
-.venv/Scripts/bugfix.exe --help          # 同一个入口，装包时生成
+.venv/Scripts/bugfix.exe --help            # 同一个入口，装包时生成
 ```
+
+`activate` 是最省事的：不激活的话，`python` 仍然是系统那个，还会报同一个错。
 
 ### 2. 装 skill
 
