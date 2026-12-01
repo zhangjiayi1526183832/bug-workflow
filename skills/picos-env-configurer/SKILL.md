@@ -152,13 +152,15 @@ python scripts/picos_ssh.py --host <IP> --user <user> --password <pwd> --config-
 
 ### 也可直接在代码中调用
 
+> 下面示例里的地址、账号、密码一律是占位符，换成你自己的。
+
 ```python
 import sys
 sys.path.insert(0, "scripts")
 from picos_ssh import push_config, run_show
 
 # 查看当前状态
-run_show("10.28.166.48", "admin", "admin123", "show interface brief")
+run_show("sw-dut1.example.internal", "admin", "<设备密码>", "show interface brief")
 
 # 下发配置
 commands = [
@@ -166,7 +168,7 @@ commands = [
     "set interface gigabit-ethernet xe-1/1/1 family ethernet-switching port-mode trunk",
     "set interface gigabit-ethernet xe-1/1/1 family ethernet-switching vlan members 100",
 ]
-push_config("10.28.166.48", "admin", "admin123", commands)
+push_config("sw-dut1.example.internal", "admin", "<设备密码>", commands)
 ```
 
 ### 多台设备并发下发
@@ -176,8 +178,8 @@ from picos_ssh import push_config
 import threading
 
 devices = [
-    {"host": "10.28.166.48", "user": "admin", "password": "admin123"},
-    {"host": "10.28.166.49", "user": "admin", "password": "admin123"},
+    {"host": "sw-dut1.example.internal", "user": "admin", "password": "<设备密码>"},
+    {"host": "sw-dut2.example.internal", "user": "admin", "password": "<设备密码>"},
 ]
 
 def deploy(dev, cmds):
@@ -212,10 +214,10 @@ from picos_ssh import collect_logs, run_tcpdump, run_vtysh
 
 ```python
 # 采集 10 秒日志
-collect_logs("10.28.166.48", "admin", "admin123", duration=10)
+collect_logs("sw-dut1.example.internal", "admin", "<设备密码>", duration=10)
 
 # 过滤关键字（如只看 ospf 相关）
-collect_logs("10.28.166.48", "admin", "admin123", duration=10, grep="ospf")
+collect_logs("sw-dut1.example.internal", "admin", "<设备密码>", duration=10, grep="ospf")
 ```
 
 命令行方式：
@@ -228,10 +230,10 @@ python scripts/picos_ssh.py --host <IP> --user <user> --password <pwd> --logs 10
 
 ```python
 # 在 any 接口抓 20 包
-run_tcpdump("10.28.166.48", "admin", "admin123", interface="any", count=20)
+run_tcpdump("sw-dut1.example.internal", "admin", "<设备密码>", interface="any", count=20)
 
 # 指定接口 + 过滤条件
-run_tcpdump("10.28.166.48", "admin", "admin123", interface="eth0", count=50, extra_filter="port 179")
+run_tcpdump("sw-dut1.example.internal", "admin", "<设备密码>", interface="eth0", count=50, extra_filter="port 179")
 ```
 
 命令行方式：
@@ -246,7 +248,7 @@ FRRouting（FRR）管理路由协议（OSPF、BGP、RIP 等），通过 vtysh �
 
 ```python
 # 查看路由状态
-run_vtysh("10.28.166.48", "admin", "admin123", [
+run_vtysh("sw-dut1.example.internal", "admin", "<设备密码>", [
     "show ip route",
     "show bgp summary",
     "show ospf neighbor",
@@ -254,10 +256,10 @@ run_vtysh("10.28.166.48", "admin", "admin123", [
 ])
 
 # 下发路由配置（通过 configure terminal 进入配置模式）
-run_vtysh("10.28.166.48", "admin", "admin123", [
+run_vtysh("sw-dut1.example.internal", "admin", "<设备密码>", [
     "configure terminal",
     "router ospf",
-    "network 192.168.1.0/24 area 0",
+    "network 198.51.100.0/24 area 0",
     "end",
     "write memory",   # 保存配置
 ])

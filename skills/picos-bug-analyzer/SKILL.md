@@ -1,7 +1,7 @@
 ---
 name: picos-bug-analyzer
 description: >
-  从内部 Bugzilla（http://10.10.50.11/bugs/）获取 Bug 信息，深度分析 bug 根因、
+  从内部 Bugzilla（`$BUGZILLA_BASE_URL`，默认 http://bugzilla.example.internal/bugs/）获取 Bug 信息，深度分析 bug 根因、
   定位可疑代码区域、提出修复假设，生成结构化的 bug 分析报告并上传飞书云文档。
   当用户提到"分析 bug"、"bug 分析"、给出 Bug ID（如 #22012、bug 22012）、
   或贴出 Bugzilla URL（show_bug.cgi?id=XXXXX）时应触发此 skill。
@@ -26,7 +26,7 @@ description: >
 
 ## 认证信息
 
-- **Bugzilla 地址**: http://10.10.50.11/bugs/
+- **Bugzilla 地址**: 从环境变量 `BUGZILLA_BASE_URL` 读（默认 `http://bugzilla.example.internal/bugs/`）
 - **用户名**: 留空，从环境变量 `BUGZILLA_USER` 读
 - **密码**: 留空，从环境变量 `BUGZILLA_PASS` 读
 
@@ -130,7 +130,7 @@ python <skill-path>/scripts/parse_bugzilla.py --bug-id <BUG_ID> --output-json
 | 字段 | 值 |
 |------|-----|
 | Bug ID | #<ID> |
-| URL | http://10.10.50.11/bugs/show_bug.cgi?id=<ID> |
+| URL | `$BUGZILLA_BASE_URL`/show_bug.cgi?id=<ID> |
 | 产品 / 分类 | <Product> / <Classification> |
 | 组件 | <Component> |
 | 版本 | <Version> / <Milestone> |

@@ -87,8 +87,8 @@ uv pip install --python .venv/Scripts/python.exe -e ".[dev]"
 `-e`（editable，可编辑安装）不能省。省了会得到这一串报错：
 
 ```
-PS C:\\Users\\ezra.zhang> python -m bugfix
-C:\\...\\Python315\\python.exe: No module named bugfix
+PS C:\Users\you> python -m bugfix
+C:\...\Python315\python.exe: No module named bugfix
 ```
 
 原因有两个，都会导致同一个报错：
@@ -148,15 +148,26 @@ cp .env.example .env
 **最少要改的是这几项**（编译机与设备的地址/账号）：
 
 ```bash
-BUGFIX_BUILD_HOST=10.10.50.16
-BUGFIX_BUILD_USER=winston.chen
-BUGFIX_BUILD_WORKDIR=/disk/winston.chen/zjy/code/x86h/pica8
-BUGFIX_DEVICE_HOST=10.28.167.22
+# 填你自己的机器，下面这些是占位符
+BUGFIX_BUILD_HOST=build-host.example.internal
+BUGFIX_BUILD_USER=builder
+BUGFIX_BUILD_WORKDIR=/home/builder/repos/your-repo
+BUGFIX_DEVICE_HOST=192.0.2.10
 BUGFIX_DEVICE_USER=admin
-BUGFIX_DEVICE_PASSWORD=pica8
+BUGFIX_DEVICE_PASSWORD=
 ```
 
-地址也可以在 `definitions/bug_fix.yaml` 的 `targets` 里改（那里已经写了本实验室的实际值），或用 `definitions/targets.local.yaml` 覆盖（这个文件 gitignore，适合放个人凭据）。三者优先级：`targets.local.yaml` / `$BUGFIX_TARGETS_OVERLAY` > `.env` > 定义里的值。
+`definitions/bug_fix.yaml` 里的 `targets` **只有占位符**，真实地址不要写进仓库。两种放法：
+
+```bash
+cp definitions/targets.local.example.yaml definitions/targets.local.yaml   # 写地址/账号/密码
+$EDITOR definitions/targets.local.yaml
+```
+
+或者用 `.env` 的 `BUGFIX_BUILD_*` / `BUGFIX_DEVICE_*`。优先级：`targets.local.yaml` / `$BUGFIX_TARGETS_OVERLAY` > `.env` > 定义里的占位符。
+
+> 这两个文件都在 `.gitignore` 里。`git status` 看不到它们，`git add -A` 也不会带上——
+> 这不是疏漏，是**故意的**：仓库要能被别人 clone 走，凭据一进去就得删库重建。
 
 ### 4. 起服务
 
@@ -238,7 +249,7 @@ bugfix_list_artifacts(run_id)           → 报告、补丁、构建产物、拓
 
 装上 MCP、把上一节的项目级提示词放进 `AGENTS.md` 之后，你只需要说这一句：
 
-> 用 bug-workflow 修一下 bug 20861，仓库 `/disk/winston.chen/zjy/code/arm/pica8`，用 dut3 验证。
+> 用 bug-workflow 修一下 bug 20861，仓库 `/home/builder/repos/your-repo`，用 dut3 验证。
 
 底下发生的事（也是 Agent 会做的事）：
 
@@ -247,14 +258,14 @@ bugfix_list_artifacts(run_id)           → 报告、补丁、构建产物、拓
 | 你说了 | 落到哪里 |
 |---|---|
 | bug 20861 | `bug_id="20861"` |
-| `/disk/winston.chen/zjy/code/arm/pica8` | `repo`、`base_ref="main"` |
+| `/home/builder/repos/your-repo` | `repo`、`base_ref="main"` |
 | 用 dut3 验证 | `device="dut3"` |
 
-还需要 `topology`（dut3 的管理地址从这张表里查）与 `model`（查编译参数用）。前者的值是 `examples/lab_topology.lab.yaml`，后者的值是 `S5860-48XMG-U` —— 都可以在 `AGENTS.md` 里一次性写死，省得每次说：
+还需要 `topology`（dut3 的管理地址从这张表里查）与 `model`（查编译参数用）。前者的值是你自己那份拓扑文件的路径：仓库里的 `examples/lab_topology.example.yaml` 只是教数据结构的脱敏示例，**真实拓扑放仓库外**（`.gitignore` 里有 `examples/*.lab.yaml`，但更稳妥的是干脆别放进仓库目录）。后者是设备型号，交给 `picos-build-params` skill 查：
 
 ```markdown
-本组的默认值：`topology` 用 `examples/lab_topology.lab.yaml`；设备型号查
-`picos-build-params` skill，用 `model` 字段传（如 dut3/dut4 是 `S5860-48XMG-U`）。
+本组的默认值：`topology` 用仓库外的 `/path/to/your/topology.yaml`；设备型号用
+`model` 字段传（如 dut3 是 `S5860-48XMG-U`），平台会自己去 skill 查编译参数。
 ```
 
 **第 2 步 · 建运行。**
@@ -263,10 +274,10 @@ bugfix_list_artifacts(run_id)           → 报告、补丁、构建产物、拓
 {
   "bug_id": "20861",
   "title": "MLAG design: packet loss",
-  "repo": "/disk/winston.chen/zjy/code/arm/pica8",
+  "repo": "/home/builder/repos/your-repo",
   "base_ref": "main",
   "device": "dut3",
-  "topology": "examples/lab_topology.lab.yaml",
+  "topology": "/path/to/your/topology.yaml",
   "model": "S5860-48XMG-U",
   "build_artifact_globs": ["build/*.bin"],
   "deploy_method": "pull",
@@ -326,7 +337,7 @@ patch_sha256:  3218a711...
 > - `run_bdc53b5655f145ce`（旧）：前 7 节点全 SUCCEEDED，`apply_fix` 真改了
 >   `pica/sif/mlag/mlag_mgr.cc`，`collect_diff` 算出 `+7/-1`；卡在 `build`（平台缺陷，已修）。
 > - `run_ef83f7e8a318449f`（上面这份输入）：`intake` → `resolve_device`（查到 dut3
->   `10.28.167.23`、`arch=arm`、`S5860-48XMG-U`）→ `prepare_repo`（worktree
+>   `192.0.2.23`、`arch=arm`、`S5860-48XMG-U`）→ `prepare_repo`（worktree
 >   `bugfix-run_ef83f7e8a318449f`、子模块 `linux` 初始化成功）全通过，停在
 >   `analyze` 等 Agent —— 输入校验通过、设备解析对、仓库能建，是这条链路目前能验证到的边界。
 
@@ -384,7 +395,7 @@ DSH 用户放项目根的 `AGENTS.md`；Codex 用户放 `<repo>/AGENTS.md` 或 `
 
 装好之后，日常只需要说一句：
 
-> 用 bug-workflow 修一下 bug 20861，仓库 `/disk/winston.chen/zjy/code/arm/pica8`，用 dut3 验证。
+> 用 bug-workflow 修一下 bug 20861，仓库 `/home/builder/repos/your-repo`，用 dut3 验证。
 
 Agent 会自己走完建运行 → 领任务 → 改代码 → 等平台编译部署 → 交结果。它不需要你教流程，流程在平台上。
 
@@ -475,23 +486,23 @@ bugfix_list_runs()                     # 忘了 run_id 时先列出来
 | `description` | | 缺陷正文 | |
 | `component` | | Bugzilla Component，影响分析路由 | `"MLAG"` |
 | `version` | | 发现版本 | `"main"` |
-| `repo` | | 代码仓库路径（编译机上的绝对路径） | `"/disk/winston.chen/zjy/code/arm/pica8"` |
+| `repo` | | 代码仓库路径（编译机上的绝对路径） | `"/home/builder/repos/your-repo"` |
 | `base_ref` | | 从哪个 ref 建 worktree | `"main"` |
 | `device` | | 要验证哪台设备，**必须与拓扑里 `devices[].name` 完全一致** | `"dut3"` |
-| `topology` | | 拓扑文件路径（YAML/JSON） | `"examples/lab_topology.lab.yaml"` |
+| `topology` | | 拓扑文件路径（YAML/JSON），**真实拓扑别放进仓库** | `"examples/lab_topology.example.yaml"` |
 | `model` | | 设备型号，查构建参数用 | `"S5860-48XMG-U"` |
 | `platform` | | 直接给 `build.sh` 平台名（与 `model` 二选一，`platform` 优先） | `"s5860"` |
 | `build_command` | | 编译命令。给了就不查 skill | `"./build.sh s5860"` |
 | `build_artifact_globs` | | 产物 glob | `["build/*.bin"]` |
 | `deploy_method` | | `pull`（默认）/ `tftp` / `scp` / `usb` / `local` / `manual` | `"pull"` |
-| `source_url` | | `pull` 时设备下载的地址 | `"http://10.10.50.16/vic/PicOS.bin"` |
+| `source_url` | | `pull` 时设备下载的地址 | `"http://build-host.example.internal/vic/PicOS.bin"` |
 | `deploy_dest` | | 落点（除 tftp 外必填），含义随 method 变 | `"/data/PicOS.bin"` |
 | `upgrade_cmd` | | 给了才真刷机 | `"sudo upgrade /data/PicOS.bin"` |
 | `deploy_verify_cmd` | | 回读版本的命令 | `"cli -c 'show version'"` |
 | `expect_version` | | 期望版本，按 `Software Version :` 后的值**按段比较** | `"9.8.7-bugfix-run_xxx-EC1/191f32c842"` |
 | `verify_suite` | | 验证命令，**必须是能直接执行的命令** | `"pytest tests/ -q"` |
 | `regression_suite` | | 回归命令，同上（写 `smoke` 会报 `MISSING_SUITE`） | `"pytest tests/ -q"` |
-| `device_host` | | 手填设备 IP，不用 `topology` 时给 | `"10.28.167.23"` |
+| `device_host` | | 手填设备 IP，不用 `topology` 时给 | `"192.0.2.23"` |
 | `platform_cache` | | `auto`（默认）/ `always` / `never`，换平台时清 `build/` 缓存 | `"always"` |
 | `extra` | | 透传给能力的附加字段 | |
 

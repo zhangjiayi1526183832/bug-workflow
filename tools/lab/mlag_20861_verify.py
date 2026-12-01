@@ -25,9 +25,9 @@
     BUGFIX_LAB_LAG_MEMBERS=te-1/1/2,te-1/1/3
     BUGFIX_LAB_OUT=artifacts/lab-20861
 
-    # 可选，默认 A=192.168.100.1 / B=192.168.100.2 互指
-    BUGFIX_LAB_DUT_A_VLAN_IP=192.168.100.1
-    BUGFIX_LAB_DUT_B_VLAN_IP=192.168.100.2
+    # 可选，默认 A=198.51.100.1 / B=198.51.100.2 互指
+    BUGFIX_LAB_DUT_A_VLAN_IP=198.51.100.1
+    BUGFIX_LAB_DUT_B_VLAN_IP=198.51.100.2
 
 命令语法取自设备上的 YANG 模型
 （pica/etc/common/data-models/mlag.yang）并逐条在 dut3/dut4 上试过被接受。
@@ -78,7 +78,7 @@ BASE_VLAN = 200
 #: 而且这个地址必须与 peer-ip 同网段。
 PEER_VLAN = 4000
 #: 两侧 peer-vlan 的地址（专用互连网段，不占管理网）。
-_DEFAULT_VLAN_IP = {"A": "192.168.100.1", "B": "192.168.100.2"}
+_DEFAULT_VLAN_IP = {"A": "198.51.100.1", "B": "198.51.100.2"}
 
 
 def _env(name: str, default: str = "") -> str:
@@ -202,7 +202,7 @@ def cmd_baseline(devs: list[Device]) -> int:
 
 
 def _vlan_ip(dev: Device) -> str:
-    """本侧 peer-vlan 的地址。默认 A=192.168.100.1、B=192.168.100.2。"""
+    """本侧 peer-vlan 的地址。默认 A=198.51.100.1、B=198.51.100.2。"""
     return _env(
         f"BUGFIX_LAB_DUT_{dev.role}_VLAN_IP", _DEFAULT_VLAN_IP[dev.role]
     )

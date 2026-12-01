@@ -64,3 +64,9 @@ _probe*/
 _probe_*.sh
 _mut_*.py
 _ins_*.py
+
+# 修复总结报告（含客户名/内网设备/会话细节，只在本地留存，不进仓库）
+bug-reports/
+
+# 本实验室的真实拓扑（含内网管理地址与 console server）
+examples/*.lab.yaml

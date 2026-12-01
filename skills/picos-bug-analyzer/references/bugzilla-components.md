@@ -1,6 +1,6 @@
 # Bugzilla Component 列表（PICOS 产品）
 
-以下是从 `http://10.10.50.11/bugs/enter_bug.cgi?product=PICOS` 抓取的
+以下是从 `$BUGZILLA_BASE_URL`/enter_bug.cgi?product=PICOS 抓取的
 完整 Bugzilla Component 列表，供代码结构档案生成时参考。
 
 ## 组件分类

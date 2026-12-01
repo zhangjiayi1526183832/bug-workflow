@@ -33,32 +33,29 @@ agent_defaults:
 
 targets:
   # 编译机：prepare_repo / collect_diff / build 都在这台机器上跑。
-  # 地址照实写——本仓库只在内网用，同一个组用同一套设备，隐藏地址只会让人
-  # 配置时多错一次。要换机器改这里，或用 targets.local.yaml 覆盖（gitignore）。
+  # 这里是**占位符**，真实地址必须放 definitions/targets.local.yaml（gitignore）
+  # 或 .env 的 BUGFIX_BUILD_* —— 仓库要能公开，凭据/内网地址不能进版本库。
+  # 想临时照抄：cp definitions/targets.local.example.yaml definitions/targets.local.yaml
   code_linux:
     kind: ssh
-    host: 10.10.50.16
-    user: winston.chen
-    workdir: /disk/winston.chen/zjy/code/x86h/pica8
+    host: build-host.example.internal
+    user: builder
+    workdir: /home/builder/repos/your-repo
   # PicOS 实验室设备。login_shell 必须显式关掉，否则命令会被
   # /etc/profile.d/picos.sh 吞掉还返回 0（ISSUE-EXEC-LOGIN-1）。
+  # 同样只放占位符：真实 IP/账号/密码写进 targets.local.yaml 或 .env。
   device_picos:
     kind: ssh
-    host: 10.28.167.22
+    host: 192.0.2.10
     user: admin
     extra:
       # "plain" → bash -c（不读 /etc/profile）；账号 shell 本身是 pica_sh 时用 "none"。
       login_shell: plain
       # 兜底凭据：没配 device_credentials 时用它。
-      password: pica8
-      # 按设备名区分的凭据表（6 台同型号、账号一样、密码不一样）。
-      device_credentials:
-        dut1: {password: pica8}
-        dut2: {password: pica8}
-        dut3: {password: admin123}
-        dut4: {password: admin123}
-        dut5: {password: pica8}
-        dut6: {password: admin123}
+      password: ""
+      # 按设备名区分的凭据表（同型号机器账号一样、密码可能不一样）。
+      # 这里留空：缺这张表时引擎用上面的兜底密码，不会去猜。
+      device_credentials: {}
   # 控制端本地（交换机操作从本机发起，本机能连实验室 PICOS）
   control_local:
     kind: local
@@ -335,9 +332,8 @@ nodes:
       # 「这次连哪台」。不写的话永远连 target 里那个 host——报告写着在 dut3
       # 上验证过、实际连的是 dut2，是最糟的情形。
       verify_host: "{{ nodes.resolve_device.output.mgmt_ip }}"
-      # 光换地址不够：6 台机器账号一样、密码不一样（实测 dut1/dut2/dut5 是
-      # pica8，dut3/dut4/dut6 是 admin123）。只换 host 会拿 A 机的密码去连 B 机，
-      # 报出来却只是一个 Permission denied。这条参数让引擎按设备名去
+      # 光换地址不够：同型号的机器账号一样、密码**可能**不一样。只换 host
+      # 会拿 A 机的密码去连 B 机，报出来却只是一个 Permission denied。这条参数让引擎按设备名去
       # target.extra.device_credentials 里取对应的那份凭据（见 ISSUE-VERIFY-CRED-1）。
       # 凭据表写在 targets.local.yaml（已 gitignore），不进仓库、不进拓扑库。
       verify_device: "{{ inputs.device }}"

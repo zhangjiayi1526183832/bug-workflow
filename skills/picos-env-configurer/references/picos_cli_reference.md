@@ -214,7 +214,7 @@ sudo tcpdump -c <count> -i <interface> -n
 # 常用示例
 sudo tcpdump -c 20 -i any -n                          # 抓任意接口 20 包
 sudo tcpdump -c 50 -i eth0 -n port 179                # 抓 BGP 包
-sudo tcpdump -c 50 -i any -n host 10.1.1.2            # 抓指定主机
+sudo tcpdump -c 50 -i any -n host 198.51.100.2        # 抓指定主机
 sudo tcpdump -c 20 -i any -n -w /tmp/cap.pcap         # 保存为 pcap 文件
 ```
 

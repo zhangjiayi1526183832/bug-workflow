@@ -23,7 +23,7 @@ import re
 # 账号密码不写进仓库：从环境变量读（见 SKILL.md「认证信息」）。
 DEFAULT_USER = ""
 DEFAULT_PASS = ""
-DEFAULT_BASE_URL = "http://10.10.50.11/bugs/"
+DEFAULT_BASE_URL = os.environ.get("BUGZILLA_BASE_URL", "http://bugzilla.example.internal/bugs/")
 
 
 def create_opener():
@@ -78,7 +78,7 @@ def login(opener, bug_url: str, user: str, password: str) -> bool:
     if action.startswith("http"):
         pass
     elif action.startswith("/"):
-        action = "http://10.10.50.11" + action
+        action = DEFAULT_BASE_URL.rstrip("/").rsplit("/", 1)[0] + action
     else:
         action = DEFAULT_BASE_URL.rstrip("/") + "/" + action
 
@@ -86,7 +86,7 @@ def login(opener, bug_url: str, user: str, password: str) -> bool:
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
         "Content-Type": "application/x-www-form-urlencoded",
         "Referer": bug_url,
-        "Origin": "http://10.10.50.11",
+        "Origin": DEFAULT_BASE_URL.rstrip("/").rsplit("/", 1)[0],
     })
 
     try:

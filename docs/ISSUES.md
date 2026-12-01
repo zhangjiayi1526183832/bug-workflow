@@ -3084,12 +3084,12 @@ admin@192.0.2.23: Permission denied (publickey,password).
 |---|---|---|---|
 | dut1 | 192.0.2.21 | `pica8` | armv7l |
 | dut2 | 192.0.2.22 | `pica8` | armv7l |
-| dut3 | 192.0.2.23 | `admin123` | armv7l |
-| dut4 | 192.0.2.24 | `admin123` | armv7l |
-| dut5 | 192.0.2.25 | `pica8` | armv7l |
-| dut6 | 192.0.2.26 | `admin123` | armv7l |
+| dut3 | 192.0.2.23 | `<设备密码>` | armv7l |
+| dut4 | 192.0.2.24 | `<设备密码>` | armv7l |
+| dut5 | 192.0.2.25 | `<设备密码>` | armv7l |
+| dut6 | 192.0.2.26 | `<设备密码>` | armv7l |
 
-于是 `device_picos.extra.password = pica8` 只能连 dut1/dut2/dut5，dut3/dut4/dut6 一律 `Permission denied`。
+于是 `device_picos.extra.password = <A 组密码>` 只能连 dut1/dut2/dut5，dut3/dut4/dut6 一律 `Permission denied`。
 
 ### 为什么这是缺陷，不是配置没写对
 
@@ -3150,7 +3150,7 @@ verify_device: "{{ inputs.device }}"
 
 ### 真机验证（2026-11-28 14:16）
 
-同一份 `_probe_run.py`、`device: dut3`（密码 `admin123`，与 `device_picos.extra.password = pica8` 不同）：
+同一份 `_probe_run.py`、`device: dut3`（密码与 `device_picos.extra.password` 不同）：
 
 ```
 deploy SUCCEEDED  deployed_version=Software Version : 9.8.7-fixbug-18897-EC1/bdc7bfe9b1
@@ -3305,7 +3305,7 @@ sleep 1800
 - `targets_overlay_from_env()` 把 `BUGFIX_BUILD_*` / `BUGFIX_DEVICE_*` 拼成与
   `targets.local.yaml` 同形状的覆盖结构；**只输出配了值的字段**（空字符串不当成
   「覆盖成空」，否则会清掉 `host`）。`BUGFIX_DEVICE_CREDENTIALS` 支持
-  `dut3=admin123` 与 `dut3=admin:admin123` 两种写法。
+  `dut3=<密码>` 与 `dut3=admin:<密码>` 两种写法。
 - `runtime._load_targets_overlay` 现在是三源合并，后者覆盖前者：
   `.env` → `definitions/targets.local.yaml` → `$BUGFIX_TARGETS_OVERLAY`。
 - `tools/gen_env_docs.py` 从 `PARAM_SPECS` 同时生成 `.env.example` 与 `docs/CONFIG.md`，
@@ -4828,8 +4828,8 @@ BUGFIX_LAB_RUN_TAG=restored             → 1  ae1  FULL   UP    UP    Yes
 用户按 README 起服务，直接报：
 
 ```
-PS C:\Users\ezra.zhang> python -m bugfix
-C:\Users\ezra.zhang\AppData\Local\Programs\Python\Python315\python.exe:
+PS C:\Users\you> python -m bugfix
+C:\Users\you\AppData\Local\Programs\Python\Python315\python.exe:
 No module named bugfix
 ```
 
@@ -4959,6 +4959,99 @@ MCP 视图回落到空串、改定义不用重跑就生效）、
 
 **变异验证**：`loader` 不解析 `title` → 7 红；`get_run` 不返回 `definition_nodes` → 1 红；
 `/api/runs` 退回原始行 → 3 红。
+
+## ISSUE-CRED-IN-REPO-1（已修）：真实构建机地址、设备地址与密码被推到了 GitHub
+
+### 现象
+
+用户在一次推送后直接指出：
+
+> 1 产出的 bug-reports，产出的修复总结报告不需要上传到 github
+> 2 BUGFIX_BUILD_HOST=<构建机地址> ... BUGFIX_DEVICE_PASSWORD=<设备密码>
+> 前面三个参数是别人使用时需要填自己的相关参数。你怎么给我全部传输到 github 了。
+> 到时候别人用我的资源怎么办
+
+`git grep` 统计（跟踪文件里）：设备密码字面量 22 处、人员账号 9 处、
+真实管理地址段多处、编译机目录 8 处。首个明文提交是 `1999bdf`，
+另有 `845d58c`、`79cf23d` 两个提交把它扩散到 README。
+
+### 根因：不是漏配 gitignore，是一条写错在文档里的策略
+
+`.env` 与 `definitions/targets.local.yaml` 一直在 `.gitignore` 里，也确实没被
+跟踪过。真正的泄漏源是**被刻意写进跟踪文件的真实值**，依据是两处白纸黑字的旧决定：
+
+1. `tools/check_no_internal_ids.py` 的 docstring 原文：「本仓库只在内网使用，
+   **机器地址与拓扑按实际写进仓库是刻意的**（同一个组用同一套设备，隐藏地址
+   只会让人配置时多错一次）。内网 IPv4 因此不在拦截范围。」
+2. `examples/lab_topology.lab.yaml` 的头注释：「这个是本组实际在用的拓扑，
+   地址是真的」。附带 `skills/` 里 9 处真实设备地址 + 密码的示例代码。
+
+这两条策略在「仓库只在内网、只有本组人看」时还算成立；一旦仓库要给组外
+clone 就立刻变成事故。而且守卫按设计**不拦内网 IPv4**，所以它一路绿灯通过了
+每一个提交——守卫没报错不是它失效，是它被要求不拦。
+
+### 修法
+
+- **通用规则加 RFC1918**：`_GENERIC_PATTERNS` 增加「内网 IPv4（RFC1918）」，
+  覆盖 `10/8`、`192.168/16`、`172.16/12`；`192.0.2.0/24`、`198.51.100.0/24`、
+  `203.0.113.0/24`（RFC5737 文档地址）与 `*.example.internal` 不拦。
+- **拆两档密码规则**：源码里 `password = value.partition(":")[2]` 是代码，
+  配置里 `password: "<真密码>"` 是凭据。带引号的字面量对所有文件生效；
+  不带引号的只对非源码后缀生效（`SOURCE_SUFFIXES = {".py",".js",".ts",".sh",".ps1",".bat"}`）。
+  `"<设备密码>"` / `"${X}"` / `"***"` / `"change-me"` / `""` 是占位符，不拦。
+- **全部跟踪文件脱敏**：`definitions/bug_fix.yaml`（`code_linux`/`device_picos`
+  改占位符）、`README.md`（`.env` 示例、`repo` 路径、`source_url`、`device_host`、
+  拓扑路径）、`docs/ISSUES.md`（设备表密码、历史命令）、`bugfix/engine/engine.py`
+  与 `tests/unit/test_target_injection.py`（注释里的实测密码）、
+  `skills/picos-env-configurer/SKILL.md`（9 处地址 + 8 处密码）、
+  `skills/picos-bug-analyzer/*`（Bugzilla 地址改 `$BUGZILLA_BASE_URL`，
+  `fetch_bug.py` 的 `DEFAULT_BASE_URL` 也从环境变量读）、
+  `skills/picos-bug-summary/SKILL.md` 与 `picos_cli_reference.md`（示例网段改 RFC5737）、
+  `tools/lab/mlag_20861_verify.py`（VLAN 示例地址）。
+- **真实拓扑移出仓库**：`examples/lab_topology.lab.yaml`（含 6 台设备的管理地址与
+  console server）删库内副本，移到仓库外的 `D:/dsh-workspace/topo/`。
+  `.gitignore` 加 `examples/*.lab.yaml` 兜底。
+- **修复报告不进仓库**：`bug-reports/` 加进 `.gitignore`，`bug-reports/bug-20861-fix-summary.md`
+  `git rm --cached`。
+- **站点规则改回「地址也拦」**：`.githooks/internal_ids.local` 原先的注释写着
+  「地址/主机名/人员账号/目录路径都不隐藏」，已改写并恢复全部规则。
+
+### 用例 `tests/unit/test_guard_patterns.py`（25 例）
+
+直接用 `importlib` 载入守卫模块，对着 `_GENERIC_PATTERNS` 编译后的正则断言：
+6 个私网地址必拦、7 个文档地址/公网地址/版本号必放行、4 种带引号密码必拦、
+5 种占位符必放行、源码赋值不误报、守卫跳过自身、非源码规则只对非源码生效。
+
+三处变异全部精准触发（恢复后 933 passed）：
+
+| 变异 | 结果 |
+|---|---|
+| RFC1918 规则换成 `(?!x)x` | 6 红（6 个私网地址用例） |
+| 带引号密码规则换成 `(?!x)x` | 4 红 |
+| RFC1918 去掉 `172.16/12` 段 | 2 红 |
+
+第一次写用例时 `scp_password: "<值>"` 没被拦住——`\b` 在 `scp_password`
+里匹配的是 `password` 前面那个 `_` 与 `p` 之间的位置，`_` 是非词字符，
+所以 `\bpassword` 能命中；但加了 `(?:...)*` 前缀后语义变了。改成
+`(?<![A-Za-z0-9])(?:[A-Za-z0-9_]*password|...)` 才对。
+
+### 写这条 ISSUE 时又踩了一次
+
+第一版这条记录里直接引用了那串构建机地址与设备密码的原值，
+被守卫当场拦住（6 处）。和 `.githooks/internal_ids.local` 必须在仓库外是同一个
+道理：**描述泄漏的文档本身也是泄漏源**。改成 `<构建机地址>` / `<设备密码>` 之后才通过。
+
+顺带把守卫自己的用例文件 `tests/unit/test_guard_patterns.py` 加进了跳过名单——
+它要断言「带引号的密码会被抓」，就必须在源码里写出样本，否则守卫永远拦自己，
+最后只能把规则删掉。
+
+### 仍未覆盖
+
+- **Git 历史里的明文还在**。强推不删对象（旧提交仍可按完整 SHA 读取），
+  要彻底清除只能删库重建。是否重建由项目所有者决定。
+- 守卫只扫**已跟踪**文件；未跟踪草稿（`_probe*.py` 之类）靠 `.gitignore` 挡，
+  挡不住「先写草稿再 `git add -f`」。这一次的 `checks/probe_models.py` 就是
+  这么进来的（已删）。
 
 ## 仍未处理（记录在案，未纳入本轮）
 

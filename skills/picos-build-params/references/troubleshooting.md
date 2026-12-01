@@ -119,7 +119,7 @@ docker rm -f <name>       # 或批量：docker ps -aq --filter "name=$USER-" | x
 
 ```
 OCI runtime exec failed: exec failed: unable to start container process:
-chdir to cwd ("/disk/.../code/x86h/pica8") set in config.json failed:
+chdir to cwd ("/home/builder/repos/your-repo") set in config.json failed:
 no such file or directory: unknown
 ```
 

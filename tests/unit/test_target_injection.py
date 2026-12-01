@@ -333,8 +333,7 @@ def test_blank_verify_host_falls_back_to_target_host(
 
 # --- verify_device：按机器取凭据（ISSUE-VERIFY-CRED-1） ---------------------
 #
-# 实验室 6 台同型号机器的账号一样、密码不一样（实测 dut1/dut2/dut5 是 pica8，
-# dut3/dut4/dut6 是 admin123）。只换 host 会拿 A 机的密码去连 B 机，最终报出来
+# 同型号机器的账号一样、密码可能不一样。只换 host 会拿 A 机的密码去连 B 机，报出来
 # 只是一个 Permission denied —— 看起来像「网络问题」或「部署失败」，很难想到
 # 是凭据串了。所以 verify_host 之外还要有 verify_device，按设备名挑凭据。
 

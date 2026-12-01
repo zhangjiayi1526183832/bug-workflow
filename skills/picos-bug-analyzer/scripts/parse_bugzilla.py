@@ -11,6 +11,7 @@
 """
 
 import sys
+import os
 import re
 import json
 import argparse
@@ -240,7 +241,7 @@ def generate_markdown(data: dict, bug_id: int, base_url: str) -> str:
 def main():
     p = argparse.ArgumentParser(description="Parse Bugzilla HTML")
     p.add_argument("--bug-id", type=int, required=True)
-    p.add_argument("--base-url", default="http://10.10.50.11/bugs/")
+    p.add_argument("--base-url", default=os.environ.get("BUGZILLA_BASE_URL", "http://bugzilla.example.internal/bugs/"))
     p.add_argument("--output-json", action="store_true", help="Output JSON (for AI analysis)")
     p.add_argument("--output-md", action="store_true", default=True, help="Output Markdown")
     args = p.parse_args()

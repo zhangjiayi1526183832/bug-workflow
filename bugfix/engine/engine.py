@@ -652,10 +652,8 @@ class Engine:
 
             # verify_device：按「这次连哪台」挑这份凭据（ISSUE-VERIFY-CRED-1）。
             #
-            # 光换 host 是不够的：实验室 6 台同型号机器的账号一样、密码不一样
-            # （实测 dut1/dut2/dut5 是 pica8，dut3/dut4/dut6 是 admin123）。
-            # 只换 host 会拿 A 机的密码去连 B 机，报 Permission denied——而调用方
-            # 看到的是「deploy 失败」，很难想到是凭据串了。
+            # 只换 host 不够：同型号机器账号一样、密码可能不同，会拿 A 机密码连 B 机，
+            # 报 Permission denied——而调用方看到的是「deploy 失败」，很难想到是凭据串了。
             #
             # 凭据不能进拓扑库：inventory.load 会把整份拓扑读入并落成证据
             # （见 ISSUE-CRED-LEAK-1 的同类问题）。所以按设备名把凭据写在

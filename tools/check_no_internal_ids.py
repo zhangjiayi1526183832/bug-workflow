@@ -7,15 +7,19 @@ r"""提交前扫描：仓库里不许出现凭据。
 ``git push --force`` 覆盖了历史，旧提交仍可按完整 SHA 直接读取（强推不删
 对象），要彻底消除只能删库重建。所以把「检查」从人的记忆里挪到脚本里。
 
-只管凭据，不管内网地址
-----------------------
-本仓库只在内网使用，**机器地址与拓扑按实际写进仓库是刻意的**（同一个组用
-同一套设备，隐藏地址只会让人配置时多错一次）。内网 IPv4 因此不在拦截范围。
+地址也算凭据
+------------
+早先这里写着「本仓库只在内网用，地址按实际写是刻意的」——那条策略错了：
+仓库后来要给外部同事 clone，真实构建机地址、设备管理地址、账号、密码一起
+被推上去了。地址泄露的直接后果是别人能用你的设备和编译资源。
+所以内网 IPv4（RFC1918）现在**也在拦截范围**里。RFC5737 的文档地址
+（192.0.2.0/24、198.51.100.0/24、203.0.113.0/24）与 *.example.internal
+是唯一允许的写法。
 
 两层规则
 --------
 1. **通用规则**（写在本文件里，可公开）：GitLab/GitHub 令牌格式、私钥头、
-   AWS 风格 access key。
+   AWS 风格 access key、RFC1918 内网 IPv4。
 2. **站点规则**（写在 ``.githooks/internal_ids.local``，**该文件被
    gitignore，不进仓库**）：本单位的主机名、内网域名、人员账号、内网目录
    等字面量。
@@ -50,19 +54,51 @@ import subprocess
 import sys
 from pathlib import Path
 
-# 通用规则：只认凭据，不认地址。
-# 内网 IPv4 刻意不在列表里——本仓库只在内网用，地址按实际写是需求。
+# 通用规则：凭据 + 内网地址。
+# RFC1918 三段都拦；RFC5737 文档地址（192.0.2.x / 198.51.100.x / 203.0.113.x）
+# 是官方占位符，允许出现，所以不匹配。
 _GENERIC_PATTERNS: tuple[tuple[str, str], ...] = (
     ("GitLab / GitHub 凭据", r"\bglpat-[A-Za-z0-9_\-]{8,}|\bgh[pousr]_[A-Za-z0-9]{20,}"),
     ("私钥", r"BEGIN [A-Z ]*PRIVATE KEY"),
     ("AWS 风格 access key", r"\bAKIA[0-9A-Z]{16}\b"),
+    (
+        "内网 IPv4（RFC1918）",
+        r"(?<![\d.])(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}(?![\d.])",
+    ),
+    # 明文密码赋值。拆两条是因为源码里的 ``password = value.partition(...)``
+    # 和测试里的 ``password=SECRET`` 都是代码而不是配置——按「源码只认带引号的
+    # 字面量」区分，不靠维护一份函数名白名单。
+    (
+        "明文密码赋值（带引号）",
+        r"(?i)(?<![A-Za-z0-9])(?:[A-Za-z0-9_]*password|passwd|passphrase)\s*[:=]\s*[\"']"
+        r"(?!<|\$|\*\*\*|\{|change-me)[^\"']{3,}",
+    ),
+)
+
+#: 只在非源码文件里生效的规则。源码里 ``password = getpass()`` 之类是正常写法，
+#: 只有写成带引号的字面量才算泄漏（那条在上面）。
+_NON_SOURCE_PATTERNS: tuple[tuple[str, str], ...] = (
+    (
+        "明文密码赋值（不带引号）",
+        r"(?i)(?<![A-Za-z0-9])(?:[A-Za-z0-9_]*password|passwd|passphrase)\s*[:=]\s*"
+        r"(?!<|\$|\*\*\*|\{|change-me|[\"']|[A-Za-z_]+\()"
+        r"(?![A-Za-z_]+\.[A-Za-z_])\S{3,}",
+    ),
 )
 
 _DEFAULT_RULES = Path(".githooks/internal_ids.local")
 
+#: 按后缀区分「源码」与「配置/文档」：源码里 password 赋值是代码，配置里是真凭据。
+SOURCE_SUFFIXES = frozenset({".py", ".js", ".ts", ".sh", ".ps1", ".bat"})
+
 # 本脚本自己必须跳过：通用规则的正则里写着它要抓的字面量，扫自己会永远命中。
 # 这是扫描器的固有自指问题，不是漏检。
 _SELF = Path(__file__).resolve()
+
+#: 守卫自己的用例文件也必须跳过：它要断言「带引号的密码会被抓」，就得在源码里
+#: 写出 `password: "hacker2"` 这种样本。不跳过的话守卫永远拦自己，改规则的人
+#: 只好把它加进白名单——那比在这里点明一句更糟。
+_SELF_TESTS = {Path("tests/unit/test_guard_patterns.py").resolve()}
 
 # 明显不该被扫描的二进制/生成物（正常也进不了 git，保险起见仍排除）。
 _SKIP_SUFFIXES = {
@@ -95,7 +131,7 @@ def _tracked_files(staged: bool) -> list[Path]:
             continue
         if not path.is_file():
             continue
-        if path.resolve() == _SELF:
+        if path.resolve() == _SELF or path.resolve() in _SELF_TESTS:
             continue
         files.append(path)
     return files
@@ -154,15 +190,17 @@ def main() -> int:
         print(f"[check] 站点规则有问题：{exc}", file=sys.stderr)
         return 2
 
-    compiled = [(name, re.compile(pattern)) for name, pattern in (*_GENERIC_PATTERNS, *site_rules)]
+    generic = [(name, re.compile(pattern)) for name, pattern in (*_GENERIC_PATTERNS, *site_rules)]
+    non_source = [(name, re.compile(pattern)) for name, pattern in _NON_SOURCE_PATTERNS]
     hits: list[str] = []
     for path in files:
         try:
             text = path.read_text(encoding="utf-8")
         except (UnicodeDecodeError, OSError):
             continue  # 二进制或读不了，跳过
+        rules = generic if path.suffix.lower() in SOURCE_SUFFIXES else generic + non_source
         for lineno, line in enumerate(text.splitlines(), start=1):
-            for name, pattern in compiled:
+            for name, pattern in rules:
                 match = pattern.search(line)
                 if match:
                     hits.append(f"{path}:{lineno}: [{name}] {match.group(0)}")
