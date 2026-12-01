@@ -30,6 +30,7 @@ bugfix/
 definitions/         工作流 YAML 定义（bug_fix.yaml 是生产定义）
 schemas/             输入与 Agent 结果的 JSON Schema
 skills/              工作流会用到的 4 个 picos-* skill（见下文）
+pyproject.toml       打包与依赖（pip install -e ".[dev]" 之后任意目录可跑）
 dsh-bundle/          把 MCP 接进 DSH 的 bundle
 examples/            拓扑示例与输入样例
 bug-reports/         产出的修复总结报告

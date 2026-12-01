@@ -4821,6 +4821,63 @@ BUGFIX_LAB_RUN_TAG=restored             → 1  ae1  FULL   UP    UP    Yes
   输出路径参数——没有擅自决定写到工作区，因为那会让每次跑测试都在源码树里
   留文件。
 
+## ISSUE-PACKAGING-1（没有 `pyproject.toml`，`python -m bugfix` 报 `No module named bugfix`）
+
+### 现象
+
+用户按 README 起服务，直接报：
+
+```
+PS C:\Users\ezra.zhang> python -m bugfix
+C:\Users\ezra.zhang\AppData\Local\Programs\Python\Python315\python.exe:
+No module named bugfix
+```
+
+两个原因叠加，报错文本一模一样，靠这一行分不出来：
+
+1. 仓库里**没有 `pyproject.toml` / `setup.py`**，`bugfix` 从来不是可安装的包。README
+   当时写的是「仓库目前没有 pyproject.toml，依赖就是上面那一行」，装依赖只装第三方库，
+   不装自己 —— 所以只有 `cd` 到仓库根执行才碰巧能用（当前目录在 `sys.path` 里）。
+2. 报错里那条路径是**系统 Python 3.15**，不是 `.venv` 里那个。用户敲 `python` 敲错了，
+   但文档从没提醒过这件事，也没给出「装成包就能任意目录跑」这条路。
+
+### 根因
+
+开发期一直用 `cd <repo> && .venv/Scripts/python.exe -m pytest`，当前目录替 `sys.path`
+兜了底，问题被掩盖了整个开发周期。**这是「只有开发者的用法被验证过」的典型形态**：
+所有测试都用 `python -m pytest` 从仓库根跑，没有一条用例从别的目录启动进程。
+
+顺带暴露第二处：`--db` / `--definitions` / `--artifacts` 的默认值是相对路径（`./bugfix.db`
+等）。装上包之后从 `C:\Users\xxx` 执行，于是会在**用户家目录**里新建一个空库和空
+`artifacts/`：服务起来了、控制台打得开、什么都看不见，也没有任何报错。实测已在家目录
+留下过 `bugfix.db`(4K) / `-shm`(32K) / `-wal`(230K) 与空 `artifacts/`（已删除）。
+
+### 修法
+
+1. 新增 `pyproject.toml`：`[project.scripts] bugfix = "bugfix.__main__:main"`，
+   `package-data` 带上 `api/static/*.html` 与 `db/schema.sql`（这两个不是 `.py`，
+   漏了会在装好的包上 `FileNotFoundError`）。
+2. `bugfix/__main__.py` 加两个默认路径助手：
+   - `_default_path(raw)`：相对路径在 cwd 里不存在时退回**仓库根**那份（`definitions`）。
+   - `_default_data_path(raw)`：**总是**落到仓库根（`db` / `artifacts`）。
+     单独一个函数是因为「cwd 里有就赢」这条判据对它们无效 —— 库文件一开始不存在，
+     判据恒假，等于总是落到 cwd。
+   两者都只作用于**默认值**：显式传了参数就按调用方的算，不猜。
+3. README 的「装依赖」改成 `uv pip install --python .venv/Scripts/python.exe -e ".[dev]"`，
+   并把那个报错的两种原因与两种跑法写在报错旁边。
+
+### 覆盖
+
+`tests/unit/test_main_paths.py` 6 例：从空目录解析 `definitions`/`db`/`artifacts` 都落到
+仓库根、显式路径不被改写、cwd 里真有 `definitions/` 时优先用它、`.env` 里的相对路径
+同样归到仓库根。
+
+### 仍未覆盖
+
+- `pip install .`（非 editable）后 `package-data` 是否真的带全，只做了接口推演，没在
+  干净环境里实装验证过。
+- Windows 之外的启动路径（`--host 0.0.0.0` + 反向代理）没测。
+
 ## 仍未处理（记录在案，未纳入本轮）
 
 无。本轮清单已全部收口。
