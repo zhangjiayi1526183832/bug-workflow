@@ -2809,15 +2809,13 @@ hello
 ```
 
 两条路都通，因为编译机上 **http 的 `DocumentRoot` 与 tftp 的 `TFTP_DIRECTORY`
-是同一个目录**：
+是同一个目录**（`/home/tftp -> /srv`，Apache `DocumentRoot /srv`）。
 
-```
-/etc/default/tftpd-hpa:  TFTP_DIRECTORY="/home/tftp"
-                         /home/tftp -> /srv        (软链)
-Apache:                  DocumentRoot /srv
-```
-
-所以文件放在 `/srv/vic/x` 时，http 路径是 `/vic/x`，tftp 路径是 `vic/x`。
+> **落点已改：包不要放 `/srv`。** 上面那次探针是在公共目录上做的，事后被用户
+> 纠正（2026-12-02）。`/srv/vic` 虽 777 可写，但它是公共下载目录：放进去等于
+> 对内网任何人不鉴权可下。**现在用 `sftp://`，文件放自己的家目录**：
+> `sftp://<user>@<build-host>/home/<user>/pkgs/PicOS.bin`。设备侧 curl 带
+> libssh2，sftp 直接可用。依据：ISSUE-SRV-VIC-1。
 
 **注意：编译机上没有 ftp 服务端**（用户提到 `curl -u` 走 ftp）：
 
@@ -5052,6 +5050,704 @@ clone 就立刻变成事故。而且守卫按设计**不拦内网 IPv4**，所�
 - 守卫只扫**已跟踪**文件；未跟踪草稿（`_probe*.py` 之类）靠 `.gitignore` 挡，
   挡不住「先写草稿再 `git add -f`」。这一次的 `checks/probe_models.py` 就是
   这么进来的（已删）。
+
+## ISSUE-CONSOLE-JOB-1：自动拉起的 Web 控制台被父进程的 job 一起杀掉
+
+**现象。** 建运行后 `console.reason` 是空的、`started` 也是真的，但用户过一会儿
+打开 `http://127.0.0.1:8080` 却连不上；`bugfix-web.log` 里也没有任何异常，服务
+就像自己消失了。用 `bugfix_create_run` 建完立刻访问是能开的，隔几分钟再访问就
+不行 —— 所以长时间没人把它当 bug 报，只当「没起来」。
+
+**根因。** `bugfix/webconsole.py` 的 `_spawn` 只给了
+`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`。`DETACHED_PROCESS` 解决的是
+「控制台窗口」和「Ctrl+C 广播」，**不解决 job 归属**：DSH 把自己的 MCP 子进程
+放进一个带 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 的 job 里，job 句柄关闭（MCP
+进程退出、或 DSH 换一代进程）时 Windows 会杀掉该 job 里的**所有**进程，包括
+MCP 进程拉起的孙进程。表现就是「控制台自己消失」。
+
+实测对比（同一个探针 `/tmp/probe_breakaway.py`，父进程退出后 3 秒 curl
+`/api/health`）：
+
+| 子进程 flags | 父进程退出后 |
+| --- | --- |
+| `DETACHED_PROCESS \| CREATE_NEW_PROCESS_GROUP` | 端口立刻沉默 |
+| 上面再加 `CREATE_BREAKAWAY_FROM_JOB`（0x01000000） | 仍返回 `{"status":"ok"}` |
+
+**修法。** `bugfix/webconsole.py` 新增模块常量
+
+```python
+#: ``subprocess`` 没有导出这个名字，值取自 ``winbase.h``。
+_CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+```
+
+`_spawn` 的 Windows 分支改成
+
+```python
+flags = (
+    getattr(subprocess, "DETACHED_PROCESS", 0)
+    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    | _CREATE_BREAKAWAY_FROM_JOB
+)
+```
+
+用 `getattr(..., 0)` 取而非直接属性访问：这两个常量只在 Windows 的
+`subprocess` 上存在，模块本身要能 import（其他平台走 `start_new_session=True`）。
+
+**用例。** `tests/unit/test_webconsole.py::test_child_breaks_away_from_the_callers_job`
+（`skipif(os.name != "nt")`，用假 `Popen` 捕获 `creationflags`，断
+`flags & webconsole._CREATE_BREAKAWAY_FROM_JOB`）。
+
+**变异验证。** 去掉 `| _CREATE_BREAKAWAY_FROM_JOB` → 该用例红（
+`test_webconsole.py:321`）；恢复后 19 passed。
+
+**仍未覆盖。** `BREAKAWAY` 要求调用方进程不在「禁止 breakaway」的 job 里
+（`JOB_OBJECT_LIMIT_BREAKAWAY_OK` 未设时反而会失败）。当前实测 DSH 的 job 允许
+breakaway；换了宿主（其他 GUI、CI）需要用同样的探针再验一次，不能假定。
+
+---
+
+## ISSUE-CONSOLE-RAISE-1：承诺「不抛异常」的函数，前半段全在 try 外面
+
+**现象。** 另一个会话调 `bugfix_create_run` 拿到
+`Error: [object Object]`（无错误码、无消息），但库里 run 确实建好了、前面两个
+节点也跑完了。调用方据此判断「没建成」，转头改输入再建一次 —— 同一个 bug 在
+库里堆两个 run。
+
+**根因。** `bugfix_create_run`（`bugfix/mcp/tools.py`）的顺序是
+`runtime.create_run` → `runtime.start_run` → `ensure_web_console(runtime)`，最后
+一步**没有 try**。而 `ensure_web_console` 的 docstring 写着「这个函数不抛异常」，
+实际只把 `_spawn(...)` 包在 `try/except` 里，前面这些全在保护之外：
+
+```python
+listen_port = int(port if port is not None else env_int("BUGFIX_PORT", 8080))  # 环境变量不是数字就炸
+url = console_url(listen_host, listen_port)
+if port_open(listen_host, listen_port):        # socket 用尽 / 权限问题
+    existing = describe_existing(...)          # urllib 任何意外
+db_path = Path(str(getattr(runtime, "db_path", "./bugfix.db")))
+```
+
+任何一个抛出，异常就穿过 `create_run` 传到 `_translate`，变成一个工具错误。
+此时**成果已经产生**（run 已建、节点已在跑），但调用方拿到的信号是「失败」。
+
+**为什么危险。** 这不是「日志不好看」，是**把已成功的副作用报成失败**：调用方
+的合理反应是重试，而重试会再建一个 run。同一份工作被做两遍，且两个 run 都会继续
+往后推进（各自抢设备锁、各自跑编译）。
+
+**修法（两层，故意冗余）。**
+
+1. `bugfix/webconsole.py`：原实现整体改名 `_ensure_web_console`（逻辑一字未改），
+   新的 `ensure_web_console` 只做兜底：
+
+   ```python
+   def ensure_web_console(runtime, *, host=None, port=None, wait_seconds=None) -> ConsoleStatus:
+       try:
+           return _ensure_web_console(runtime, host=host, port=port, wait_seconds=wait_seconds)
+       except Exception as exc:  # noqa: BLE001 - 这个函数的契约就是不许抛
+           log.warning("拉起 Web 控制台时出错（不影响任何业务动作）: %s", exc, exc_info=True)
+           return ConsoleStatus(
+               url=_best_effort_url(host, port),
+               started=False,
+               already_running=False,
+               reason=f"内部错误: {type(exc).__name__}: {exc}",
+           )
+   ```
+
+   新增 `_best_effort_url(host, port) -> str`：自己也算不出来时 `return ""`。
+   兜底路径**不许再抛**，否则最外层 `except` 成了新的漏洞。
+   docstring 里写明「契约不能靠『我记得每个前置步骤都写了 try』来兑现」。
+
+2. `bugfix/mcp/tools.py`：`bugfix_create_run` 里那一步再包一层，返回一个
+   `ConsoleStatus(... reason="内部错误: ...")` 而不是让它中断整个调用。注释写清
+   这是**故意的冗余**：坏掉的后果是双 run，比多一层 try 贵得多。
+
+**用例（3 例）。**
+
+| 用例 | 造法 | 断言 |
+| --- | --- | --- |
+| `test_child_breaks_away_from_the_callers_job` | 假 `Popen` 捕获 flags | 含 breakaway 位 |
+| `test_broken_environment_never_reaches_the_caller` | `monkeypatch` 让 `env_int` 抛 `ValueError("BUGFIX_PORT 不是整数")` | `"ValueError" in reason`、`"BUGFIX_PORT" in reason`、`url == ""` |
+| `test_port_probe_failure_never_reaches_the_caller` | `port_open` 抛 `OSError("socket 用完了")` | `"OSError" in reason`、`url == "http://127.0.0.1:8099"` |
+
+**变异验证。** 把包装的 `try/except` 用 `if True:` 短路掉 → 后两例红
+（`test_webconsole.py:356` 抛 `OSError`）；恢复后 22 passed（含
+`test_console_autostart.py` 的 3 例）。
+
+**仍未覆盖。** `[object Object]` 的**确切**来源没有复现出来。已经确认产生点在
+DSH 的 `toolErrorContent(e)`（`app.asar` 内）：
+`` e instanceof ToolError ? e.content : `Error: ${e instanceof Error ? e.message : String(e)}` ``
+—— 抛出物既不是 `ToolError` 也不是 `Error` 时才会 `String(e)` 得到
+`[object Object]`。而本仓库 `bugfix/mcp/server.py` 两个分支都构造
+`ToolError(<字符串>)`，当前代码走不到那条路。那次调用来自 16:10:03 起的
+MCP 进程（早于 15:03 的提交），已经无法复现，按「症状已消除、路径未定论」记录。
+
+---
+
+## ISSUE-ACTIVE-NODE-1：界面把「上一个做完的节点」当成进度显示
+
+**现象。** `run_6bc25c4ba14d4ff8`（bug 21746）在 Web 里一直显示
+「节点: 准备代码工作区」，用户以为卡在准备阶段；实际
+`/api/runs/{id}` 里 `analyze` 是 `WAITING_AGENT`，run 在等 agent 领任务。
+`current_node_title` 还是 `null`，于是标题也退化成英文键名。
+
+**根因（两件不同的事）。**
+
+1. `current_node` 的语义是**已经执行完的节点**（引擎游标），不是「正在做的」。
+   引擎在 `analyze` 派完任务后把游标留在 `prepare_repo`，等 agent 回结果才前进。
+   界面却把它当「当前节点」渲染。数据没错，是**把游标当成了进度**。
+2. HTTP API 从来没补过 `current_node_title`（只有 MCP 的 `_run_brief` 补，且没
+   title 时给空串），所以 `run.current_node_title` 在浏览器里恒为 `undefined`，
+   走了 `nodeTitle()` 回落 —— 回落本身是对的，但两个视图各算一套形状这件事本身
+   就是对不齐的源头。
+
+**修法。** 后端算一个专门给界面用的键，前端只读它：
+
+- `bugfix/api/app.py` 新增 `_active_node_key(runtime, run) -> str`：
+  ① 有 `RUNNING` / `WAITING_AGENT` 的 node_run 就用它（那是真的在发生）；
+  ② 都没有但 run 是 `WAITING_FOR_AGENT` 时，按 `definition_nodes` 顺序取
+  `current_node` 的下一个（列表视图拿不到 node_runs，走的就是这条）；
+  ③ 其余情况返回 `""`（跑完了就不该再标「等待/进行中」）。
+- `_brief_run` 与 `GET /api/runs/{id}` 都补 `out["active_node"]`。
+- `bugfix/api/static/index.html` 三个展示点改读 `run.active_node`：
+  列表行（`:527`）、详情头部（`:565`）、等待人工横幅（`:824`）。取不到时明确写
+  「已完成 <节点>」/「上一步完成: <节点>」，不再冒充「当前节点」。
+
+**用例（4 例）。** `test_active_node_prefers_the_one_that_is_actually_running`、
+`test_active_node_walks_past_the_cursor_when_waiting_for_an_agent`、
+`test_active_node_is_empty_when_nothing_is_in_flight`（含「current_node 已是最后
+一个节点时不许越界」）、`test_run_views_carry_active_node`，外加一条前端契约
+`test_sidebar_labels_the_waiting_node_not_the_finished_one`（断页面上
+`run.active_node` 至少出现 3 次、且存在「上一步」文案）。
+
+**变异验证。** `_active_node_key` 改成直接 `return run.get("current_node")` →
+3 红（三个行为断言全中）；恢复后 37 passed。
+
+**仍未覆盖。** `_active_node_key` 的 ① 分支（有 RUNNING 节点）只有单测覆盖，
+没有在真跑中的 run 上验过 —— 真跑时列表页刷新的时机窗口太窄，抓不到稳定的中间态。
+另外 `current_node_title` 仍然没有补到 HTTP API：现在界面不依赖它了，但别的
+调用方（脚本、导出）读到 `null` 依旧会困惑，是否统一补上待定。
+
+---
+
+## ISSUE-RETRY-ATTEMPT-1 人工 retry 后重入节点撞 UNIQUE，run 永久卡在 RUNNING
+
+- **现象**：run `run_37d58bbb9c544605`（bug 21746）停在 `RUNNING` 再也不动。界面上只显示「运行中」，既等不到结果也看不到错误；`bugfix-web.log` 里每 5 秒刷同一条栈：
+
+  ```
+  sqlite3.IntegrityError: UNIQUE constraint failed: node_run.run_id, node_run.node_key, node_run.iteration, node_run.attempt
+    File "bugfix\runtime.py", line 628, in tick -> self.advance_run(run["id"])
+    File "bugfix\runtime.py", line 339, in advance_run -> eng.advance(run_id)
+    File "bugfix\engine\engine.py", line 331, in advance -> self._execute(run, node)
+    File "bugfix\engine\engine.py", line 504, in _execute -> self.store.create_node_run(
+    File "bugfix\db\store.py", line 410, in create_node_run
+  ```
+
+  该 run 当时的节点状态：`intake` att0 SUCCEEDED、`resolve_device` att0 SUCCEEDED、`prepare_repo` att0 SUCCEEDED（638 s）+ `prepare_repo` att1 SKIPPED，`current_node=resolve_device`。
+- **根因**：`bugfix/engine/engine.py` 里 `_execute` 用「非 SUCCEEDED 的记录条数」当下一次 attempt：
+
+  ```python
+  existing = [
+      r for r in self.store.find_node_run(run_id, node.key, iteration)
+      if r["status"] != NodeStatus.SUCCEEDED.value
+  ]
+  attempt = len(existing)
+  ```
+
+  这个写法在两种形状下必然撞键：
+  1. **有 SUCCEEDED 历史**（循环体再次进入同一节点）：列表被过滤成空，`len=0` ⇒ 又建 `attempt=0`，与已有的 att0 冲突；
+  2. **编号稀疏**（并发 attempt + 人工 retry）：`reset_failed_node_run` 只把「最近一个 FAILED」置成 `SKIPPED`，剩下的记录条数小于已用过的最大编号，`len` 落在已占用的号上。
+
+  事故现场正是第 2 种：`prepare_repo` 的两个 attempt 并发跑，att1 先失败触发 `WAITING_FOR_HUMAN`，att0 后到并成功（`node.succeeded nr_7623e9a4b8cb4308 duration_ms=638000`）。人工 `retry` 把 att1 置 SKIPPED 后，`len(existing)=1`，于是又去建 `attempt=1` —— 而 att1 就在表里。
+- **为什么没人发现**：`Runtime.tick()` 对推进异常只 `log.exception` 然后进入下一轮（`bugfix/runtime.py:622-631`）；`IntegrityError` 不是「这个 run 该结束」而是「这次写库失败」，于是一个**不可恢复**的错误被当成**可重试**的抖动处理，症状从「报错」变成「永远转圈」。日志在被托管的后台进程里，用户根本看不到。
+- **修法**：attempt 改成「已有记录的最大 attempt + 1」，与条数无关。
+
+  ```python
+  records = self.store.find_node_run(run_id, node.key, iteration)
+  attempt = max((int(r["attempt"]) for r in records), default=-1) + 1
+  ```
+
+  同一处早有用例记录过同类问题：`_run_gate` 的注释写着「attempt 必须由调用方按已有记录数算出……原实现硬编码 0，门禁被人工 retry 重入时第二圈必撞 UNIQUE（依据：ISSUE-MCP-1）」。那次把 `0` 换成 `len(existing)`，但「按条数」的思路本身没变，所以在编号不连续时会再犯一次。
+- **用例**：新增 `tests/unit/test_retry_attempt.py`（4 例）
+  - `test_reentry_after_succeeded_plus_skipped_does_not_collide`：事故现场（att0 成功 + att1 失败→SKIPPED），重入必须拿到 `attempt=2`；
+  - `test_reentry_after_only_succeeded_history_does_not_collide`：只有 SUCCEEDED 历史时必须拿到 `attempt=1`（旧实现 `len=0` 撞 att0）；
+  - `test_first_execution_still_starts_at_zero`：没有历史时仍是 `attempt=0`（防修复把首跑挤到 1）；
+  - `test_attempt_follows_the_maximum_not_a_sparse_count`：att0 成功、att1/att2 失败、只把最近一条置 SKIPPED（`len=2` 而 2 号已占用），必须拿到 `attempt=3`。
+- **变异验证**（每次改完跑本文件，恢复后 4 passed）
+  | 变异 | 结果 |
+  | --- | --- |
+  | 改回 `attempt = len(existing)` | **3 红**（前两条 + 稀疏编号那条，均为 `sqlite3.IntegrityError: UNIQUE constraint failed`） |
+  | `max` 只对非 SUCCEEDED 记录取值（保留「排除成功」的过滤） | **1 红**（`test_reentry_after_only_succeeded_history_does_not_collide`） |
+- **仍未覆盖 / 待定**：
+  - `Runtime.tick()` 遇到不可恢复的写库错误是否应把 run 置 `FAILED`（现在无限重试，任何持久性异常都会变成静默死循环）。这属于「失败处置策略」，牵涉冻结层与用户可见语义，未在本轮改。
+  - 事故 run `run_37d58bbb9c544605` 仍停在 RUNNING（旧的失败记录已落库，修复只保证**新**的重入不再撞键）。是否用人工动作推进/取消它，待定。
+  - 并发 attempt 本身没有被禁止：同一节点同时存在两个 RUNNING 记录时，两个都会真的执行能力（设备锁能挡住写冲突，但读类能力会重复跑）。是否要在 `_execute` 入口做「同键已有 RUNNING 就等待」，未定。
+
+## ISSUE-DUAL-DRIVER-1：同一个 run 被两个进程同时推进，节点跑两遍
+
+**严重度**：高（会重复刷机、重复编译，且外部看不出异常）
+
+### 现象
+
+本机同一个 `bugfix.db` 会被两个进程打开：MCP server（DSH bundle 拉起）
+与 Web 控制台（`ensure_web_console` 自动拉起）。两边都有后台心跳
+（默认 5 秒一次 `runtime.tick()`），于是会同时推进同一个 run。
+
+实测（两个 `Runtime` 指向同一个 db / definitions / artifacts，同时
+`start_run` 同一个 run）：
+
+```
+entered: 2 ['nr_c179589faa744471', 'nr_87a65e8de18f42e2']
+node_runs: [('work', 0, 'SUCCEEDED'), ('work', 1, 'SUCCEEDED')]
+```
+
+同一个能力被执行两次、`node_run` 留下两条 SUCCEEDED。对本项目意味着：
+`build` 编两遍包（各 3~5 小时），`deploy` 把同一台交换机连刷两轮
+（`upgrade` 会重启设备，两轮交错时结果不可信），`switch.configure`
+把同一段配置下发两次（若命令不是幂等的就是事故）。
+
+### 根因
+
+互斥只在**进程内**有：`Runtime._lock(run_id)` 是一把 `threading.RLock`。
+单实例部署是设计前提（§1.3），但 `ensure_web_console` 恰好破坏了这个前提
+——它主动再拉起一个 `python -m bugfix` 进程，指向同一个库。设备锁
+（`device_lock`）拦不住这件事：它管的是「谁占这台机器」，不是「谁推这个 run」；
+两个进程推的是**同一个** run 的**同一个**节点，此时该节点还没到 `_acquire_device`。
+
+### 修法
+
+新增与 `device_lock` 同形的「推进租约」：
+
+1. `bugfix/db/schema.sql` 新增表
+   ```sql
+   CREATE TABLE IF NOT EXISTS run_lock (
+       run_id      TEXT PRIMARY KEY,
+       owner       TEXT NOT NULL,
+       acquired_at TEXT NOT NULL,
+       expires_at  TEXT NOT NULL
+   );
+   CREATE INDEX IF NOT EXISTS idx_run_lock_expires ON run_lock(expires_at);
+   ```
+2. `bugfix/db/store.py` 新增 `acquire_run_lock` / `renew_run_lock` /
+   `release_run_lock` / `sweep_expired_run_locks` / `list_run_locks`；
+   `recover_interrupted()` 顺手清过期租约。
+3. `bugfix/runtime.py` 新增 `class RunLease`（心跳按 `ttl/3` 续租，daemon 线程，
+   续租失败置 `lost` 并发 `run.lease_lost` 事件）、`_acquire_run_lease`、
+   `_run_lease_ctx`（上下文管理器，**同线程重入直接放行**）与
+   `_busy_outcome`（拿不到锁时如实返回「被跳过」，不抛异常）。
+   `start_run` / `advance_run` / `resume_run` 全部走它。
+4. `submit_agent_result` 特殊处理：**不许跳过**。等 `BUGFIX_RUN_LOCK_WAIT_SEC`
+   （默认 30 秒），等不到就报错让调用方重试——`claim_token` 未被消耗，重试安全。
+   理由是它交付的是成果，不是可重来的一轮推进。
+
+### 为什么是租约而不是「谁先占谁一直有」
+
+进程会被杀（关掉 MCP server、关掉控制台窗口）。没有过期时间的话，一条死锁
+会让那个 run 再也推不动。有租期，崩溃最多浪费一个 TTL（默认 300 秒）。
+
+### 为什么重入要豁免
+
+`create_run` → `start_run` → `advance_run` 是同一次调用链，
+`submit_agent_result` 里也会再走一段推进。每次都重抢锁的话，第二次会被自己
+上一次持有的那条行挡住，表现成「自己把自己锁在门外」，run 停在 PENDING。
+
+### 验证
+
+`tests/unit/test_run_lease.py` 7 例：
+
+| 用例 | 锁住什么 |
+| --- | --- |
+| `test_only_one_process_actually_runs_the_node` | 能力只执行一次、只留一条 `node_run` |
+| `test_the_loser_says_it_was_skipped` | 没抢到的不假装跑过，reason 里带 owner |
+| `test_the_lease_is_released_afterwards` | 推进完必须还锁 |
+| `test_a_released_lease_can_be_taken_again` | 锁不是一次性的 |
+| `test_reentrancy_within_one_call_chain_is_allowed` | 同线程重入放行，内层退出不还外层的锁 |
+| `test_owner_is_unique_per_runtime` | 同机两个 Runtime 的 owner 可区分 |
+| `test_submit_agent_result_is_not_silently_dropped` | 交付成果等不到就报错，不吞 |
+
+变异验证 3 次（全部精准，恢复后 7 passed）：`start_run` 不拿租约 → 2 红；
+去掉重入豁免 → 1 红；`RunLease.release` 不还锁 → 3 红。
+
+### 仍未覆盖
+
+- 只在同一台机器、同一个文件系统上的两个进程之间验证过。跨机器共享
+  SQLite（SMB/NFS）没有验证，那类文件系统上的锁语义本身就不可靠。
+- `tick()` 拿到「被跳过」的 `RunOutcome` 时不重试，等下一轮心跳——最坏情形是
+  run 推进被拖慢一个心跳间隔，不影响正确性。
+- 事故现场 `run_37d58bbb9c544605` 里那条重复的 `node_run` 记录没有清理
+  （它已自然推进到后续节点，删历史会破坏证据链）。
+
+## ISSUE-CRED-IN-URL-1：URL 里夹带的凭据绕过脱敏，从四处出口泄漏
+
+**现象**
+
+真机 run `run_37d58bbb9c544605` 的 `bug_input_json` 与 `node_run.input_json` 里都能查到明文的
+构建机口令，键名却是 `source_url`：
+
+```
+sftp://buildbot:hunter2-do-not-store@example.internal/srv/builder/pkgs/bug21746-latest.bin
+```
+
+`GET /api/runs/{id}/logs` 返回的 `run.created` 事件里带着同一份明文 —— 事件是**写入时**定格的，
+事后改代码也追不回来。
+
+**根因**
+
+`bugfix/engine/redact.py` 只按键名判敏感：
+
+```python
+SENSITIVE_KEY_PATTERN = re.compile(
+    r"(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key"
+    r"|private[_-]?key|credential)",
+    re.IGNORECASE,
+)
+```
+
+`source_url`、`deploy_dest`、`build_command` 这些键名完全无辜，而口令藏在**值的 URL userinfo
+段**里。四个出口一个都没拦住：
+
+| 出口 | 修前 |
+| --- | --- |
+| `node_run.input_json` | 落库时调 `redact_params`，但只对键名生效 ⇒ 原样 |
+| `workflow_run.bug_input_json` | 库内保留原值（能力要用），`/api/runs` 与 `/api/runs/{id}` 原样返回 |
+| `run_event.run.created` payload | `bugfix/runtime.py` 塞了 `bug_input` 整份副本，`/logs` 静态返回 |
+| `GET /api/runs/{id}` | 除 `bug_input` 外还有 `bug_input_json` 这个字符串副本，只抹前者仍漏 |
+| `context` / `node_runs[].output` / `output_json` | **回显型节点**（如 `intake.normalize`）把输入抄进自己的输出 ⇒ 凭据又多三份；只抹 `bug_input` 时列表干净、点进去就看到 |
+| `GET /api/runs`（列表）的 `context_json` | 列表返回的是整串 JSON 列，修完前五个出口后**它仍原样返回明文** —— 而列表是打开界面第一眼就看到的 |
+
+第五、第六个出口都是修完前四个之后**实测发现**的，一次比一次靠外：
+
+- 第五个：只抹 `bug_input` 时 `GET /api/runs/{id}` 仍从
+  `context.intake.output.normalized_inputs.source_url`、
+  `node_runs[*].output_json`、`node_runs[*].input_json` 三处返回明文 ——
+  「回显型」节点天生会把输入搬进输出。
+- 第六个：把详情抹干净之后，`GET /api/runs` 列表仍从 `context_json`
+  这个整串 JSON 列返回明文。列表视图从来不展示那串 JSON，所以肉眼更难发现。
+
+这两次都是「列举出口字段」这种方法自身的失败。最后定稿改成
+**整份视图（列表与详情各一份）统一过一遍 `redact_params`**：
+出口字段是开放的（`context` 的键随定义变、`output` 的键随能力变），
+挑着抹就得维护一份永远不全的清单。
+
+**为什么库内不能直接清掉**
+
+`{{ inputs.source_url }}` 要插值给 `deploy.run` 去下载，抹了就没法部署。所以策略是
+「**库里留原值、出口处抹**」，而不是「入库就抹」。
+
+**修法**
+
+`bugfix/engine/redact.py`（LF，133 → 203 行）新增：
+
+```python
+URL_CREDENTIAL_PATTERN = re.compile(
+    r"\b([A-Za-z][A-Za-z0-9+.\-]*://[^\s:/@]+):(?!\*{3}@)[^\s/@]+@"
+)
+
+def redact_text(text: str) -> str:
+    if not isinstance(text, str) or "://" not in text:
+        return text
+    return URL_CREDENTIAL_PATTERN.sub(lambda m: f"{m.group(1)}:{REDACTED}@", text)
+```
+
+- 分组 `\1` 是 `scheme://user`，替换成 `scheme://user:***@` —— **保留用户名**，排查时
+  「是谁的账号」往往就是线索。
+- `(?!\*{3}@)` 负向前瞻让已抹过的串不被二次处理（否则每次读都改一遍）。
+- `redact_params` 的字符串叶子改成 `return redact_text(value)`。
+- `redacted_keys` 增加 `elif isinstance(value, str) and redact_text(value) != value:
+  found.append("(url)")` —— 事件里要能解释「这次抹了什么」，否则库里被改过而日志说没抹，
+  比不抹更难查。
+- 故意**不**匹配 `git@host:repo`（SCP 风格、无 `//`）：它没有口令段，动它会破坏 SSH 地址。
+
+调用点五处（前四处的写法在补第五个出口时被收窄过一次，下表是最终形态）：
+
+| 位置 | 最终写法 |
+| --- | --- |
+| `bugfix/api/app.py::_brief_run` | `return redact_params(out)` —— 注意 `bug_input` 之外还有 `context_json`/`loop_state_json`/`error_json` |
+| `bugfix/api/app.py::GET /api/runs/{run_id}` | `run.pop("bug_input_json", None)` 后 **`return redact_params(run)`** —— 整份视图过一遍，而不是逐字段列举 |
+| `bugfix/mcp/tools.py::bugfix_get_run` | `"context": redact_params(run.get("context") or {})`，`bug_input` 同 |
+| `bugfix/mcp/tools.py::_node_view` | `return redact_params({...})` —— `output` 里会有能力回显的 URL |
+| `bugfix/runtime.py::create_run` | `run.created` 载荷用 `redact_params(bug_input)` |
+
+**为什么最后是「整份过一遍」而不是「挑字段抹」**：出口字段是开放的
+（`context` 的键随定义变、`output` 的键随能力变），挑着抹就得维护一份永远
+不全的清单，而漏掉的后果是明文。反过来整份过一遍的成本只是多递归一层，
+且 `redact_params` 本来就不改入参、只返回副本。
+
+**覆盖**
+
+`tests/unit/test_cred_leak.py`（LF，267 → 399 行，10 → 35 例）新增 6 组：
+
+| 用例 | 锁住什么 |
+| --- | --- |
+| `test_plain_url_credentials_are_removed_from_any_string` | `redact_text` 本体 |
+| `test_redact_text_leaves_harmless_strings_alone` | 5 组参数化：`ssh://git@h/r.git`、`https://h/p.bin`、`git@h:pub/pcre2`、已抹过的、无 URL |
+| `test_redact_params_reaches_url_credentials_under_an_innocent_key` | 键名无辜也要抹 |
+| `test_redacted_keys_reports_url_credentials_too` | 断 `"source_url.(url)" in keys` |
+| `test_url_credentials_in_bug_input_never_reach_the_api` | 库里仍是原值 **且** 列表/详情都不含口令 |
+| `test_run_created_event_does_not_carry_url_credentials` | 事件流不泄漏，库内保原值 |
+| `test_context_and_node_output_are_redacted_too` | **回显型节点**把输入抄进 `context`/`output` 后，整份详情里仍找不到口令 |
+| `test_mcp_get_run_does_not_leak_either` | MCP 出口独立断言 —— 只改 HTTP 那条会让用例红 |
+| `test_run_list_is_redacted_as_well` | 列表出口（`context_json`）单独断言 |
+
+变异验证 3 次，全部精准触发：
+
+| 变异 | 结果 |
+| --- | --- |
+| `redact_params` 去掉字符串叶子的 `redact_text` | 2 红 |
+| `GET /api/runs/{id}` 去掉 `run.pop("bug_input_json")` | 1 红 |
+| `run.created` 载荷改回裸 `bug_input` | 1 红 |
+| `GET /api/runs/{id}` 退回「逐字段抹」写法（只抹 `bug_input` + 各节点 `input`） | 1 红（`test_context_and_node_output_are_redacted_too`） |
+| `bugfix_get_run` 的 `context` 改回裸值 | 1 红（`test_mcp_get_run_does_not_leak_either`） |
+| `_node_view` 的返回值去掉 `redact_params` | 1 红（同上） |
+| `_brief_run` 退回「只抹 `bug_input`」 | 1 红（`test_run_list_is_redacted_as_well`） |
+
+全量 960 → **973 passed**。
+
+**仍未覆盖**
+
+1. 只认 `scheme://user:pass@host` 这种形状。口令若拼在别的字符串里（如 `build_command`
+   里的 `sshpass -p xxx`），本模块看不出来 —— 那需要按命令语法解析，不在这里做。
+2. `redact_text` 会改动 URL 的**可读性**（用户名保留、口令变成 `***`），若某个能力要把
+   URL 原样回显给下游，拿到的是抹过的串。当前无此需求，若将来有，必须显式取库内原值。
+3. 历史 run 的 `run_event` 已定格，本次修复不追溯。
+4. 用例里的探针能力名曾与 `tests/unit/test_node_titles.py` 的 `t.echo` 撞车，
+   `registry.register` 直接抛 `RegistryError`，而且只在**全量**跑时炸（单跑那个文件是绿的）。
+   已改名 `t.echo_cred`。教训：探针能力名要带自己的前缀，`t.` 不足以隔离。
+
+
+## ISSUE-ORPHAN-EXEC-1：`recover_interrupted` 只改库状态不发信号，孤儿进程与新 attempt 双跑
+
+**现象**
+
+`run_37d58bbb9c544605` 的 `build` 节点有两条 attempt，`started_at` **同为
+`2026-12-01T09:55:04Z`**：
+
+| attempt | 状态 | 报错 |
+| --- | --- | --- |
+| 0 | FAILED | `INTERRUPTED / 引擎重启时节点处于 RUNNING` |
+| 1 | FAILED | `BUILD_FAILED exit=1`（`ERROR: Failed in building gNMI`） |
+
+而真机上那个 attempt 0 起的编译**还在跑**：`ssh` 实测进程链
+`2149223`（`bash -lc`）→ `2149271`（`docker exec`）→ 容器内 `655603 bash ./build.sh s5860`
++ `723086 make -C os-dev SDK`，已跑 45 分钟、`build/` 从 3544M 涨到 3840M。
+
+**根因**
+
+`bugfix/runtime.py` 启动时调 `store.recover_interrupted()`，后者（`bugfix/db/store.py`）做的
+是「把 `RUNNING` 的 node_run 改成 `FAILED(INTERRUPTED)`」——**纯数据库操作，不碰进程**。而
+`_execute` 的 attempt 号由 `max(已有 attempt) + 1` 算出（ISSUE-RETRY-ATTEMPT-1 的修法），
+于是新进程算出 att1 开跑，旧进程继续在真机上编 —— 两个 `build.sh` 同时写同一个
+`<worktree>/build/` 目录。
+
+第二个 attempt 的失败正是被这个双跑打出来的：`pica8/build_gnmi.sh` 在
+`build/pcre2` 目录存在但缺 `configure.ac` 时走 `git clone` 到非空目录，
+`fatal: destination path '...' already exists and is not an empty directory.` → `exit 1`。
+
+**为什么不能只靠数据库**
+
+引擎从不知道它起的子进程是谁。`ShellRunner` 走 `subprocess.run` 同步等待，进程一被中断
+（引擎重启 / 节点超时 / 人工取消）就成孤儿，而数据库里那条记录只能描述「我们以为它怎样」。
+
+**候选修法（未定）**
+
+- **推荐**：`recover_interrupted` 在改状态前**先记下待清理的 node_run**，由引擎启动时尽力
+  清理它们的进程组（若 `_exec.py` 用 `start_new_session=True` 起的进程，可对整个 pgid 发
+  `SIGTERM`）。跨机器（`docker exec` 进容器）时做不到，只能标记。
+- 备选：`build` 这类长任务节点加「先探测上一次的产物/工作目录是否被占用」的前置检查，
+  冲突就报 `WORKSPACE_BUSY` 而不是硬跑。
+- 备选：让 attempt 号带上 owner（`pgid` 或 pid），重复时能识别出「这是上一条命」。
+
+**为什么不本轮直接改**
+
+清理进程组涉及平台（Linux 进程组）与远程（容器内 pid namespace）两层，且误杀风险高
+（同一 pgid 里可能有用户自己的进程）。需要先把「谁有资格杀谁」定下来。
+
+**仍未覆盖**
+
+1. 跨机器孤儿（`docker exec` 进容器）无法从控制机清理，只能在容器内另建清理机制。
+2. 同机孤儿若被 `SIGKILL` 后仍持有 `<worktree>/build/` 的锁文件（`make` 的 `.d` 依赖），
+   下一轮仍可能踩 `git clone` 到非空目录。
+
+## ISSUE-PROVIDE-INFO-EMPTY-1（`provide_info` 是一个空动作）
+
+**现象**：设计 §7.3 的人工动作有五枚举，`provide_info` 的语义是「补充信息后继续」。
+实测它什么也不做：`ACTION_MAP` 把它映射成 `resume`，而 `resume` 对**已失败**的 run
+只走 `_advance_pc` / `Engine.resume`——节点仍是 `FAILED`，指针没动，`bug_input` 更不会变。
+调用方补进去的 `payload` 只落进 `human_action` 表当审计，流程停在原地。
+
+**为什么这不是「设计如此」**：设计写的是「补充信息**后继续**」，而当前实现是
+「补充信息后**继续等**」。用户真正想做的两件事都做不到：把参数改对、让失败节点重跑。
+
+**真实代价**：`run_bdc53b5655f145ce`（bug 20861）的 `build_command` 用了错误的平台
+（`s3410`，而目标机是 `S5860-48XMG-U`）、`source_url` 指向不存在的文件名
+（`PicOS-bug20861-S3410.bin`）。这三个字段错了以后没有任何合法修改通道：
+- `provide_info` 是空的（本 ISSUE）；
+- 重建 run 会建**新的 worktree**（`git.py` 的 `workspace = <repo>/.worktrees/bugfix-<run_id>`），
+  已经编了三小时的 `build/` 缓存（7.4G）与修复分支全部作废；
+- 直接改库会绕过审计链，事后无法回答「谁把参数改成了什么」。
+
+**修法**（`bugfix/runtime.py`）：
+1. 新增 `Runtime.amend_inputs(run_id, patch, *, reason, actor)`：浅合并 `patch` 进
+   `bug_input`，先 `_require` 再校验状态（只允许 `WAITING_FOR_HUMAN`/`FAILED`/`PAUSED`），
+   记录「改了哪些键」（不含值），发 `human.inputs_amended` 事件，返回 `{run_id, changed, bug_input_keys}`。
+2. `submit_human_action` 新增 `amend` 动作：先改输入、**再**重置失败节点并重跑
+   （顺序不能反——先重跑就是拿旧参数再演一遍同一个失败）。
+3. `provide_info` 在 API 与 MCP 两层都改映射为 `amend`。**没给 `payload.inputs` 时
+   退化为 `resume`**：设计里「贴一段日志供后续参考」是正常用法，强制要求 inputs
+   会把正常用法变成报错。
+
+**为什么是浅合并而不是整体替换**：调用方通常只想改一个字段，要求他抄完整对象
+（几十个字段）时抄错的后果比不改更糟。这与 `targets` 覆盖
+（ISSUE-TARGETS-OVERLAY-1）的取舍一致。
+
+**覆盖**：`tests/unit/test_human_amend.py` 9 例（补丁落库、未触及的键不动、
+`changed` 准确、同值不算修改、空 dict 直接调用报错、改完真重跑、审计留痕、
+无补丁退化为 resume、RUNNING 时拒绝）+ 更新 `test_api.py`/`test_mcp.py` 4 例。
+
+**变异验证 3 次**（全部精准，恢复后 984 passed）：
+
+| 变异 | 结果 |
+| --- | --- |
+| `amend` 分支不调用 `amend_inputs`（只记审计） | 2 红（`test_amend_action_reruns_the_failed_node`、`test_amend_records_the_change_in_audit`） |
+| `amend` 分支去掉 reset+rewind（只改输入不重跑） | 1 红（`test_amend_action_reruns_the_failed_node`，`assert 6 > 6`） |
+| 浅合并改成 `after = dict(patch)` | 1 红（`test_untouched_keys_are_left_alone`，`KeyError: 'bug_id'`） |
+
+**仍未覆盖**：
+1. `payload.inputs` 里的值**不做 schema 校验**——把 `build_command` 改成非字符串也会被接受，
+   直到节点执行时才炸。理由是 `amend` 的定位是「人工兜底通道」，加 schema 校验会让
+   「临时试一个值」变成要改 schema。
+2. 没有「撤销」：改错了只能再 amend 一次，历史在 `human_action` 表里能查。
+3. 只对 `bug_input` 生效，**改不了 `context`**（节点输出）；需要重跑才能刷新下游。
+
+## ISSUE-DEPLOY-RTRMGR-1 刷机后只等 ssh 恢复、不等 CLI 就绪，每次真刷机都判「部署失败」
+
+**现象**：`deploy` 节点刷完机、ssh 秒回，但紧接着的 `verify_cmd`
+（`cli -c 'show version'`）报 `Rtrmgr is not ready`，节点以
+`DEPLOY_VERIFY_FAILED`（`retryable: false`）失败。而设备其实正在正常启动，
+约 4 分钟后就能答。
+
+真机原文（dut3，`run_bdc53b5655f145ce`，2026-12-01）：
+
+```
+$ curl -sS -fL -o /data/PicOS.bin sftp://192.0.2.16/home/dev/pkgs/PicOS-...-e170686def-S5860.bin
+[deploy exit 0]
+$ sudo upgrade /data/PicOS.bin
+# 已后台化执行：setsid nohup bash -c 'sudo upgrade /data/PicOS.bin' </dev/null ...
+__bugfix_upgrade_started__
+[upgrade exit 0]
+$ (reconnect 1/15) echo __bugfix_ready__ -> exit=0
+# 设备在第 1 次探测时恢复
+$ cli -c 'show version'
+Rtrmgr is not ready
+[verify exit 1]
+```
+
+**根因**：`RECONNECT_PROBE_CMD = "echo __bugfix_ready__"`（`bugfix/capabilities/deploy.py:179`）
+只证明 **ssh + shell 通了**。PICOS 的 CLI 要等 `rtrmgr` 把配置加载完，这是
+两件事：传输层恢复在前，业务层就绪在后，中间实测约 4 分钟。只等前者，
+`verify_cmd` 必然打在一个「能登录但还不能干活」的窗口里。
+
+**为什么这个缺陷比「没等到」更糟**：它给出的错误码是 `DEPLOY_VERIFY_FAILED`
+（部署校验失败），失败信息是设备的一句 `Rtrmgr is not ready`。人看到会去查
+「刷机是不是坏了」，而真相是「刷机成功了，设备在起」。判错方向带来的是
+排查成本，不是等待成本。
+
+**修法**（`bugfix/capabilities/deploy.py`）：
+
+1. `_probe_ok()` 的 docstring 补一条边界说明：它只是传输层判据，不证明业务层
+   可用，业务层就绪由 verify 段负责。带 `依据：ISSUE-DEPLOY-RTRMGR-1` 标注。
+2. 新增模块级 `_RECONNECT_PENDING_PATTERNS`（小写比较）：
+
+   ```
+   rtrmgr is not ready / rtrmgr is loading / failed to register with router manager
+   / shell can't login now / cannot login now / the picos cli can only be launched
+   / connection refused / connection reset / connection closed / not ready
+   ```
+
+3. 新增 `_verify_pending(result) -> bool`：`exit_code == 0` 一律 `False`
+   （成功不进「等不等」的判断，那是版本比对的事）；文本为空 → `True`
+   （ssh 层刚通、命令还没真正执行）；命中任一 pattern → `True`。
+4. verify 段从「跑一次」改成 while 循环：次数用 `_resolve_attempts(params)`
+   （即 `reconnect_attempts`），每次未就绪就 `_sleep(reconnect_wait_sec)` 后
+   重试，并把 `reconnect_waited_sec` 累加进 `duration_sec`。到上限才判失败，
+   日志写「设备仍未就绪（已试 N 次），按失败处理」。
+5. 三个分支（成功 / `DEPLOY_VERIFY_FAILED` / `VERSION_MISMATCH`）的
+   `outputs`/`details` 都带 `verify_attempts_used`。
+
+**设计取舍（写进了 `_verify_pending` 的 docstring）**：只认几个明确的「在起」
+字样，其余一律当失败。两个方向的代价不对称 —— 把真失败当慢启动，代价是白等
+几分钟再报同一个错；把慢启动当真失败，是**每次**刷机都误报。所以宁漏不滥。
+
+**为什么复用 `reconnect_attempts` 而不另立参数**：刷机等待与就绪等待是同一件
+事（设备起没起）的两个阶段，各配一个参数必然出现「一个调了另一个没调」的
+半配置状态。
+
+**覆盖**：`tests/unit/test_deploy_verify_retry.py`（14 例）
+
+| 用例 | 锁住什么 |
+| --- | --- |
+| `test_pending_outputs_are_recognised`（6 组参数化） | 六种「在起」回显都认得出，含大小写与空输出 |
+| `test_real_failures_are_not_treated_as_starting_up`（3 组） | `command not found` / `Permission denied` / `syntax error` 不许当慢启动 |
+| `test_success_is_never_pending` | 退出码 0 不进等待判断 |
+| `test_device_that_is_still_booting_gets_waited_for` | 真机序列（两次 not ready 后成功）判成功、`verify_attempts_used == 3`、**真睡过** |
+| `test_giving_up_says_how_many_times_it_tried` | 到上限判失败且信息里带次数与原文 |
+| `test_a_real_failure_fails_on_the_first_verify` | 真失败只消耗一次探测 |
+| `test_waiting_is_bounded_by_reconnect_attempts` | 次数由 `reconnect_attempts` 控制 |
+
+**变异验证**（3 次，全部精准触发，恢复后 14 passed）：
+
+| 变异 | 结果 |
+| --- | --- |
+| `_verify_pending` 的空输出分支改 `return False` | 1 红（空输出那组参数化） |
+| `_verify_pending` 整体 `return False`（= 修前行为） | 9 红（6 组参数化 + 3 个端到端） |
+| `verify_attempts = 1` | 3 红（等待、放弃、上限三例） |
+
+**仍未覆盖**：
+
+- 「在起」字样是**按实测输出穷举**的，换了平台的 CLI 措辞可能落不进名单 ——
+  那时会退回「白等一次后失败」的旧行为，不会更糟但也没帮忙。要根治得让设备
+  侧给一个明确的就绪信号，那是 pica8 业务代码的事（按约束不动）。
+- `_RECONNECT_PENDING_PATTERNS` 里的 `not ready` 很宽，理论上可能盖住某句真
+  错误。目前只用于刷机后的短窗口（最多 `reconnect_attempts` 次），影响有限。
+- 等待发生在**同步的 MCP 调用里**，`reconnect_attempts × reconnect_wait_sec`
+  会被算进 `deploy` 节点的 `timeout_sec: 1800`；配到 15×20=300 秒是安全的，
+  但配成 100×60 会让 deploy 先撞节点超时而不是给出「设备没起来」。这条边界
+  没做一致性校验（同 ISSUE-BUILD-LONG-TASK-1 一类的「三层时间预算」问题）。
+
+## ISSUE-SRV-VIC-1 平台文档把 `/srv/vic` 当交付通道，等于教人往公共下载目录放包
+
+**现象**：真机验证 bug 20861 时，179 MB 的修复镜像被 `cp` 进编译机的
+`/srv/vic/`，两次（`...-191f32c842-S5860.bin`、`...-e170686def-S5860.bin`），
+当晚被用户质问「为什么还是把新镜像发布到了 srv/vic」。
+
+**为什么这是错的**：`/srv` 是 Apache `DocumentRoot`、`/home/tftp` 也软链到它，
+`/srv/vic` 权限 `0777 tftp:users` 可写，于是：
+
+1. 任何人都能 `http://<build-host>/vic/xxx.bin` 不鉴权下载未发布的 bug 修复镜像；
+2. 直接违反「只操作自己目录下的文件」这条约束。
+
+**根因在文档，不在当事人**：`docs/HARNESS_INTEGRATION.md` 把 `/srv/vic` 写成
+首选通道（「文件放在 `/srv/vic/x` 时，http 路径是 `/vic/x`」），`schemas/bug_fix_input.json`
+的 `source_url` 描述、`tools/gen_env_docs.py` 与 `README.md` 的示例全都举着
+`http://build-host/vic/PicOS.bin`。示例是最强的行为引导，照抄示例就会踩线。
+
+**当时其实有更好的路**：设备侧 `curl 7.88.1` 的 `Protocols:` 明确含 `sftp`
+（`libssh2/1.10.0`），`sftp://<user>@<build-host>/home/<user>/pkgs/x.bin` 直接可用，
+不需要编译机起任何服务；用户家目录天然只对自己可见。
+
+**修法**：
+1. `docs/HARNESS_INTEGRATION.md` 的交付通道段整段改写为「用 `sftp://`，落点在自己
+   家目录」，并加一条「不要用 `/srv`」的说明；两处 `upgrade_cmd` 示例同步换掉。
+2. `schemas/bug_fix_input.json` 的 `source_url.description` 改为首选 sftp，
+   并说明「http/tftp 指向 `/srv` 时虽然能下，但不要往那里放包」。
+3. `tools/gen_env_docs.py` 的示例与 `README.md` 的字段表同步改；重跑
+   `python tools/gen_env_docs.py` 生成 `docs/CONFIG.md` 与 `.env.example`。
+4. 本条 ISSUE 所在文档里那段「文件放在 `/srv/vic/x` 时……」的历史记录加注说明，
+   保留事实但标明落点已改。
+
+**仍未覆盖**：
+1. 没有机制强制阻止写入：`/srv/vic` 依然 777 可写，发现只能靠人看。给该目录
+   收权限（比如改成 `tftp:users` 且 750）属环境变更，需运维配合，未做。
+2. 历史 run 的 `source_url` 仍可能指向 `/srv/vic`（如 `run_bdc53b5655f145ce`），
+   用 `provide_info` 改输入即可，平台不会自动纠正。
 
 ## 仍未处理（记录在案，未纳入本轮）
 
