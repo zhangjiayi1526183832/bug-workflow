@@ -427,6 +427,9 @@ nodes:
         plan: "{{ nodes.plan_fix.output }}"
         applied: "{{ nodes.apply_fix.output }}"
         diff: "{{ nodes.collect_diff.output }}"
+        verify: "{{ nodes.verify_fix.output }}"
+        regression: "{{ nodes.regression.output }}"
+        repo: "{{ nodes.prepare_repo.output }}"
 
   # 16. 交付：把 worktree 路径摆在最后一屏（用户 m14591 第 3 条：好去提交）。
   #     仍然是「保留修改、不 commit」，只是把「去哪儿提交」显式写出来。

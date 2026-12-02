@@ -160,3 +160,26 @@ def test_production_handoff_prints_the_worktree_path() -> None:
     node = wf.node("handoff")
     assert node.capability == "handoff.report", "交付节点必须报 worktree，不能是空 noop"
     assert node.type == "capability"
+
+
+def test_production_summary_binds_verify_and_regression() -> None:
+    """不绑 verify/regression，交付报告会把「跑过了」印成「未运行」。"""
+    from bugfix.engine.loader import load_workflow_def
+
+    wf, _ = load_workflow_def("definitions/bug_fix.yaml")
+    bindings = wf.node("summary").params["bindings"]
+    for key in ("verify", "regression", "repo"):
+        assert key in bindings, f"summary 少了 {key} 绑定"
+
+
+def test_dropping_the_verify_binding_is_what_prints_not_run() -> None:
+    """去掉 verify 绑定，「修复验证判定」那行就印成「未运行」——这条绑定确实有用。"""
+    from bugfix.capabilities.summary import render_summary
+
+    def line(text: str) -> str:
+        return next(x for x in text.split("\n") if "修复验证判定" in x)
+
+    with_verify = render_summary({"inputs": {"bug_id": "1", "title": "t"}, "verify": {"verdict": "pass"}})
+    without = render_summary({"inputs": {"bug_id": "1", "title": "t"}})
+    assert "pass" in line(with_verify)
+    assert "未运行" in line(without)

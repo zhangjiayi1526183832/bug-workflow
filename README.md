@@ -245,11 +245,11 @@ bugfix_get_run(run_id)                  → WAITING_FOR_REVIEW
 bugfix_list_artifacts(run_id)           → 报告、补丁、构建产物、拓扑快照
 ```
 
-### 完整走一遍：修 bug 20861，用 dut3 验证
+### 完整走一遍：修一个 bug，用 dut3 验证
 
 装上 MCP、把上一节的项目级提示词放进 `AGENTS.md` 之后，你只需要说这一句：
 
-> 用 bug-workflow 修一下 bug 20861，仓库 `/home/builder/repos/your-repo`，用 dut3 验证。
+> 用 bug-workflow 修一下 bug 123456，仓库 `/home/builder/repos/your-repo`，用 dut3 验证。
 
 底下发生的事（也是 Agent 会做的事）：
 
@@ -257,7 +257,7 @@ bugfix_list_artifacts(run_id)           → 报告、补丁、构建产物、拓
 
 | 你说了 | 落到哪里 |
 |---|---|
-| bug 20861 | `bug_id="20861"` |
+| bug 123456 | `bug_id="123456"` |
 | `/home/builder/repos/your-repo` | `repo`、`base_ref="main"` |
 | 用 dut3 验证 | `device="dut3"` |
 
@@ -272,8 +272,8 @@ bugfix_list_artifacts(run_id)           → 报告、补丁、构建产物、拓
 
 ```json
 {
-  "bug_id": "20861",
-  "title": "MLAG design: packet loss",
+  "bug_id": "123456",
+  "title": "<Bugzilla 上的标题>",
   "repo": "/home/builder/repos/your-repo",
   "base_ref": "main",
   "device": "dut3",
@@ -395,7 +395,7 @@ DSH 用户放项目根的 `AGENTS.md`；Codex 用户放 `<repo>/AGENTS.md` 或 `
 
 装好之后，日常只需要说一句：
 
-> 用 bug-workflow 修一下 bug 20861，仓库 `/home/builder/repos/your-repo`，用 dut3 验证。
+> 用 bug-workflow 修一下 bug 123456，仓库 `/home/builder/repos/your-repo`，用 dut3 验证。
 
 Agent 会自己走完建运行 → 领任务 → 改代码 → 等平台编译部署 → 交结果。它不需要你教流程，流程在平台上。
 
@@ -481,8 +481,8 @@ bugfix_list_runs()                     # 忘了 run_id 时先列出来
 
 | 字段 | 必填 | 说明 | 示例 |
 |---|---|---|---|
-| `bug_id` | ✅ | Bugzilla 缺陷号 | `"20861"` |
-| `title` | ✅ | 缺陷标题 | `"MLAG design: packet loss"` |
+| `bug_id` | ✅ | Bugzilla 缺陷号 | `"123456"` |
+| `title` | ✅ | 缺陷标题 | `"<Bugzilla 上的标题>"` |
 | `description` | | 缺陷正文 | |
 | `component` | | Bugzilla Component，影响分析路由 | `"MLAG"` |
 | `version` | | 发现版本 | `"main"` |
