@@ -640,6 +640,27 @@ def test_api_routes_not_shadowed_by_static_mount(env):
 # --------------------------------------------------------------------------
 
 
+def test_detail_pane_never_collapses_under_the_sidebar(env):
+    """详情区必须有保底宽度并按自身宽度自适应，否则侧栏一拖宽就压住右半边。
+
+    用户反馈：侧栏拉长后「直接覆盖右边部分的上半部分」。根因不是层级，
+    而是详情区被压到几十像素后，里面写死 320px 的产物列和不肯换行的日志行
+    仍按原尺寸排版，溢出压到相邻区域。锁四件事：
+    —— CSS 给侧栏加上限，给详情区留出保底宽度；
+    —— JS 的 clamp 与 CSS 用同一个保底值，否则两处会各让一步；
+    —— 判定自适应要看详情区自身宽度，不是窗口宽度（窗口没变，侧栏在变）；
+    —— 变窄时上下堆叠，且产物列不再写死像素。
+    """
+    client, _ = env
+    html = client.get("/").text
+    assert "max-width: min(70vw, 100vw - 440px)" in html
+    assert "const MIN_DETAIL = 440;" in html
+    assert "window.innerWidth - MIN_DETAIL" in html
+    assert "new ResizeObserver(fit).observe(detail)" in html
+    assert ".detail.compact .lower { flex-direction: column; }" in html
+    assert "width: 320px" not in html
+
+
 def test_tick_advances_running_run_and_tolerates_empty_store(env):
     """后台心跳 ``runtime.tick()``：空库不炸，端点链路随之可用。
 

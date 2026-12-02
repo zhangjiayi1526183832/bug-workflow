@@ -5749,6 +5749,58 @@ Rtrmgr is not ready
 2. 历史 run 的 `source_url` 仍可能指向 `/srv/vic`（如 `run_bdc53b5655f145ce`），
    用 `provide_info` 改输入即可，平台不会自动纠正。
 
+## ISSUE-UI-LAYOUT-1：侧栏拖宽后详情区被压塌，上半部分被内容覆盖
+
+**现象。** 用户反馈两条：①Web 控制台「UI 太丑」；②「左边侧栏拉伸时，拉长会直接
+覆盖右边部分的上半部分」。复现（Chrome CDP，视口 1100x760，侧栏拖到 clamp 上限
+770px）：详情区只剩 330px，`#log` 的 `clientWidth` 是 **24px**，日志文字竖排换行、
+标题「事件日志（增量）」被挤成三行；视口 1440x860 拖到上限 984px 时 `#log` 只有
+106px。用户看到的「覆盖上半部分」就是这种压塌后的溢出观感。
+
+**根因（三件叠加，都不是层级问题）。**
+
+1. `aside` 的上限只有 `max-width: 70vw`。1440 视口下侧栏能到 984px，只剩 440px
+   给详情区，而 70vw 这个数跟「详情区到底需要多宽」没有任何关系。
+2. `section.detail` 里三段（`.run-head`、节点条、`.lower`）**没有一个带
+   `min-height: 0` + 自己的滚动容器**，头部又是不换行的 grid，详情区一变窄，
+   头部就被撑高，把下面的区块顶出可视区。
+3. `.lower` 写死 `display: flex` + `.col.arts { width: 320px; flex: 0 0 auto }`。
+   详情区 330px 时产物列仍要占 320px，日志列被判成「剩下多少算多少」——24px。
+
+**修法。**
+
+- CSS 给侧栏加上限 `max-width: min(70vw, 100vw - 440px)`；JS 的 `initSplitter`
+  用同一个保底值 `const MIN_DETAIL = 440;` 参与 clamp
+  （`Math.min(window.innerWidth * 0.7, window.innerWidth - MIN_DETAIL)`）。
+  两处数值必须同源，否则拖到底时 CSS 和 JS 各让一步，还是能压塌。
+- 详情区三段各自独立：`.run-head { flex: 0 0 auto; max-height: 46%; overflow-y: auto }`、
+  `.strip { flex: 0 0 auto; max-height: 40%; min-height: 0 }`、`.lower { flex: 1 1 auto;
+  min-height: 0 }`。兄弟节点不再可能溢出压到彼此身上。
+- 自适应判定看**详情区自身宽度**，不看窗口宽度（窗口没变、侧栏在变）：
+  `initDetailFit()` 用 `ResizeObserver` 观察 `#detail`，`< 720px` 时加 `.compact`。
+  `.detail.compact .lower { flex-direction: column }`，产物列转
+  `width: auto; max-height: 40%`，产物行改成 `flex: 1 1 190px` 的卡片流。
+- 顺带改版：状态徽标改中文短名 + 圆点 + `title` 保留原枚举值；`.meta` 改
+  `grid-template-columns: repeat(auto-fit, minmax(158px, 1fr))`；节点条加进度条与
+  「悬停查看耗时与错误」；日志行 hover 高亮；产物两行式（mime · size · 时间）；
+  顶栏按钮收进分段控件。
+
+**用例（1 例）。** `tests/unit/test_api.py::test_detail_pane_never_collapses_under_the_sidebar`
+锁住 `max-width: min(70vw, 100vw - 440px)`、`const MIN_DETAIL = 440;`、
+`window.innerWidth - MIN_DETAIL`、`new ResizeObserver(fit).observe(detail)`、
+`.detail.compact .lower { flex-direction: column; }`，并要求 `width: 320px`
+不再出现（防止把死宽改回去）。
+
+**变异验证。** 把 `index.html` 还原成 `HEAD` 版本 →
+`test_detail_pane_never_collapses_under_the_sidebar` 红
+（`tests/unit/test_api.py:656`，`assert 'max-width: min(70vw, 100vw - 440px)' in '<!DOCTYPE html>...'`）；
+恢复后 39 passed。
+
+**仍未覆盖。** ①只做了 Chrome 桌面端三个视口（1440x900 / 上限 984px / 1100x560 短屏）
+的截图核对，Safari 与 Firefox 的 `ResizeObserver` 行为没验；②触摸板双指拖动分隔条
+的手感没做真机验证，只验了 `mousedown` + `mousemove`；③`.compact` 的 720px 阈值是
+按截图目测定的，没有对照真实产物名长度做回归。
+
 ## 仍未处理（记录在案，未纳入本轮）
 
 无。本轮清单已全部收口。
