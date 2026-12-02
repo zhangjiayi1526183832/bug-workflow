@@ -506,26 +506,28 @@ curl -sS --fail --tftp-blksize 512 -T /home/dev/.../build/PicOS-x86h.bin tftp://
 # bug_fix_input
 {
   "deploy_method": "pull",
-  "source_url": "http://192.0.2.16/vic/PicOS-x86h.bin",
+  "source_url": "sftp://dev@192.0.2.16/home/dev/pkgs/PicOS-x86h.bin",
   "deploy_dest": "/data/PicOS-x86h.bin",
   "deploy_verify_cmd": "show version",
   "expect_version": "9.8.7"
 }
 ```
 
-编译机的 http 与 tftp 是**同一个目录**，所以两种地址都能用：
+**用 `sftp://`，落点在自己的家目录**：
 
-| 方式 | 地址写法 | 编译机侧配置 |
-| --- | --- | --- |
-| http | `http://<build-host>/vic/PicOS.bin` | Apache `DocumentRoot /srv` |
-| tftp | `tftp://<build-host>/vic/PicOS.bin` | `TFTP_DIRECTORY=/home/tftp` 且 `/home/tftp -> /srv` |
+```yaml
+"source_url": "sftp://dev@build-host/home/dev/pkgs/PicOS-x86h.bin"
+```
 
-文件放在 `/srv/vic/x` 时，http 路径是 `/vic/x`，tftp 路径是 `vic/x`。
+设备侧 `curl` 带 libssh2，`sftp` 直接可用，不需要编译机额外起服务。文件放在
+自己家目录下，谁的包谁管。
 
-**编译机上没有 ftp 服务端**（21 端口 `Connection refused`，`vsftpd`/`proftpd`/
-`pure-ftpd` 都没装），所以 `curl -u ftp://` 目前无服务端可连；要用就得先在编译机
-装一个，属环境变更。设备侧 curl 的 `Protocols:` 同时含 http/https/ftp/tftp，
-换协议不用换工具。
+**不要用 `/srv`**。`/srv` 是 Apache 的 `DocumentRoot`、`/home/tftp` 也软链到它，
+`/srv/vic` 虽然是 777 可写，但那是公共下载目录：放进去的包对内网任何人不鉴权
+可下，也踩了「只操作自己目录」的约束。探针、软链、临时包一律不放。
+
+**编译机上没有 ftp 服务端**（21 端口 `Connection refused`），`ftp://` 无服务端
+可连。
 
 **pull 必须有设备通道**：没有 `verify_target` 时报 `MISSING_DEVICE_CHANNEL`，
 而不是退化成在控制机上执行。理由是通道错了比报错更危险——`curl` 在控制机上会
@@ -607,7 +609,7 @@ sleep 1800
 
 ```yaml
 deploy_method: pull
-source_url: http://<build-host>/vic/PicOS-9.8.7-....bin
+source_url: sftp://<user>@<build-host>/home/<user>/pkgs/PicOS-9.8.7-....bin
 deploy_dest: /data/PicOS-9.8.7-....bin
 deploy_verify_cmd: "cli -c 'show version'"
 expect_version: "9.8.7"
@@ -622,7 +624,7 @@ expect_version: "9.8.7"
 
 ```yaml
 deploy_method: pull
-source_url: http://<build-host>/vic/PicOS-9.8.7-....bin
+source_url: sftp://<user>@<build-host>/home/<user>/pkgs/PicOS-9.8.7-....bin
 deploy_dest: /data/PicOS-9.8.7-....bin
 upgrade_cmd: "sudo upgrade /data/PicOS-9.8.7-....bin"   # 新增
 reconnect_wait_sec: 300    # 可选，默认 300
