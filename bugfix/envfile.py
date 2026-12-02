@@ -152,7 +152,26 @@ PARAM_SPECS: tuple[ParamSpec, ...] = (
     ParamSpec("BUGFIX_BACKOFF_SEC", "str", "5,30", "重试退避秒数，逗号分隔"),
     ParamSpec("BUGFIX_AGENT_LEASE_SEC", "int", 1800, "agent 任务租约时长"),
     ParamSpec("BUGFIX_DEVICE_LOCK_TTL_SEC", "int", 1800, "设备锁 TTL"),
+    ParamSpec(
+        "BUGFIX_RUN_LOCK_TTL_SEC",
+        "int",
+        300,
+        "推进租约 TTL；进程被杀后最多这么久，那个 run 就能被别的进程接手",
+    ),
+    ParamSpec(
+        "BUGFIX_RUN_LOCK_WAIT_SEC",
+        "int",
+        30,
+        "交付 agent 结果时最多等多久让正在推进的进程让路；等不到就报错可重试",
+    ),
     ParamSpec("BUGFIX_MAX_LEASE_EXPIRIES", "int", 3, "agent 租约最多过期几次"),
+    ParamSpec(
+        "BUGFIX_MAX_ADVANCE_FAILURES",
+        "int",
+        3,
+        "同一 run 连续推进失败几次后判 FAILED；设为 1 表示一次失败即认命。"
+        "这不是重试次数——每次失败本身已经由调度心跳在下一轮自动重试",
+    ),
     ParamSpec(
         "BUGFIX_RECONNECT_WAIT_SEC",
         "int",

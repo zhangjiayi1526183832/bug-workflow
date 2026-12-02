@@ -156,7 +156,26 @@ def test_exact_version_passes(tmp_path) -> None:  # noqa: ANN001
 
     assert result.ok, (result.error and result.error.message) or result.summary
     assert result.outputs["version_match"] == "exact"
-    assert result.outputs["version_token"] == "9.8.7-fixbug-18897-EC1/bdc7bfe9b1"
+    assert result.outputs["version_value"] == "9.8.7-fixbug-18897-EC1/bdc7bfe9b1"
+
+
+def test_the_version_field_is_not_named_like_a_secret() -> None:
+    """版本串的字段名不能含 `token`——它会在 API 层被抹成 `***`。
+
+    2026-12-01 真机踩到的：`deploy` 的 outputs 里字段原本叫 `version_token`，
+    而 `redact.py` 的 `SENSITIVE_KEY_PATTERN` 是按**键名**判敏感的（含 `token`
+    就抹）。结果是「部署明明成功、版本也对上了」，但 `GET /api/runs/{id}`
+    返回的 `version_token` 是 `***` —— 恰恰是排查版本不符时最该读的字段。
+
+    修法是改字段名，不是放宽脱敏规则：放宽 `token` 会让真正的
+    `claim_token` / `access_token` 一起漏出来。
+    """
+    from bugfix.engine.redact import is_sensitive_key
+
+    assert is_sensitive_key("version_value") is False
+    # 这条不是在夸旧名字好，而是钉住「为什么当初会被抹」这个前提；
+    # 哪天匹配规则变了，这里会红，提醒重新评估改名是否还必要。
+    assert is_sensitive_key("version_token") is True
 
 
 def test_prefix_only_match_passes_but_says_so(tmp_path) -> None:  # noqa: ANN001

@@ -28,14 +28,31 @@ HTTP 响应里**。
 ``_run_capability`` 里**重新插值**得到的那一份，与这里落库的副本是两个对象，
 所以抹掉不会让命令少一个参数。
 
+URL 里的凭据单独处理
+====================
+
+只按键名判敏感会漏掉一整类真泄漏：**凭据写在 URL 的 userinfo 里**。
+``source_url: "sftp://alice:hunter2@host/pkg.bin"`` 这个键名完全无辜，
+值里却带着明文密码。这类字段在真实使用里很常见（部署源、制品库、
+镜像仓库），而 ``redact.py`` 原先对它零防护。
+
+2026-12-01 实测：``run_37d58bbb9c544605`` 的 ``bug_input_json`` 与
+``node_run.input_json`` 都能查到 ``userinfo`` 形式的明文口令，
+键名是 ``source_url``。所以现在对**所有字符串值**额外做一次
+URL 凭据替换（见 :data:`URL_CREDENTIAL_PATTERN`）。
+
 已知局限
 ========
 
-1. 只按**键名**判敏感，不扫描值的内容。若密码被拼进某个字符串值
-   （例如 ``commands: ["user admin password hunter2"]``），本模块看不出来。
+1. 键名只认「像凭据的字段名」，URL 只认 ``scheme://user:pass@`` 形式。
+   除此之外拼在字符串里的口令（例如 ``commands: ["user admin password hunter2"]``）
+   仍然看不出来——扫「什么算口令」需要语义判断，那件事本模块不做。
 2. 只处理节点参数（``node_run.input_json``）。``workflow_run.bug_input_json``
    不在此处理——那里若放凭据，跑起来后能力就读不到了（它靠这份数据插值）。
    正确做法是凭据走节点参数或环境变量，不要走 ``bug_input``。
+   （注：``bug_input`` 里的 URL 凭据泄漏是另一个问题，见
+   ``ISSUE-CRED-IN-URL-1``；那里的修法是调用方别把口令写进 URL，
+   不是在这里抹掉——抹掉 ``bug_input`` 会让下游拿不到真实地址。）
 """
 
 from __future__ import annotations
@@ -46,8 +63,10 @@ from typing import Any
 __all__ = [
     "REDACTED",
     "SENSITIVE_KEY_PATTERN",
+    "URL_CREDENTIAL_PATTERN",
     "is_sensitive_key",
     "redact_params",
+    "redact_text",
     "redacted_keys",
 ]
 
@@ -79,6 +98,19 @@ def is_sensitive_key(name: Any) -> bool:
     return bool(SENSITIVE_KEY_PATTERN.search(name))
 
 
+#: URL 里的 ``user:password@`` 段；无口令的 ``ssh://git@host/x`` 不会误伤。
+URL_CREDENTIAL_PATTERN = re.compile(
+    r"\b([A-Za-z][A-Za-z0-9+.\-]*://[^\s:/@]+):(?!\*{3}@)[^\s/@]+@"
+)
+
+
+def redact_text(text: str) -> str:
+    """把 URL userinfo 里的口令换成 ``***``。只做这一件事，不猜「像不像密码」。"""
+    if not isinstance(text, str) or "://" not in text:
+        return text
+    return URL_CREDENTIAL_PATTERN.sub(lambda m: f"{m.group(1)}:{REDACTED}@", text)
+
+
 def redact_params(value: Any, *, _depth: int = 0) -> Any:
     """返回脱敏后的**副本**，不修改入参。
 
@@ -88,6 +120,9 @@ def redact_params(value: Any, *, _depth: int = 0) -> Any:
 
     ``max_depth`` 保护：参数理论上可以是任意 JSON，环状引用在 JSON 里
     不存在，但把深度限死能避免病态输入把栈打爆。
+
+    字符串叶子还会再过一遍 :func:`redact_text`，把 URL userinfo 里的
+    口令抹掉（键名对了但值里带凭据的那类泄漏）。
     """
     if _depth > 32:
         return value
@@ -101,6 +136,8 @@ def redact_params(value: Any, *, _depth: int = 0) -> Any:
         return out
     if isinstance(value, (list, tuple)):
         return [redact_params(v, _depth=_depth + 1) for v in value]
+    if isinstance(value, str):
+        return redact_text(value)
     return value
 
 
@@ -112,6 +149,9 @@ def redacted_keys(value: Any, *, _depth: int = 0) -> list[str]:
     和我给的不一样」，又不需要把值本身写出来。
 
     路径里的列表下标用 ``[i]``，例如 ``steps[2].password``。
+
+    键名不像凭据、但值里含 URL 口令的字段也会列出来（路径后加 ``(url)``），
+    否则日志会说「本次没抹任何东西」而库里其实被改过——那种不一致比不抹更难查。
     """
     found: list[str] = []
     if _depth > 32:
@@ -125,6 +165,8 @@ def redacted_keys(value: Any, *, _depth: int = 0) -> list[str]:
     elif isinstance(value, (list, tuple)):
         for i, v in enumerate(value):
             found.extend(f"[{i}]{_join(p)}" for p in redacted_keys(v, _depth=_depth + 1))
+    elif isinstance(value, str) and redact_text(value) != value:
+        found.append("(url)")
     return found
 
 

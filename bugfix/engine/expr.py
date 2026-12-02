@@ -341,11 +341,7 @@ def _compare(op: str, a: Any, b: Any) -> bool:
 
 
 def _contains(needle: Any, haystack: Any, *, negate: bool) -> bool:
-    """``x in y`` / ``x not in y``。
-
-    右侧取不到时抛 ExprError（不是「不在里面」）：`result.verdict in [...]`
-    里的 result 拼错时，返回 False 会让人以为「判定值不对」，实际是路径写错了。
-    """
+    """``x in y``。右侧为 null 时抛错而非返回 False——路径拼错不该表现成「判定值不对」。"""
     if haystack is None:
         raise ExprError("`in` 右侧为 null，无法判断成员关系（路径是否拼错？）")
     if isinstance(haystack, str):

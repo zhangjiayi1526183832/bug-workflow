@@ -38,7 +38,13 @@ from bugfix.contracts import CapabilityResult, RunStatus
 from bugfix.db.store import Store
 from bugfix.engine.engine import Engine
 from bugfix.engine.loader import load_workflow_def_text
-from bugfix.engine.redact import REDACTED, is_sensitive_key, redact_params, redacted_keys
+from bugfix.engine.redact import (
+    REDACTED,
+    is_sensitive_key,
+    redact_params,
+    redact_text,
+    redacted_keys,
+)
 
 SECRET = "SUPERSECRET-do-not-store-me"
 
@@ -124,6 +130,22 @@ class _SecretProbe:
     def run(self, ctx: Any, params: dict[str, Any]) -> CapabilityResult:
         self.seen = dict(params)
         return CapabilityResult(ok=True, summary="ok", outputs={})
+
+
+class _EchoProbe:  # 名字带 _cred 后缀：与 test_node_titles.py 的 t.echo 区分
+    """把输入原样回吐成输出，模拟 ``intake.normalize`` 那类「回显型」节点。
+
+    这类节点最容易被脱敏漏掉：凭据从 ``bug_input`` 抄进 ``context``，
+    再抄进 ``node_run.output_json``，三份副本全是明文。
+    """
+
+    name = "t.echo_cred"
+
+    def run(self, ctx: Any, params: dict[str, Any]) -> CapabilityResult:
+        bug = dict(params.get("bug") or {})
+        return CapabilityResult(
+            ok=True, summary="echo", outputs={"normalized_inputs": bug, "normalized": bug}
+        )
 
 
 # 注意别用 str.format 拼这段 YAML：里面的 {kind: local} 会被当成占位符。
@@ -265,3 +287,245 @@ def test_api_run_detail_never_returns_plaintext_secret(
     body = resp.text
     assert SECRET not in body, "API 响应里仍有明文密码"
     assert resp.json()["node_runs"][0]["input"]["scp_password"] == REDACTED
+
+
+# ------------------------------------------------------------------ URL 里的凭据
+
+#: 键名完全无辜、口令藏在值里的那类泄漏。2026-12-01 实测：
+#: ``run_37d58bbb9c544605`` 的 ``bug_input_json`` 里就有这样一条
+#: ``source_url``（``sftp://用户:口令@主机/...``），键名不含任何敏感词，
+#: 旧实现整套脱敏对它零效果。
+#: URL 里那一段口令单独取出来，断言时按「口令」而不是按「整串」找：
+#: 整串匹配会漏掉「口令被搬到另一个字段」的情况。
+URL_CRED = "hunter2-do-not-store"
+URL_WITH_SECRET = f"sftp://buildbot:{URL_CRED}@example.internal/srv/pkg.bin"
+
+#: 把输入原样回吐一趟的能力定义：模拟 ``intake.normalize`` 的 ``normalized`` 输出。
+#: 这类「回显型」节点会把凭据从 ``bug_input`` 再抄一份进 ``context`` 与
+#: ``node_run.output_json``，是脱敏最容易漏掉的一批出口。
+ECHO_YAML = """
+id: echo_flow
+version: 1
+order: [echo]
+targets:
+  control_local:
+    kind: local
+nodes:
+  echo:
+    type: capability
+    capability: t.echo_cred
+    params:
+      bug: "{{ inputs }}"
+"""
+
+
+def test_plain_url_credentials_are_removed_from_any_string() -> None:
+    """纯函数层：只认 URL userinfo 语法，不猜别的。"""
+    assert SECRET not in redact_text(URL_WITH_SECRET)
+    assert redact_text(URL_WITH_SECRET) == (
+        "sftp://buildbot:***@example.internal/srv/pkg.bin"
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # 没有口令的 userinfo 不该被动（``git@host:repo`` 是日常写法）
+        "ssh://git@example.internal/repo.git",
+        "https://example.internal/vic/pkg.bin",
+        "git@example.internal:pub/pcre2",
+        # 已经被抹过的不要二次处理，否则每次读都改一遍字符串
+        "sftp://buildbot:***@example.internal/srv/pkg.bin",
+        "没有 URL 的普通文本",
+    ],
+)
+def test_redact_text_leaves_harmless_strings_alone(text: str) -> None:
+    assert redact_text(text) == text
+
+
+def test_redact_params_reaches_url_credentials_under_an_innocent_key() -> None:
+    """键名不是凭据、值是 URL —— 必须靠值扫描兜住。"""
+    out = redact_params({"source_url": URL_WITH_SECRET})
+    assert "hunter2-do-not-store" not in out["source_url"]
+    assert out["source_url"].startswith("sftp://buildbot:***@")
+
+
+def test_redacted_keys_reports_url_credentials_too() -> None:
+    """日志里要能解释「这次抹了什么」，否则排查看不出参数被改过。"""
+    keys = redacted_keys({"source_url": URL_WITH_SECRET})
+    assert "source_url.(url)" in keys
+
+
+def test_url_credentials_in_bug_input_never_reach_the_api(
+    tmp_path: Path, probe: _SecretProbe
+) -> None:
+    """``bug_input`` 是第三处出口：库里有原值，浏览器不许看到。
+
+    注意这里断的是**两个不同的问题**：
+    1. 库里保留原值（能力还要用它去下载，抹掉就下载不了了）；
+    2. 出站视图（列表与详情）必须抹掉。
+    """
+    defs = tmp_path / "defs"
+    defs.mkdir()
+    (defs / "url_flow.yaml").write_text(SECRET_YAML, encoding="utf-8")
+
+    runtime = build_runtime(tmp_path / "url.sqlite3", defs, tmp_path / "artifacts")
+    app = create_app(runtime, scheduler_interval=None)
+    client = TestClient(app)
+    created = client.post(
+        "/api/runs",
+        json={"bug_input": {"bug_id": "B-1", "title": "t",
+                            "source_url": URL_WITH_SECRET}},
+    )
+    assert created.status_code == 201, created.text
+    run_id = created.json()["id"]
+
+    # 1) 库里仍是原值 —— 能力要靠它
+    stored = runtime.store.get_run(run_id)
+    assert stored["bug_input"]["source_url"] == URL_WITH_SECRET
+
+    # 2) 列表与详情都不许带口令
+    listed = client.get("/api/runs").text
+    assert "hunter2-do-not-store" not in listed, "列表视图泄漏了 URL 里的口令"
+    detail = client.get(f"/api/runs/{run_id}")
+    assert detail.status_code == 200, detail.text
+    assert "hunter2-do-not-store" not in detail.text, "详情视图泄漏了 URL 里的口令"
+    assert detail.json()["bug_input"]["source_url"].startswith("sftp://buildbot:***@")
+
+
+def test_run_created_event_does_not_carry_url_credentials(tmp_path: Path) -> None:
+    """``run.created`` 事件里塞的是 ``bug_input`` 的整份副本。
+
+    它是第四处出口：``GET /api/runs/{id}/logs`` 会把这些 payload 原样返回，
+    而事件一旦写下就不再脱敏。所以写入端必须先抹——
+    ``bug_input_json`` 保留原值是另一回事（能力要用）。
+    """
+    defs = tmp_path / "defs"
+    defs.mkdir()
+    (defs / "secret_flow.yaml").write_text(SECRET_YAML, encoding="utf-8")
+    runtime = build_runtime(tmp_path / "ev.sqlite3", defs, tmp_path / "artifacts")
+    run = runtime.create_run(
+        {"bug_id": "B-1", "title": "t", "source_url": URL_WITH_SECRET},
+        def_id="secret_flow",
+    )
+    events, _ = runtime.store.list_events(run["id"])
+    # 有两条 run.created：store 那条只记 ``def_id``，runtime 那条带整份 input。
+    # 要检的是带 input 的那条，按 payload 内容挑而不是按下标——
+    # 下标会随事件写入顺序变化而静默失效。
+    created = [
+        e for e in events
+        if e["type"] == "run.created" and "input" in (e["payload"] or {})
+    ]
+    assert created, "没有带 input 的 run.created 事件，用例本身失效了"
+    blob = json.dumps(created[0]["payload"], ensure_ascii=False)
+    assert "hunter2-do-not-store" not in blob, "事件日志泄漏了 URL 里的口令"
+    assert "buildbot:***@" in blob
+
+    # 库里仍是原值 —— 能力要靠它下载
+    assert runtime.store.get_run(run["id"])["bug_input"]["source_url"] == URL_WITH_SECRET
+
+
+def test_context_and_node_output_are_redacted_too(tmp_path: Path) -> None:
+    """``context`` / ``node_runs[].output`` 是同一串凭据的另两个副本。
+
+    2026-12-01 实测：只抹 ``bug_input`` 之后，``GET /api/runs/{id}`` 仍从
+    ``context.intake.output.normalized_inputs.source_url``、
+    ``node_runs[*].output_json`` 与 ``node_runs[*].input_json`` 三处
+    原样返回明文。抹一半比不抹更难查——列表干净、点进去就有。
+    """
+    defs = tmp_path / "defs"
+    defs.mkdir()
+    # 一个把输入原样回吐的能力：模拟 intake.normalize 的 normalized 输出
+    (defs / "echo_flow.yaml").write_text(ECHO_YAML, encoding="utf-8")
+    registry.register(_EchoProbe())
+    runtime = build_runtime(tmp_path / "ctx.sqlite3", defs, tmp_path / "artifacts")
+    run = runtime.create_run(
+        {"bug_id": "B-2", "title": "t", "source_url": URL_WITH_SECRET},
+        def_id="echo_flow",
+    )
+    runtime.start_run(run["id"])
+
+    client = TestClient(create_app(runtime, scheduler_interval=None))
+    detail = client.get(f"/api/runs/{run['id']}").json()
+    blob = json.dumps(detail, ensure_ascii=False)
+    assert URL_CRED not in blob, "API 详情里仍有明文口令（context 或 node output）"
+    # 库里仍是原值 —— 能力要靠它
+    assert runtime.store.get_run(run["id"])["bug_input"]["source_url"] == URL_WITH_SECRET
+
+
+def test_mcp_get_run_does_not_leak_either(tmp_path: Path) -> None:
+    """MCP 的 ``bugfix_get_run`` 与 HTTP 详情是两条出口，必须各自抹。
+
+    历史教训：``bug_input`` 抹了、``context`` 忘了，于是「用 HTTP 看是干净的，
+    用 MCP 看是明文的」。两条出口共用同一份 run 视图才不会再分叉，但断言要
+    各写一遍——将来有人只改其中一条，用例得能红。
+    """
+    defs = tmp_path / "defs"
+    defs.mkdir()
+    (defs / "echo_flow.yaml").write_text(ECHO_YAML, encoding="utf-8")
+    registry.register(_EchoProbe())
+    runtime = build_runtime(tmp_path / "mcp.sqlite3", defs, tmp_path / "artifacts")
+    run = runtime.create_run(
+        {"bug_id": "B-3", "title": "t", "source_url": URL_WITH_SECRET},
+        def_id="echo_flow",
+    )
+    runtime.start_run(run["id"])
+
+    from bugfix.mcp import tools
+
+    view = tools.bugfix_get_run(runtime, run["id"])
+    blob = json.dumps(view, ensure_ascii=False)
+    assert URL_CRED not in blob, "MCP get_run 泄漏了 URL 里的口令"
+    assert ":***@" in json.dumps(view["bug_input"], ensure_ascii=False)
+
+
+def test_run_list_is_redacted_as_well(tmp_path: Path) -> None:
+    """列表出口最容易被忘：它返回的 ``context_json`` 是第三份副本。
+
+    2026-12-01 实测：详情抹干净之后，``GET /api/runs`` 仍从 ``context_json``
+    （整串 JSON）返回明文 —— 而列表恰恰是打开界面第一眼就看的东西。
+    """
+    defs = tmp_path / "defs"
+    defs.mkdir()
+    (defs / "echo_flow.yaml").write_text(ECHO_YAML, encoding="utf-8")
+    registry.register(_EchoProbe())
+    runtime = build_runtime(tmp_path / "list.sqlite3", defs, tmp_path / "artifacts")
+    run = runtime.create_run(
+        {"bug_id": "B-4", "title": "t", "source_url": URL_WITH_SECRET},
+        def_id="echo_flow",
+    )
+    runtime.start_run(run["id"])
+
+    client = TestClient(create_app(runtime, scheduler_interval=None))
+    body = client.get("/api/runs").json()
+    assert body["runs"], "列表空，用例本身失效"
+    blob = json.dumps(body, ensure_ascii=False)
+    assert URL_CRED not in blob, "列表视图泄漏了 URL 里的口令"
+
+
+def test_logs_endpoint_redacts_historical_events(tmp_path: Path) -> None:
+    """事件是**写入时定格**的，历史 run 的载荷永远带着当时的明文。
+
+    只改写入端救不了已经落库的那些，所以读出口也必须再抹一遍 ——
+    诊断代码跑过、库里已经脏了，是这类缺陷的常态而不是例外。
+    """
+    defs = tmp_path / "defs"
+    defs.mkdir()
+    (defs / "echo_flow.yaml").write_text(ECHO_YAML, encoding="utf-8")
+    registry.register(_EchoProbe())
+    runtime = build_runtime(tmp_path / "logs.sqlite3", defs, tmp_path / "artifacts")
+    run = runtime.create_run(
+        {"bug_id": "B-5", "title": "t", "source_url": URL_WITH_SECRET},
+        def_id="echo_flow",
+    )
+    runtime.start_run(run["id"])
+
+    client = TestClient(create_app(runtime, scheduler_interval=None))
+    body = client.get(f"/api/runs/{run['id']}/logs").json()
+    blob = json.dumps(body, ensure_ascii=False)
+    assert URL_CRED not in blob, "日志出口泄漏了口令"
+
+    from bugfix.mcp import tools
+
+    mcp_blob = json.dumps(tools.bugfix_get_logs(runtime, run["id"]), ensure_ascii=False)
+    assert URL_CRED not in mcp_blob, "MCP 日志出口泄漏了口令"

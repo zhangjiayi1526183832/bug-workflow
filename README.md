@@ -495,7 +495,7 @@ bugfix_list_runs()                     # 忘了 run_id 时先列出来
 | `build_command` | | 编译命令。给了就不查 skill | `"./build.sh s5860"` |
 | `build_artifact_globs` | | 产物 glob | `["build/*.bin"]` |
 | `deploy_method` | | `pull`（默认）/ `tftp` / `scp` / `usb` / `local` / `manual` | `"pull"` |
-| `source_url` | | `pull` 时设备下载的地址 | `"http://build-host.example.internal/vic/PicOS.bin"` |
+| `source_url` | | `pull` 时设备下载的地址 | `"sftp://user@build-host.example.internal/home/user/pkgs/PicOS.bin"` |
 | `deploy_dest` | | 落点（除 tftp 外必填），含义随 method 变 | `"/data/PicOS.bin"` |
 | `upgrade_cmd` | | 给了才真刷机 | `"sudo upgrade /data/PicOS.bin"` |
 | `deploy_verify_cmd` | | 回读版本的命令 | `"cli -c 'show version'"` |

@@ -111,7 +111,7 @@
     },
     "source_url": {
       "type": "string",
-      "description": "deploy_method=pull 时的下载地址，必须是设备能访问到的源（如 http://build-host/vic/PicOS.bin，或 tftp://build-host/vic/PicOS.bin）；编译机的 http 与 tftp 共用 /srv 目录"
+      "description": "deploy_method=pull 时的下载地址，必须是设备能访问到的源。首选 sftp://<user>@<build-host>/home/<user>/pkgs/PicOS.bin（设备自带 libssh2，包放在自己家目录）；http/tftp 指向 /srv 时虽然能下，但 /srv 是公共下载目录，不要往那里放包"
     },
     "deploy_dest": {
       "type": "string",

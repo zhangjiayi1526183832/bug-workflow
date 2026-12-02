@@ -96,7 +96,10 @@ python -m bugfix --mcp    # 启动时自动加载 .env
 | `BUGFIX_BACKOFF_SEC` | str | `5,30` | 重试退避秒数，逗号分隔 |
 | `BUGFIX_AGENT_LEASE_SEC` | int | `1800` | agent 任务租约时长 |
 | `BUGFIX_DEVICE_LOCK_TTL_SEC` | int | `1800` | 设备锁 TTL |
+| `BUGFIX_RUN_LOCK_TTL_SEC` | int | `300` | 推进租约 TTL；进程被杀后最多这么久，那个 run 就能被别的进程接手 |
+| `BUGFIX_RUN_LOCK_WAIT_SEC` | int | `30` | 交付 agent 结果时最多等多久让正在推进的进程让路；等不到就报错可重试 |
 | `BUGFIX_MAX_LEASE_EXPIRIES` | int | `3` | agent 租约最多过期几次 |
+| `BUGFIX_MAX_ADVANCE_FAILURES` | int | `3` | 同一 run 连续推进失败几次后判 FAILED；设为 1 表示一次失败即认命。这不是重试次数——每次失败本身已经由调度心跳在下一轮自动重试 |
 | `BUGFIX_RECONNECT_WAIT_SEC` | int | `300` | 刷机后每次探测 ssh 的间隔秒（默认 5 分钟） |
 | `BUGFIX_RECONNECT_ATTEMPTS` | int | `6` | 刷机后最多探测几次 |
 
@@ -193,7 +196,7 @@ BUGFIX_DEVICE_CREDENTIALS=dut1=pw-a,dut2=pw-a,dut3=pw-b,dut4=pw-b
 | 字段 | 说明 | 从哪来 |
 | --- | --- | --- |
 | `deploy_method` | 部署方式。pull = 设备自己从 source_url 下载（推荐：产物在编译机上，控制机看不到它）；tftp/scp = 由控制机推送到设备；usb/local = 拷到 U 盘挂载点 / 控制机本地目录（不经过设备通道）；manual = 人工刷机。无论哪种，落点都由 deploy_dest 给出（tftp 可省略）（取值：`pull` / `tftp` / `scp` / `usb` / `local` / `manual`） | 通常用默认 `pull` |
-| `source_url` | deploy_method=pull 时的下载地址，必须是设备能访问到的源（如 http://build-host/vic/PicOS.bin，或 tftp://build-host/vic/PicOS.bin）；编译机的 http 与 tftp 共用 /srv 目录 | 人填：编译机产物 URL |
+| `source_url` | deploy_method=pull 时的下载地址，必须是设备能访问到的源。首选 sftp://<user>@<build-host>/home/<user>/pkgs/PicOS.bin（设备自带 libssh2，包放在自己家目录）；http/tftp 指向 /srv 时虽然能下，但 /srv 是公共下载目录，不要往那里放包 | 人填：编译机产物 URL |
 | `deploy_dest` | 部署落点，所有推送类方式都读它，含义随 deploy_method 变：pull = 设备上的落地路径（如 /data/PicOS.bin）；scp = 设备上的目标路径；tftp = 设备上的远端文件名（相对 TFTP 根，可省略）；usb = U 盘挂载点下的目标路径；local = 控制机本地目标路径。除 tftp 外必填，缺了节点报 MISSING_DEPLOY_PARAM | 人填：设备上的落地路径 |
 | `upgrade_cmd` | 包下载完之后在设备上执行的刷机命令，例如 "sudo upgrade /data/PicOS.bin"。不填则只拉包不刷机。命令本身会因设备重启而断开连接，这属于预期。 | 人填：只在真要刷机时给 |
 | `reconnect_wait_sec` | 刷机后每次探测 ssh 是否恢复的间隔秒数，默认 300（五分钟）。仅在给了 upgrade_cmd 时有意义。 | 一般用默认 |
@@ -235,7 +238,7 @@ BUGFIX_DEVICE_CREDENTIALS=dut1=pw-a,dut2=pw-a,dut3=pw-b,dut4=pw-b
   "build_artifact_globs": [
     "build/*.bin"
   ],
-  "source_url": "http://build-host/vic/PicOS.bin",
+  "source_url": "sftp://user@build-host/home/user/pkgs/PicOS.bin",
   "deploy_dest": "/data/PicOS.bin",
   "deploy_verify_cmd": "cli -c 'show version'",
   "expect_version": "9.8.7",

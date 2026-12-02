@@ -227,8 +227,45 @@ def _probe_ok(result: ExecResult) -> bool:
 
     只认「退出码 0 且回显里有标记」：设备刚启动时 sshd 可能已经接受连接，但
     shell 还没准备好，命令会以空输出 + 非零退出收场——那不算恢复。
+
+    **这只是「传输层」的判据，不证明业务层可用。** PICOS 的 `echo` 早就通了，
+    而 `cli` 还要等 rtrmgr 加载完配置才肯接活儿（实测刷完机到 `show version`
+    能答要 4 分钟，期间报 `Rtrmgr is not ready` / `rtrmgr is loading
+    configuration`）。所以本函数判的是「可以开始问业务问题了」，不是
+    「业务问题已经有答案了」——真正的就绪由 `_await_verify_ready()` 判。
+    依据：ISSUE-DEPLOY-RTRMGR-1（真刷机 dut3 实测）。
     """
     return result.exit_code == 0 and "__bugfix_ready__" in (result.stdout or "")
+
+
+#: 设备 shell 通了但业务层还没起来时的典型回显（小写比较）。
+_RECONNECT_PENDING_PATTERNS = (
+    "rtrmgr is not ready",
+    "rtrmgr is loading",
+    "failed to register with router manager",
+    "shell can't login now",
+    "cannot login now",
+    "the picos cli can only be launched",
+    "connection refused",
+    "connection reset",
+    "connection closed",
+    "connection timed out",
+    "operation timed out",
+    "no route to host",
+    "network is unreachable",
+    "not ready",
+)
+
+
+def _verify_pending(result: ExecResult) -> bool:
+    """verify_cmd 这次是「设备还在起」还是「真失败」。True 表示值得再等一轮。"""
+    if result.exit_code == 0:
+        return False
+    text = f"{result.stderr or ''}\n{result.stdout or ''}".strip()
+    if not text:
+        return True
+    low = text.lower()
+    return any(pat in low for pat in _RECONNECT_PENDING_PATTERNS)
 
 
 def _resolve_wait_sec(params: dict[str, Any]) -> int:
@@ -434,19 +471,15 @@ def _build_command(params: dict[str, Any], method: str, source: str) -> tuple[st
         return f"cp -f {shlex.quote(source)} {shlex.quote(dest)}", "本地拷贝"
 
     if method == "pull":
-        # 「设备自己去源站拉包」：命令在**设备**上执行，源站是编译机的
-        # http/tftp/ftp。这解决的是「产物在编译机上，控制机却看不到它」——
-        # 见 ISSUE-DEPLOY-PULL-1。
+        # 命令跑在设备上，源站是编译机。见 ISSUE-DEPLOY-PULL-1。
         url = str(params.get("source_url") or params.get("url") or "").strip()
         if not url:
             return None, (
                 "pull 部署需要 params.source_url（设备能访问到的下载地址，"
-                "如 http://build-host/vic/PicOS.bin 或 tftp://build-host/vic/PicOS.bin）"
+                "如 sftp://user@build-host/home/user/pkgs/PicOS.bin）"
             )
         if not dest:
             return None, "pull 部署需要 params.dest（设备上的落地路径，如 /data/PicOS.bin）"
-        # 统一用 curl：设备上的 curl 同时支持 http/https/ftp/tftp（真机实测
-        # `Protocols:` 里四项都在），只依赖一个工具，少一条代码路径。
         extra = str(params.get("pull_curl_opts") or "").strip()
         opts = "-sS -fL" + (" " + extra if extra else "")
         return (
@@ -790,12 +823,45 @@ class DeployRunCapability(BaseCapability):
         # 不给 workdir：`workdir` 是**部署通道**的工作目录（ctx.workdir 来自部署
         # target），设备上没有这个目录，带过去会撞 ShellRunner 的 `exit 97`，
         # 让「校验命令本身没问题」被判成基础设施失败。
-        try:
-            ver = verify_runner.run(str(verify_cmd).strip(), timeout=min(timeout, 600))
-        except FileNotFoundError as exc:
-            return CapabilityResult.failure(
-                "SHELL_UNAVAILABLE", f"目标机无法启动 shell: {exc}", retryable=False
+        #
+        # ---- 3a) verify_cmd 本身也要等：shell 通了 != 业务层通了
+        #
+        # 实测（dut3 真刷机）：`echo __bugfix_ready__` 在第 1 次探测就通了，
+        # 而 `cli -c 'show version'` 报 `Rtrmgr is not ready`，设备还要再起
+        # 约 4 分钟才肯接活儿。只等 shell 的话，每次真刷机都必然「部署失败」，
+        # 而失败原因是「设备在正常启动」，让人对着一个假故障找原因。
+        # 依据：ISSUE-DEPLOY-RTRMGR-1。
+        verify_attempts = _resolve_attempts(params)
+        verify_attempts_used = 0
+        while True:
+            try:
+                ver = verify_runner.run(
+                    str(verify_cmd).strip(), timeout=min(timeout, 600)
+                )
+            except FileNotFoundError as exc:
+                return CapabilityResult.failure(
+                    "SHELL_UNAVAILABLE", f"目标机无法启动 shell: {exc}", retryable=False
+                )
+            verify_attempts_used += 1
+            if not _verify_pending(ver):
+                break
+            if verify_attempts_used >= verify_attempts:
+                logs.append(
+                    f"# 设备仍未就绪（已试 {verify_attempts_used} 次），"
+                    f"按失败处理：{(ver.combined() or '').strip()[:300]}"
+                )
+                break
+            logs.append(
+                f"# 设备尚未就绪（第 {verify_attempts_used}/{verify_attempts} 次）："
+                f"{(ver.combined() or '').strip()[:200]}，"
+                f"{reconnect_wait_sec}s 后再试"
             )
+            ctx.log_info(
+                f"[deploy] 设备尚未就绪，{reconnect_wait_sec}s 后重试校验 "
+                f"({verify_attempts_used}/{verify_attempts})"
+            )
+            _sleep(reconnect_wait_sec, sleep_override)
+            reconnect_waited_sec += float(reconnect_wait_sec)
 
         verify_output = ver.combined().strip()
         logs.append(f"$ {verify_cmd}")
@@ -807,12 +873,12 @@ class DeployRunCapability(BaseCapability):
         version_candidates = _version_candidates(verify_output)
         deployed_version = self._extract_version(verify_output, expect_s)
         version_match = ""
-        version_token = ""
+        version_value = ""
         if expect_s:
             for cand in version_candidates:
                 kind = _version_match(expect_s, cand)
                 if kind:
-                    version_match, version_token = kind, cand
+                    version_match, version_value = kind, cand
                     break
 
         if not ver.ok:
@@ -828,6 +894,9 @@ class DeployRunCapability(BaseCapability):
                 expected_version=expect_s,
                 verify_output=verify_output,
                 verify_exit_code=ver.exit_code,
+                # 失败时也要报「等了几轮」：否则「设备起得慢，你只等 3 分钟」
+                # 和「刷坏了」在报告里长得一模一样。
+                verify_attempts_used=verify_attempts_used,
                 log_artifact_id=log_ev.meta["rel_path"],
                 log_sha256=log_ev.meta["sha256"],
                 deploy_command=command,
@@ -850,6 +919,7 @@ class DeployRunCapability(BaseCapability):
                 version_match="",
                 verify_output=verify_output,
                 verify_exit_code=ver.exit_code,
+                verify_attempts_used=verify_attempts_used,
                 log_artifact_id=log_ev.meta["rel_path"],
                 log_sha256=log_ev.meta["sha256"],
                 deploy_command=command,
@@ -862,11 +932,11 @@ class DeployRunCapability(BaseCapability):
         if version_match in ("prefix", "contained"):
             logs.append(
                 f"# 版本只匹配到 {version_match}：期望 {expect_s!r}，"
-                f"设备实际 {version_token!r}（产品码/commit 未核到）"
+                f"设备实际 {version_value!r}（产品码/commit 未核到）"
             )
             ctx.log_warn(
                 f"[deploy] 版本只匹配到 {version_match}：期望 {expect_s!r}，"
-                f"设备实际 {version_token!r}"
+                f"设备实际 {version_value!r}"
             )
 
         log_ev = self._save_log(ctx, logs, device, "success", 0)
@@ -876,7 +946,7 @@ class DeployRunCapability(BaseCapability):
             "deployed_version": deployed_version,
             "expected_version": expect_s,
             "version_match": version_match,
-            "version_token": version_token,
+            "version_value": version_value,  # 不能叫 *_token，会被脱敏成 ***
             "version_candidates": version_candidates[:5],
             "verify_output": verify_output,
             "verify_exit_code": ver.exit_code,
@@ -894,6 +964,9 @@ class DeployRunCapability(BaseCapability):
             "upgrade_log_path": upgrade_log_path,
             "upgrade_submitted": upgrade_submitted,
             "reconnect_attempts_used": reconnect_attempts_used,
+            # verify_cmd 单独计数：它等的是「业务层就绪」，比 ssh 恢复晚几分钟，
+            # 两个数分开记才能区分「网络慢」和「设备起得慢」。
+            "verify_attempts_used": verify_attempts_used,
             "reconnect_wait_sec": reconnect_wait_sec,
             "reconnect_waited_sec": round(reconnect_waited_sec, 3),
             "reconnected": reconnected,
@@ -903,8 +976,8 @@ class DeployRunCapability(BaseCapability):
             summary += (
                 f"，已刷机并在第 {reconnect_attempts_used} 次探测等到设备恢复"
             )
-        if version_token:
-            summary += f"，设备回读版本 {version_token}"
+        if version_value:
+            summary += f"，设备回读版本 {version_value}"
             if version_match != "exact":
                 summary += f"（与期望只匹配到 {version_match}）"
         elif deployed_version:
