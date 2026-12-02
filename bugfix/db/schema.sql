@@ -118,6 +118,29 @@ CREATE TABLE IF NOT EXISTS device_lock (
 
 CREATE INDEX IF NOT EXISTS idx_lock_expires ON device_lock(expires_at);
 
+-- ---------------------------------------------------------------- 推进租约
+--
+-- 单实例部署是设计前提（§1.3），但现实里同一个库会被两个进程打开：
+-- MCP server（DSH 拉起）与 Web 控制台（ensure_web_console 拉起）指向同一个
+-- ``bugfix.db``。前者在建运行/提交 agent 结果时同步推进，后者有 5 秒心跳也会
+-- 推进同一个 run —— 于是同一个节点被两个进程各跑一遍。
+--
+-- 实测证据：两个 Runtime 指向同一个库、同一个 run，能力被**执行了两次**，
+-- ``node_run`` 里留下 att0 与 att1 两条记录。对 ``build`` 来说是编两遍包，
+-- 对 ``deploy`` 来说是刷两次机。
+--
+-- 这张表把「谁在推这个 run」变成库里的可见状态，语义与 device_lock 一致：
+-- 有过期时间、所有者可续租、崩溃后到期自然放行。
+
+CREATE TABLE IF NOT EXISTS run_lock (
+    run_id      TEXT PRIMARY KEY,
+    owner       TEXT NOT NULL,
+    acquired_at TEXT NOT NULL,
+    expires_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_run_lock_expires ON run_lock(expires_at);
+
 -- ---------------------------------------------------------------- 人工介入
 
 CREATE TABLE IF NOT EXISTS human_action (

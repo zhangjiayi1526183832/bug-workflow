@@ -343,21 +343,7 @@ class Store:
                 )
 
     def update_run_input(self, run_id: str, bug_input: dict[str, Any]) -> None:
-        """整体替换 run 的 ``bug_input``（见 ISSUE-INTAKE-DEAD-1）。
-
-        存在理由：``{{ inputs.x }}`` 读的是 ``workflow_run.bug_input_json``，
-        这份值在 ``create_run`` 之后就不会再变。而 ``intake.normalize`` 做的
-        类型归一与默认值填充全写在自己的节点输出里，没有任何节点读那个输出
-        （全仓 ``nodes.intake`` 零命中）——归一结果因此等于丢进了死信箱，
-        ``inputs`` 里还是调用方给的原样，默认值一个都没有生效。
-
-        为什么是「整体替换」而不是增量补丁：归一化后的 dict 是完整的一份
-        （未知字段也原样保留在 ``_unrecognized`` 里），两份合并反而会出现
-        「旧值覆盖新值」这种难查的错。调用方负责给完整对象。
-
-        刻意不接受 ``None``：那是「清空输入」，不是本方法的语义，
-        传 None 更可能是调用方算错了值，应当当场报错而不是把 run 弄坏。
-        """
+        """整体替换 run 的 ``bug_input``。调用方给完整对象；不接受 None。"""
         if bug_input is None:
             raise StoreError("update_run_input 不接受 None；要清空输入请显式给 {}")
         if not isinstance(bug_input, dict):
@@ -895,6 +881,67 @@ class Store:
                 for row in cur.fetchall()
             }
 
+    # ------------------------------------------------------------ 推进租约
+
+    def acquire_run_lock(self, run_id: str, owner: str, ttl_sec: int) -> bool:
+        """抢占「谁在推进这个 run」。已被别人持有且未过期返回 False。"""
+        now = utcnow()
+        with self.tx() as cur:
+            cur.execute("SELECT * FROM run_lock WHERE run_id = ?", (run_id,))
+            row = cur.fetchone()
+            if row and not _is_expired(row["expires_at"], now):
+                return False
+            cur.execute(
+                "INSERT INTO run_lock (run_id, owner, acquired_at, expires_at)"
+                " VALUES (?, ?, ?, ?)"
+                " ON CONFLICT(run_id) DO UPDATE SET"
+                "   owner = excluded.owner,"
+                "   acquired_at = excluded.acquired_at,"
+                "   expires_at = excluded.expires_at",
+                (run_id, owner, now, future(ttl_sec)),
+            )
+        return True
+
+    def renew_run_lock(self, run_id: str, owner: str, ttl_sec: int) -> bool:
+        """续租。``False`` 表示锁已不在自己手里（被 sweep 或被他进程抢走）。"""
+        with self.tx() as cur:
+            cur.execute(
+                "UPDATE run_lock SET expires_at = ? WHERE run_id = ? AND owner = ?",
+                (future(ttl_sec), run_id, owner),
+            )
+            return cur.rowcount > 0
+
+    def release_run_lock(self, run_id: str, owner: str) -> None:
+        """只删自己持有的那把（``owner`` 不匹配就不动）。"""
+        with self.tx() as cur:
+            cur.execute(
+                "DELETE FROM run_lock WHERE run_id = ? AND owner = ?",
+                (run_id, owner),
+            )
+
+    def sweep_expired_run_locks(self) -> int:
+        with self.tx() as cur:
+            cur.execute("DELETE FROM run_lock WHERE expires_at <= ?", (utcnow(),))
+            return cur.rowcount
+
+    def list_run_locks(self, now: str | None = None) -> dict[str, dict[str, Any]]:
+        """当前**有效**的推进租约快照（只读）。返回 ``{run_id: {...}}``。"""
+        current = now or utcnow()
+        with self.read() as cur:
+            cur.execute(
+                "SELECT run_id, owner, acquired_at, expires_at"
+                " FROM run_lock WHERE expires_at > ? ORDER BY run_id",
+                (current,),
+            )
+            return {
+                row["run_id"]: {
+                    "owner": row["owner"],
+                    "acquired_at": row["acquired_at"],
+                    "expires_at": row["expires_at"],
+                }
+                for row in cur.fetchall()
+            }
+
     # ------------------------------------------------------------ 人工介入
 
     def add_human_action(
@@ -1056,6 +1103,8 @@ class Store:
 
             # 3. 清理过期设备锁
             cur.execute("DELETE FROM device_lock WHERE expires_at <= ?", (now,))
+            # 4. 清理过期推进租约（上一个进程崩了留下的）
+            cur.execute("DELETE FROM run_lock WHERE expires_at <= ?", (now,))
         return {"failed_nodes": failed, "requeued_agents": requeued}
 
 

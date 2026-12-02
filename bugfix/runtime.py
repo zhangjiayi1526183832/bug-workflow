@@ -8,6 +8,7 @@ MCP 层与 HTTP API 层都只依赖 ``Runtime``，不直接碰 Store 或 Engine�
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import json
@@ -15,13 +16,15 @@ import logging
 import os
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
 from .contracts import RunStatus, WorkflowDef
 from .envfile import env_int, targets_overlay_from_env
-from .db.store import Store, new_id
+from .db.store import InvalidTransition, Store, new_id
 from .engine.engine import Engine, RunOutcome, validate_schema
+from .engine.redact import redact_params
 from .engine.loader import (
     DefinitionError,
     load_targets_overlay,
@@ -36,6 +39,38 @@ log = logging.getLogger("bugfix.runtime")
 #: 列在这里是因为 _load_definitions 用 glob("*.y*ml") 扫目录，它们会被扫到。
 _OVERLAY_FILENAMES = frozenset({"targets.local.yaml", "targets.local.yml"})
 
+#: 同一个 run 连续推进失败多少次就判它没救了。
+#:
+#: 为什么需要这个上限：``tick()`` 原来对 ``advance_run`` 抛出的任何异常都只
+#: ``log.exception`` 然后等下一轮。这在「能力偶发超时」那类场景是对的，但对
+#: ``sqlite3.IntegrityError`` 这种**不可恢复**的写库错误就是把故障变成症状：
+#: run 永远停在 RUNNING，界面上只显示「运行中」，日志在被托管的子进程里没人
+#: 看。依据：ISSUE-RETRY-ATTEMPT-1（run_37d58bbb9c544605 每 5 秒刷同一条栈，
+#: 卡了十几分钟）。
+#:
+#: 取 3 而不是 1：单次失败可能是 SQLite 忙等超时之类的瞬时抖动，
+#: 立刻判死会把本可自愈的 run 误杀。3 次 × 默认 5 秒心跳 = 15 秒，
+#: 比对着一台卡死的 run 等下去便宜得多。
+DEFAULT_MAX_ADVANCE_FAILURES = 3
+
+#: 推进租约（``run_lock``）的默认时长与续租间隔。
+#:
+#: 为什么锁要「有租期」而不是「谁先占谁一直有」：进程会被杀（DSH 关掉 MCP
+#: server、控制台窗口被关），没有租期的话一条死锁会让那个 run 再也推不动。
+#: 有了租期，崩溃最多浪费一个 TTL。
+#:
+#: TTL 取 300 秒而不是几十秒：单次 ``advance`` 里可能包含一次真编译（实测
+#: 数小时的那种由 build 节点自己的 timeout 管），但推进本身是「跑一个节点就
+#: 返回」，不会长时间停在一次调用里；300 秒给慢节点留足余量，又不会在崩溃后
+#: 让人等太久。
+DEFAULT_RUN_LOCK_TTL_SEC = 300
+
+#: 交付 agent 结果时最多等多久（秒）让正在推进的进程先跑完。
+#:
+#: 与推进不同：推进被跳过没关系，下一轮还会来；agent 交上来的结果丢了就没了。
+#: 等不到宁可报错让调用方重试—— ``claim_token`` 没被消耗，重试是安全的。
+DEFAULT_RUN_LOCK_WAIT_SEC = 30
+
 
 class RuntimeError_(Exception):
     """运行时装配/调用错误。"""
@@ -49,6 +84,71 @@ class InputValidationError(RuntimeError_):
     继承 ``RuntimeError_`` 是为了让现有 ``except RuntimeError_``（API 层 400）
     照旧接住，不必改动别人负责的文件。
     """
+
+
+class RunLease:
+    """run 级推进租约，挡住 MCP server 与 Web 控制台同时推同一个 run。"""
+
+    def __init__(self, store: Store, run_id: str, owner: str, ttl_sec: int) -> None:
+        self.store = store
+        self.run_id = run_id
+        self.owner = owner
+        self.ttl_sec = max(1, int(ttl_sec))
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        #: 续租失败（锁被别人拿走）时置位，供调用方判断结果是否可信
+        self.lost = False
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(
+            target=self._heartbeat,
+            name=f"run-lease-{self.run_id}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _heartbeat(self) -> None:
+        interval = max(1.0, self.ttl_sec / 3.0)
+        while not self._stop.wait(interval):
+            try:
+                ok = self.store.renew_run_lock(self.run_id, self.owner, self.ttl_sec)
+            except Exception as exc:  # 心跳失败不能杀死正在推进的 run
+                log.warning("run %s 续租异常: %s", self.run_id, exc)
+                continue
+            if not ok:
+                self.lost = True
+                log.warning(
+                    "run %s 的推进租约已失效（被 sweep 或被 %s 抢走）",
+                    self.run_id, self.owner,
+                )
+                try:
+                    self.store.append_event(
+                        self.run_id, "run.lease_lost", {"owner": self.owner}
+                    )
+                except Exception:
+                    pass
+                return
+
+    def release(self) -> None:
+        """停心跳 + 还锁。可重复调用。"""
+        self._stop.set()
+        thread = self._thread
+        self._thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=5.0)
+        try:
+            self.store.release_run_lock(self.run_id, self.owner)
+        except Exception as exc:
+            log.warning("释放 run %s 的推进租约失败: %s", self.run_id, exc)
+
+    def __enter__(self) -> "RunLease":
+        self.start()
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.release()
 
 
 class Runtime:
@@ -84,6 +184,16 @@ class Runtime:
         self._defs: dict[str, tuple[WorkflowDef, str]] = {}
         self._locks: dict[str, threading.RLock] = {}
         self._locks_guard = threading.Lock()
+        #: run_id -> 连续推进失败次数（成功一次就清零，见 ``tick()``）
+        self._advance_failures: dict[str, int] = {}
+        self._advance_failures_guard = threading.Lock()
+        #: 本进程的推进者标识（写进 run_lock.owner，用来看「谁在推」）。
+        #: 带上 pid 与短随机串：同一台机器上开两个控制台时 pid 不同，
+        #: 容器里 pid 可能撞上，所以再加一段随机。人类可读优先于全局唯一
+        #: ——这张表的用途是排障，不是身份认证。
+        self._owner = f"pid{os.getpid()}-{uuid.uuid4().hex[:6]}"
+        #: 本线程已持有的 run_id 集合（重入豁免，见 _run_lease_ctx）
+        self._lease_local = threading.local()
         self._default_definition = default_definition
         self._load_definitions()
 
@@ -200,6 +310,63 @@ class Runtime:
                 self._locks[run_id] = threading.RLock()
             return self._locks[run_id]
 
+    # ------------------------------------------------------------ 推进租约
+
+    def _acquire_run_lease(
+        self, run_id: str, *, wait_sec: float = 0.0
+    ) -> "RunLease | None":
+        """尝试拿到这个 run 的推进权；拿不到返回 ``None``（另一进程在推）。
+
+        默认**不等待**：拿不到说明别的进程正在推进，本进程这一轮不该重复做
+        同样的事。调用方（``advance_run`` / ``start_run`` / ``tick``）把
+        ``None`` 当成「稍后再说」，不是错误。
+
+        ``wait_sec > 0`` 时轮询等一会儿。目前只有 ``submit_agent_result`` 用：
+        那是**交付成果**，不是可跳过的推进——把 agent 交上来的结果丢掉比多等
+        几秒贵得多。等不到就报错让调用方重试（claim_token 没被消耗，重试安全）。
+        """
+        ttl = self._run_lock_ttl()
+        deadline = time.monotonic() + max(0.0, wait_sec)
+        while True:
+            if self.store.acquire_run_lock(run_id, self._owner, ttl):
+                lease = RunLease(self.store, run_id, self._owner, ttl)
+                lease.start()
+                return lease
+            if time.monotonic() >= deadline:
+                existing = self.store.list_run_locks().get(run_id) or {}
+                log.info(
+                    "run %s 正由 %s 推进（租约到 %s），本轮跳过",
+                    run_id,
+                    existing.get("owner", "?"),
+                    existing.get("expires_at", "?"),
+                )
+                return None
+            time.sleep(0.2)
+
+    @contextlib.contextmanager
+    def _run_lease_ctx(self, run_id: str, *, wait_sec: float = 0.0):
+        """``with`` 形式的推进租约；同线程重入直接放行，避免自己锁自己。"""
+        held = getattr(self._lease_local, "held", None)
+        if held is None:
+            held = set()
+            self._lease_local.held = held
+        if run_id in held:
+            yield True
+            return
+        lease = self._acquire_run_lease(run_id, wait_sec=wait_sec)
+        if lease is None:
+            yield False
+            return
+        held.add(run_id)
+        try:
+            yield True
+        finally:
+            held.discard(run_id)
+            lease.release()
+
+    def _run_lock_ttl(self) -> int:
+        return max(1, env_int("BUGFIX_RUN_LOCK_TTL_SEC", DEFAULT_RUN_LOCK_TTL_SEC))
+
     def _engine(self, def_id: str | None = None) -> Engine:
         wf = self.get_definition(def_id)
         return Engine(self.store, wf, self.artifact_root)
@@ -219,7 +386,12 @@ class Runtime:
         self._validate_input(wf, bug_input)
         run = self.store.create_run(wf.id, wf.version, bug_input)
         self.store.append_event(
-            run["id"], "run.created", {"input": bug_input, "def": wf.id}
+            run["id"],
+            "run.created",
+            # 打印日志要脱敏：这份 payload 是 bug_input 的完整副本
+            # ，里面可能有 source_url 形式的 URL 凭据（ISSUE-CRED-IN-URL-1）。
+            # 库里的 bug_input_json 保留原值（能力要用），但事件流是对外的。
+            {"input": redact_params(bug_input), "def": wf.id},
         )
         return run
 
@@ -329,20 +501,39 @@ class Runtime:
     def start_run(self, run_id: str) -> RunOutcome:
         with self._lock(run_id):
             run = self._require(run_id)
-            eng = self._engine(run["def_id"])
-            return eng.start(run_id)
+            with self._run_lease_ctx(run_id) as got:
+                if not got:
+                    return self._busy_outcome(run, "启动")
+                eng = self._engine(run["def_id"])
+                return eng.start(run_id)
 
     def advance_run(self, run_id: str) -> RunOutcome:
         with self._lock(run_id):
             run = self._require(run_id)
-            eng = self._engine(run["def_id"])
-            return eng.advance(run_id)
+            with self._run_lease_ctx(run_id) as got:
+                if not got:
+                    return self._busy_outcome(run, "推进")
+                eng = self._engine(run["def_id"])
+                return eng.advance(run_id)
 
     def resume_run(self, run_id: str) -> RunOutcome:
         with self._lock(run_id):
             run = self._require(run_id)
-            eng = self._engine(run["def_id"])
-            return eng.resume(run_id)
+            with self._run_lease_ctx(run_id) as got:
+                if not got:
+                    return self._busy_outcome(run, "恢复")
+                eng = self._engine(run["def_id"])
+                return eng.resume(run_id)
+
+    def _busy_outcome(self, run: dict[str, Any], what: str) -> RunOutcome:
+        """另一个进程在推进这个 run：如实返回「没动」。不抛异常，否则 tick 的失败计数会把健康 run 判成 FAILED。"""
+        owner = (self.store.list_run_locks().get(run["id"]) or {}).get("owner", "?")
+        return RunOutcome(
+            run["id"],
+            run["status"],
+            run.get("current_node"),
+            f"{what}被跳过：该 run 正由 {owner} 推进",
+        )
 
     def pause_run(self, run_id: str, reason: str = "") -> dict[str, Any]:
         with self._lock(run_id):
@@ -447,8 +638,22 @@ class Runtime:
         run_id = row["run_id"]
         with self._lock(run_id):
             run = self._require(run_id)
-            eng = self._engine(run["def_id"])
-            return eng.submit_agent_result(task_id, claim_token, result)
+            # 交付成果不能跳过：等一会儿，等不到就报错让调用方重试。
+            # claim_token 没有被消耗（verify_claim 只校验），重试是安全的。
+            wait_sec = float(
+                env_int("BUGFIX_RUN_LOCK_WAIT_SEC", DEFAULT_RUN_LOCK_WAIT_SEC)
+            )
+            with self._run_lease_ctx(run_id, wait_sec=wait_sec) as got:
+                if not got:
+                    owner = (self.store.list_run_locks().get(run_id) or {}).get(
+                        "owner", "?"
+                    )
+                    raise RuntimeError_(
+                        f"run {run_id} 正由 {owner} 推进，等待 {wait_sec:g} 秒仍未轮到；"
+                        "结果未被接受，请稍后重试（claim_token 未消耗）"
+                    )
+                eng = self._engine(run["def_id"])
+                return eng.submit_agent_result(task_id, claim_token, result)
 
     def _run_of(self, task_id: str) -> str:
         row = self.store.get_node_run(task_id)
@@ -514,9 +719,31 @@ class Runtime:
         payload: dict[str, Any] | None = None,
         actor: str = "human",
     ) -> RunOutcome:
-        """人工动作：retry（重跑当前节点）/ skip（放弃该节点继续往下）/ resume（继续）/ abort（终止）。"""
+        """人工动作：retry / skip / resume / abort / amend（修正输入后重跑）。
+
+        ``amend`` 是设计 §7.3 里 ``provide_info`` 的落地：``payload["inputs"]``
+        是 **浅合并** 的补丁（见 ``amend_inputs``）。它比 ``retry`` 多做两件事——
+        先改输入，再重跑失败节点；否则「补充了信息但还是用旧参数重跑」等于没补。
+        """
         self._require(run_id)
         self.store.add_human_action(run_id, None, action, reason, payload or {}, actor)
+        if action == "amend":
+            patch = (payload or {}).get("inputs")
+            if not isinstance(patch, dict) or not patch:
+                # 没给补丁 = 只是补充信息，不是改参数：照旧记审计后继续。
+                # 强制要求 inputs 会把「贴一段日志供后续参考」这种正常用法变成
+                # 报错，而那种用法在设计里明确包含在 provide_info 里。
+                return self.resume_run(run_id)
+            amended = self.amend_inputs(run_id, patch, reason=reason, actor=actor)
+            # 改完输入才重跑：顺序反了就是拿旧参数又跑一遍（ISSUE-AMEND-ORDER-1
+            # 记录了这个顺序为什么不能交换——真实事故里 source_url 指向不存在的
+            # 文件，先重跑等于把同一个失败再演一次）。
+            reset = self.store.reset_failed_node_run(run_id)
+            if reset:
+                self._rewind_to(run_id, reset["node_key"])
+            outcome = self.resume_run(run_id)
+            outcome.reason = (outcome.reason or "") + f"；已改输入字段 {amended['changed']}"
+            return outcome
         if action == "abort":
             self.store.release_run_devices(run_id)
             self.store.set_run_status(
@@ -540,6 +767,59 @@ class Runtime:
                 self._resume_after(run_id, skipped["node_key"])
             return self.resume_run(run_id)
         return self.resume_run(run_id)
+
+    def amend_inputs(
+        self,
+        run_id: str,
+        patch: dict[str, Any],
+        *,
+        reason: str = "",
+        actor: str = "human",
+    ) -> dict[str, Any]:
+        """人工修正 ``bug_input`` 里的字段（浅合并），并留下审计痕迹。
+
+        存在理由：``bug_input`` 在 ``create_run`` 之后就没有合法修改通道，而
+        参数写错是很常见的事（实测：``source_url`` 指向不存在的文件名、
+        ``build_command`` 用错平台）。重建 run 是唯一的替代做法，但重建会建
+        **新的 worktree**，已经编了几小时的分支与缓存全部作废。
+
+        为什么是浅合并而不是整体替换：调用方只想改一个字段（例如把
+        ``source_url`` 换成真实文件名），给完整对象等于要求他把其余几十个
+        字段一字不差地抄一遍，抄错的后果比不改更糟。浅合并的语义是「这些键
+        用新值，其余不动」，与 ``targets`` 覆盖（ISSUE-TARGETS-OVERLAY-1）一致。
+
+        修改前后各记一条事件（含**被改动的键名**，不含值），这样审计能回答
+        「谁在什么时候把哪个字段改成了什么」，而不必依赖 human_action 的
+        payload 去反推。
+        """
+        if not isinstance(patch, dict) or not patch:
+            raise RuntimeError_("amend_inputs 需要非空的 dict 补丁")
+        run = self._require(run_id)
+        if run["status"] not in (
+            RunStatus.WAITING_FOR_HUMAN.value,
+            RunStatus.FAILED.value,
+            RunStatus.PAUSED.value,
+        ):
+            raise InvalidTransition(
+                f"run {run_id} 当前是 {run['status']}，只有等待人工/失败/暂停时"
+                "才能改输入（跑到一半改参数会让同一节点前后用两套值）"
+            )
+        before = dict(run.get("bug_input") or {})
+        after = dict(before)
+        after.update(patch)
+        if after == before:
+            return {"run_id": run_id, "changed": [], "bug_input_keys": sorted(after)}
+        changed = sorted(k for k in patch if before.get(k) != after.get(k))
+        self.store.update_run_input(run_id, after)
+        self.store.add_human_action(
+            run_id, None, "provide_info", reason, {"amended": changed}, actor
+        )
+        self.store.append_event(
+            run_id,
+            "human.inputs_amended",
+            {"changed": changed, "action": "provide_info", "reason": reason},
+        )
+        return {"run_id": run_id, "changed": changed, "bug_input_keys": sorted(after)}
 
     def _resume_after(self, run_id: str, node_key: str) -> None:
         """把 current_node 设成 node_key 本身，使下一个被执行的是它的后继。"""
@@ -620,15 +900,86 @@ class Runtime:
         return stats
 
     def tick(self) -> list[RunOutcome]:
-        """调度器一次心跳：推进所有 RUNNING 的 run，并清理过期租约。"""
+        """调度器一次心跳：推进所有 RUNNING 的 run，并清理过期租约。
+
+        偶发失败下一轮重试，连续失败到上限判 FAILED——不可恢复的异常若只重试，
+        run 会永远转圈且没有任何可贴给别人的错误。
+        """
         self.store.sweep_expired_locks()
         outcomes: list[RunOutcome] = []
         for run in self.store.list_runs(status=RunStatus.RUNNING, limit=50):
+            run_id = run["id"]
             try:
-                outcomes.append(self.advance_run(run["id"]))
-            except Exception:
-                log.exception("推进 run %s 失败", run["id"])
+                outcomes.append(self.advance_run(run_id))
+            except Exception as exc:  # noqa: BLE001 - 这里就是要兜住全部
+                log.exception("推进 run %s 失败", run_id)
+                self._record_advance_failure(run_id, exc)
+            else:
+                self._clear_advance_failures(run_id)
         return outcomes
+
+    # ------------------------------------------------------------ 失败计数
+
+    def _record_advance_failure(self, run_id: str, exc: BaseException) -> None:
+        """记一次推进失败；连续失败到上限就把 run 判 FAILED。
+
+        判定用的是**异常类型名 + 消息**，不是消息内容匹配：这里不做「哪些异常
+        可恢复」的知识判断（那需要维护一份永远不全的清单），只数次数。次数到
+        了就当它没救，把异常原文写进 ``error_json`` 与事件，至少用户能看见。
+        """
+        with self._advance_failures_guard:
+            count = self._advance_failures.get(run_id, 0) + 1
+            self._advance_failures[run_id] = count
+        limit = self._max_advance_failures()
+        if count < limit:
+            log.warning(
+                "推进 run %s 第 %d/%d 次失败，下一轮重试", run_id, count, limit
+            )
+            return
+        detail = f"{type(exc).__name__}: {exc}"
+        log.error(
+            "推进 run %s 连续失败 %d 次，判定为不可恢复，置 FAILED：%s",
+            run_id, count, detail,
+        )
+        try:
+            self.store.release_run_devices(run_id)
+        except Exception:  # 释放失败不能掩盖真正的失败原因
+            log.exception("释放 run %s 的设备锁失败", run_id)
+        try:
+            self.store.set_run_status(
+                run_id,
+                RunStatus.FAILED,
+                error={
+                    "code": "ADVANCE_FAILED",
+                    "message": (
+                        f"后台推进连续失败 {count} 次，已停止重试：{detail}"
+                    ),
+                    "attempts": count,
+                },
+                finish_reason="advance_failed",
+                event_payload={
+                    "attempts": count,
+                    "exception": type(exc).__name__,
+                },
+            )
+        except Exception:  # 连置 FAILED 都失败，只能让日志留下来
+            log.exception("把 run %s 置为 FAILED 失败", run_id)
+        finally:
+            self._clear_advance_failures(run_id)
+
+    def _clear_advance_failures(self, run_id: str) -> None:
+        with self._advance_failures_guard:
+            self._advance_failures.pop(run_id, None)
+
+    @staticmethod
+    def _max_advance_failures() -> int:
+        """连续失败上限（``BUGFIX_MAX_ADVANCE_FAILURES``，默认 3，最小 1）。
+
+        每次现读，不在模块级求值——模块级常量会在 import 时定死，之后
+        ``load_env_files()`` 再改 env 就不生效了（同 ISSUE-ENV-EVAL-1 的教训）。
+        """
+        raw = env_int("BUGFIX_MAX_ADVANCE_FAILURES", DEFAULT_MAX_ADVANCE_FAILURES)
+        return max(1, int(raw))
 
     def close(self) -> None:
         self.store.close()

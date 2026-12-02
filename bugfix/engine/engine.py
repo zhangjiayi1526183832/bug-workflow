@@ -465,13 +465,13 @@ class Engine:
         run_id = run["id"]
         iteration = self._iteration(run, node)
 
-        # 复用已有的未完成 node_run（重试/继续场景）
-        existing = [
-            r
-            for r in self.store.find_node_run(run_id, node.key, iteration)
-            if r["status"] != NodeStatus.SUCCEEDED.value
-        ]
-        attempt = len(existing)
+        # 下一次 attempt 取「已有记录的最大 attempt + 1」，**不是**数出来的条数。
+        #
+        # 必须用 max+1，不能用「非 SUCCEEDED 的记录条数」：编号会稀疏
+        # （并发 attempt、人工 retry 把 FAILED 置 SKIPPED），条数会落在已占用的号上，
+        # 撞 UNIQUE(run_id, node_key, iteration, attempt)。见 ISSUE-RETRY-ATTEMPT-1。
+        records = self.store.find_node_run(run_id, node.key, iteration)
+        attempt = max((int(r["attempt"]) for r in records), default=-1) + 1
         max_attempts = int(
             node.max_attempts
             if node.max_attempts is not None
@@ -1170,20 +1170,10 @@ class Engine:
     def _apply_input_from(
         self, run_id: str, node: NodeDef, outputs: dict[str, Any] | None
     ) -> None:
-        """把 ``node.input_from`` 指定的输出写回 ``run["bug_input"]``。
+        """把 ``node.input_from`` 指定的输出整体写回 ``run["bug_input"]``。
 
-        见 ISSUE-INTAKE-DEAD-1：``{{ inputs.x }}`` 读的是一份 ``create_run``
-        之后就不再变的快照，归一化能力补的默认值写在自己的节点输出里，
-        没有任何节点读它 ⇒ 默认值与类型归一全部不生效。
-
-        几处刻意的取舍：
-
-        - **输出里没有这个键就什么都不做**，而不是写个空 dict 进去。归一化
-          失败时节点本来就是 FAILED，走不到这里；真走到这里说明定义写错了，
-          把 inputs 清空只会让后面每一步都报「缺少字段」，掩盖真正的错因。
-        - **只写键存在且是 dict 的情况**。``normalized_inputs`` 一定是个
-          dict；如果不是，说明能力改了契约，这里保持沉默比塞一个坏值安全。
-        - **写回的是整体替换**（见 ``Store.update_run_input`` 的说明）。
+        键不存在或不是 dict 时什么都不做——清空 inputs 只会让后续每步都报
+        「缺少字段」，掩盖真正的错因。见 ISSUE-INTAKE-DEAD-1。
         """
         key = node.input_from
         if not key or not isinstance(outputs, dict):
