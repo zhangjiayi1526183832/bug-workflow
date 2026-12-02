@@ -34,8 +34,9 @@ from typing import Any
 from ..contracts import RunStatus
 from ..db.store import InvalidTransition, StoreError
 from ..engine.engine import EngineError, RunOutcome
+from ..engine.redact import redact_params
 from ..runtime import InputValidationError, RuntimeError_
-from ..webconsole import ensure_web_console
+from ..webconsole import ConsoleStatus, ensure_web_console
 
 __all__ = [
     "ACTION_MAP",
@@ -69,13 +70,13 @@ log = logging.getLogger("bugfix.mcp.tools")
 #: 因此设计 §7.3 的五个枚举按下面方式落地：
 #:   approve      → resume    人工放行，继续跑
 #:   reject       → abort     人工否决，终止该 run（V1 没有「已驳回」状态）
-#:   provide_info → resume    补充信息后继续（Runtime 不区分「补充了什么」）
+#:   provide_info → amend     改输入（payload.inputs 浅合并）后重跑失败节点
 #:   skip_node    → skip      把失败节点置 SKIPPED，指针留在该节点，下一次从后继开始
 #:   retry_node   → retry     重跑当前失败节点
 ACTION_MAP: dict[str, str] = {
     "approve": "resume",
     "reject": "abort",
-    "provide_info": "resume",
+    "provide_info": "amend",
     "skip_node": "skip",
     "retry_node": "retry",
 }
@@ -180,8 +181,11 @@ def _run_brief(run: dict[str, Any], titles: dict[str, str] | None = None) -> dic
 
 def _node_view(node_run: dict[str, Any], titles: dict[str, str] | None = None) -> dict[str, Any]:
     """node_run 行 → 对外的节点视图（SQLite 行里有 input_json 等原始列，剔掉）。"""
+    # ``output`` 里会带能力回显的 URL
+    # （如 ``switch.snapshot`` 的 ``source_url``），所以这里也要过一遍脱敏：
+    # 不脱的话只抹``bug_input`` 是没用的。
     key = node_run.get("node_key")
-    return {
+    return redact_params({
         "node_run_id": node_run.get("id"),
         "node_key": key,
         "title": (titles or {}).get(key or "", ""),
@@ -193,7 +197,7 @@ def _node_view(node_run: dict[str, Any], titles: dict[str, str] | None = None) -
         "output": node_run.get("output"),
         "error": node_run.get("error"),
         "duration_ms": node_run.get("duration_ms"),
-    }
+    })
 
 
 def _decode_payload(raw: Any) -> Any:
@@ -271,7 +275,19 @@ def bugfix_create_run(
 
     # 顺手把 Web 控制台拉起来：MCP 桥是 stdio 子进程、不监听端口，
     # 用户没有别的入口看进度。失败不影响建运行，只体现在 console.reason。
-    console = ensure_web_console(runtime)
+    #
+    # 这里再包一层 try 是**故意的冗余**：``ensure_web_console`` 自己也承诺不抛，
+    # 但那条承诺一旦被谁改坏（它前半段有 env_str / env_int / int() / Path() 这些
+    # 天然会炸的调用），坏掉的后果是「run 已经建好、节点已经在跑，调用方却只收到
+    # 一个工具错误」——调用方据此会以为没建成，转头去修输入再建一次，于是同一
+    # 个 bug 在库里堆两个 run。宁可多一层，也不要让收官步骤有能力吞掉成果。
+    try:
+        console = ensure_web_console(runtime)
+    except Exception as exc:  # noqa: BLE001 - 见上：这一步不许有能力失败
+        log.warning("拉起 Web 控制台时出错（不影响建运行）: %s", exc, exc_info=True)
+        console = ConsoleStatus(
+            url="", started=False, already_running=False, reason=f"内部错误: {type(exc).__name__}: {exc}"
+        )
 
     return {
         "run_id": run["id"],
@@ -304,8 +320,11 @@ def bugfix_get_run(runtime: RuntimeLike, run_id: str) -> dict[str, Any]:
         "loop_state": run.get("loop_state") or {},
         "nodes": [_node_view(n, run.get("node_titles")) for n in run.get("node_runs") or []],
         "artifacts": run.get("artifacts") or [],
-        "bug_input": run.get("bug_input") or {},
-        "context": run.get("context") or {},
+        "bug_input": redact_params(run.get("bug_input") or {}),
+        # ``context`` 里有 ``intake`` 节点的整份输出，
+        # 那份里同样复制了 ``source_url``
+        # —— 只抹 ``bug_input`` 是不够的（ISSUE-CRED-IN-URL-1）。
+        "context": redact_params(run.get("context") or {}),
         "error": run.get("error"),
         "finish_reason": run.get("finish_reason"),
         "created_at": run.get("created_at"),
@@ -367,8 +386,10 @@ def bugfix_get_logs(
             and (e.get("iteration") is None or e.get("iteration") == iteration)
         ]
 
+    # 和 HTTP 那条同理：历史事件是写入时定格的，
+    # 只在写入端脱敏救不了已经落库的那些。
     return {
-        "events": events,
+        "events": redact_params(events),
         "next_seq": page.get("cursor", since_seq),
         "filtered_by_node": node_run_id,
     }
@@ -623,7 +644,7 @@ def bugfix_submit_human_action(
     =============  ==============  ==========================================
     approve        resume          人工放行，继续跑
     reject         abort           人工否决，run 置 CANCELLED
-    provide_info   resume          补充信息后继续
+    provide_info   amend           改输入（payload.inputs 浅合并）后重跑失败节点
     skip_node      skip            失败节点置 SKIPPED，从后继继续（见 note）
     retry_node     retry           重跑最近失败节点
     =============  ==============  ==========================================
@@ -656,7 +677,15 @@ def bugfix_submit_human_action(
         raise _translate(exc) from exc
 
     run = _require_run(runtime, run_id)
-    note = SKIP_NODE_NOTE if action == "skip_node" else ""
+    if action == "skip_node":
+        note = SKIP_NODE_NOTE
+    elif action == "provide_info":
+        note = (
+            "payload.inputs 是浅合并补丁：只改给出的键，其余不动；"
+            "改完会重跑最近一个失败节点"
+        )
+    else:
+        note = ""
     return {
         "run_id": run_id,
         "action": action,

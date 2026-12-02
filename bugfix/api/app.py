@@ -33,6 +33,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from ..contracts import RunStatus
+from ..engine.redact import redact_params
 from ..envfile import env_float, env_str, load_env_files, unknown_env_keys
 from ..db.store import InvalidTransition, StoreError
 from ..runtime import Runtime, RuntimeError_
@@ -61,13 +62,13 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 #: Runtime（冻结）只认 resume / retry / abort 三种，映射取舍：
 #:   approve      → resume  人工放行，继续跑
 #:   reject       → abort   人工否决，终止该 run（V1 无「已驳回」状态）
-#:   provide_info → resume  补充信息后继续（信息在 payload 里）
+#:   provide_info → amend   改输入（payload.inputs 浅合并）后重跑失败节点
 #:   skip_node    → skip    把失败节点置 SKIPPED，从它的后继继续
 #:   retry_node   → retry   重跑当前失败节点
 ACTION_MAP: dict[str, str] = {
     "approve": "resume",
     "reject": "abort",
-    "provide_info": "resume",
+    "provide_info": "amend",
     "skip_node": "skip",
     "retry_node": "retry",
 }
@@ -96,7 +97,10 @@ class HumanActionBody(BaseModel):
 
     action: str = Field(..., description="approve/reject/provide_info/skip_node/retry_node")
     reason: str = Field(default="", description="人工说明，进审计日志")
-    payload: dict[str, Any] | None = Field(default=None, description="补充信息")
+    payload: dict[str, Any] | None = Field(
+        default=None,
+        description="补充信息；provide_info 时 payload.inputs 是要改的字段（浅合并）",
+    )
 
 
 # --------------------------------------------------------------------------
@@ -214,9 +218,32 @@ def _brief_run(runtime: Any, run: dict[str, Any]) -> dict[str, Any]:
         else:
             parsed = raw if isinstance(raw, dict) else {}
         out["bug_input"] = parsed if isinstance(parsed, dict) else {}
+    # 整份 out 脱敏：context_json / loop_state_json / error_json 同样带副本
     titles = getattr(runtime, "_node_titles", None)
     out["node_titles"] = titles(out.get("def_id")) if callable(titles) else {}
-    return out
+    #: 界面该显示成「当前节点」的那一个；``current_node`` 是已完成的节点
+    out["active_node"] = _active_node_key(runtime, out)
+    return redact_params(out)
+
+
+def _active_node_key(runtime: Any, run: dict[str, Any]) -> str:
+    """「正在跑或正在等」的节点键。``current_node`` 是已执行完的节点，直接显示会把游标当进度。"""
+    rows = run.get("node_runs") or []
+    for row in reversed(rows):
+        if row.get("status") in ("RUNNING", "WAITING_AGENT"):
+            return row.get("node_key") or ""
+    if run.get("status") != "WAITING_FOR_AGENT":
+        return ""
+    order = []
+    try:
+        order = list(runtime._definition_nodes(run.get("def_id")) or [])
+    except Exception:  # noqa: BLE001 - 定义读不到时退回空，界面用 current_node
+        order = []
+    current = run.get("current_node") or ""
+    if current in order:
+        nxt = order.index(current) + 1
+        return order[nxt] if nxt < len(order) else ""
+    return order[0] if order and not current else ""
 
 
 def _require_run(runtime: Runtime, run_id: str) -> dict[str, Any]:
@@ -418,7 +445,17 @@ def create_app(
         # 补下载地址，前端不用自己拼
         for art in run.get("artifacts") or []:
             art["download_url"] = f"/api/runs/{run_id}/artifacts/{art['id']}"
-        return run
+        run["active_node"] = _active_node_key(runtime, run)
+        # 同上：详情与列表必须用同一套脱敏，否则「列表看不到、点进去就看到了」。
+        # ``bug_input_json`` 是同一份数据的字符串副本，不 pop 掉等于脱敏白做
+        # （2026-12-01 实测：只抹 ``bug_input`` 时明文仍从这一列原样返回）。
+        run.pop("bug_input_json", None)
+        # 整份脱敏而不是逐字段：实测发现
+        # ``context``、``node_runs[].input``/``output`` 以及 ``input_json``/``output_json``
+        # 这四类副本里都能有同一串明文，
+        # 只抹其中一处等于没抹。
+        # 凭据：ISSUE-CRED-IN-URL-1。
+        return redact_params(run)
 
     # ---------------------------------------------------------------- 生命周期控制
 
@@ -456,7 +493,12 @@ def create_app(
     ) -> dict[str, Any]:
         _require_run(runtime, run_id)
         data = runtime.get_logs(run_id, since_seq=since_seq, limit=limit)
-        events = data.get("events") or []
+        # 按读再脱一遍：写入端已经脱敏的事件不需要，
+        # 但历史事件是写入时定格的：修好之前写下的
+        # ``run.created`` 里就有明文。出口再抹一遍才能管住老库。
+        # 依据：ISSUE-CRED-IN-URL-1（2026-12-01 实测：只改写入端时
+        # ``seq 2 run.created`` 仍从 /logs 原样返回）。
+        events = redact_params(data.get("events") or [])
         cursor = int(data.get("cursor") or since_seq)
         return {
             "events": events,

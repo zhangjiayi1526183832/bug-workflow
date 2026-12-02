@@ -385,7 +385,10 @@ def test_action_map_matches_design_enum() -> None:
     # skip 是独立动作（把失败节点置 SKIPPED 后从后继继续），
     # 不能塌缩成 retry（会重跑同一节点）或 resume（会忽略失败）。
     assert tools.ACTION_MAP["skip_node"] == "skip"
-    assert set(tools.ACTION_MAP.values()) <= {"resume", "retry", "abort", "skip"}
+    # provide_info 是「补充信息后继续」：只回 resume 的话它等于空动作
+    # （节点已 FAILED，resume 什么也不做），见 ISSUE-PROVIDE-INFO-EMPTY-1。
+    assert tools.ACTION_MAP["provide_info"] == "amend"
+    assert set(tools.ACTION_MAP.values()) <= {"resume", "retry", "abort", "skip", "amend"}
 
 
 def test_reject_maps_to_abort_and_cancels_run(runtime: Runtime) -> None:
@@ -476,15 +479,28 @@ def test_skip_node_maps_to_skip_and_says_no_evidence(runtime: Runtime) -> None:
     assert "SKIPPED" in result["note"]
 
 
-def test_approve_and_provide_info_map_to_resume(runtime: Runtime) -> None:
-    """``approve`` / ``provide_info`` 都按 resume 处理。"""
-    for action in ("approve", "provide_info"):
-        gate_run = _make_waiting_human(runtime)
-        result = tools.bugfix_submit_human_action(
-            runtime, gate_run["run_id"], gate_run["node_run_id"], action
-        )
-        assert result["runtime_action"] == "resume"
-        assert result["note"] == ""
+def test_approve_maps_to_resume(runtime: Runtime) -> None:
+    """``approve`` 是纯放行：不改参数、不重跑失败节点。"""
+    gate_run = _make_waiting_human(runtime)
+    result = tools.bugfix_submit_human_action(
+        runtime, gate_run["run_id"], gate_run["node_run_id"], "approve"
+    )
+    assert result["runtime_action"] == "resume"
+    assert result["note"] == ""
+
+
+def test_provide_info_can_carry_an_input_patch(runtime: Runtime) -> None:
+    """``provide_info`` 落成 ``amend``：带 inputs 就改参数，并给出提示。"""
+    gate_run = _make_waiting_human(runtime)
+    result = tools.bugfix_submit_human_action(
+        runtime,
+        gate_run["run_id"],
+        gate_run["node_run_id"],
+        "provide_info",
+        payload={"inputs": {"source_url": "http://h/real.bin"}},
+    )
+    assert result["runtime_action"] == "amend"
+    assert "浅合并" in result["note"]
 
 
 def test_unknown_human_action_is_rejected(runtime: Runtime) -> None:

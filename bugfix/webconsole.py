@@ -53,6 +53,18 @@ _LOG_NAME = "bugfix-web.log"
 #: 因为 ``python -m bugfix`` 要能 import 到包。
 _PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 
+#: Windows：子进程要跳出**调用方的 job object**。
+#:
+#: ``DETACHED_PROCESS`` 只断开控制台，不改变 job 归属。DSH 把 MCP 子进程放进
+#: 一个带 ``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`` 的 job 里，job 里的进程**随 job
+#: 句柄关闭一起被杀** —— 于是「MCP 一退出控制台就没了」，用户看到的是「控制台
+#: 老是起不来」而不是任何报错。实测：只有 ``DETACHED_PROCESS`` 时父进程退出后
+#: 端口立刻沉默；加上 ``CREATE_BREAKAWAY_FROM_JOB`` 后同一个探针进程在父进程
+#: 退出 3 秒后仍能应答 ``/api/health``。
+#:
+#: ``subprocess`` 没有导出这个名字，值取自 ``winbase.h``。
+_CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+
 #: 拉起后等端口真正打开的时间。实测子进程要 1.5~3 秒才 import 完 uvicorn 起监听
 #: （机器冷启动更久），2 秒会把「还没起来」误报成失败；8 秒对建运行是可以接受的成本。
 DEFAULT_WAIT_SECONDS = 8.0
@@ -126,12 +138,7 @@ def _tail(log_path: Path, *, limit: int = 400) -> str:
 
 
 def _spawn(args: list[str], *, cwd: str, log_path: Path) -> subprocess.Popen[bytes]:
-    """把控制台进程拉起来并立刻撒手。
-
-    Windows 用 ``DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP``，POSIX 用
-    ``start_new_session``：两种写法都是为了让子进程不再和调用方共享控制台与
-    信号，父进程退出时它继续活着。
-    """
+    """拉起控制台并撒手。Windows 还要 BREAKAWAY：否则 DSH 的 job 关闭时连它一起杀。"""
     log_path.parent.mkdir(parents=True, exist_ok=True)
     handle = open(log_path, "ab", buffering=0)
     try:
@@ -146,8 +153,10 @@ def _spawn(args: list[str], *, cwd: str, log_path: Path) -> subprocess.Popen[byt
             "close_fds": True,
         }
         if os.name == "nt":  # pragma: no cover - 平台分支
-            flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
-                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+            flags = (
+                getattr(subprocess, "DETACHED_PROCESS", 0)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                | _CREATE_BREAKAWAY_FROM_JOB
             )
             kwargs["creationflags"] = flags
         else:  # pragma: no cover - 平台分支
@@ -159,6 +168,40 @@ def _spawn(args: list[str], *, cwd: str, log_path: Path) -> subprocess.Popen[byt
 
 
 def ensure_web_console(
+    runtime: Any,
+    *,
+    host: str | None = None,
+    port: int | None = None,
+    wait_seconds: float | None = None,
+) -> ConsoleStatus:
+    """确保 Web 控制台在跑；没跑就后台拉起一个。**永不抛异常。**
+
+    只做兜底，判断在 :func:`_ensure_web_console`。分两层是因为调用方那时 run
+    已经建好、节点已经在跑，这里抛出去只会让人以为建运行失败而去重试。
+    """
+    try:
+        return _ensure_web_console(runtime, host=host, port=port, wait_seconds=wait_seconds)
+    except Exception as exc:  # noqa: BLE001 - 契约要求这里必须吞掉
+        log.warning("确保 Web 控制台时出错: %s", exc, exc_info=True)
+        return ConsoleStatus(
+            url=_best_effort_url(host, port),
+            started=False,
+            already_running=False,
+            reason=f"内部错误: {type(exc).__name__}: {exc}",
+        )
+
+
+def _best_effort_url(host: str | None, port: int | None) -> str:
+    """算一个能给用户看的地址；算不出来返回空串（兜底路径自己也不许抛）。"""
+    try:
+        h = host or env_str("BUGFIX_HOST", "127.0.0.1")
+        p = int(port if port is not None else env_int("BUGFIX_PORT", 8080))
+        return console_url(h, p)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _ensure_web_console(
     runtime: Any,
     *,
     host: str | None = None,

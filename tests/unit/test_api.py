@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from bugfix.api.app import ACTION_MAP, create_app
+from bugfix.api.app import ACTION_MAP, _active_node_key, create_app
 from bugfix.contracts import RunStatus
 from bugfix.runtime import Runtime
 
@@ -379,7 +379,7 @@ def test_action_map_covers_design_enum():
     assert set(ACTION_MAP) == {"approve", "reject", "provide_info", "skip_node", "retry_node"}
     # skip 是独立动作：真正把失败节点置 SKIPPED 并从后继继续，
     # 不能退化成 retry（那会重跑同一节点）或 resume（那会忽略失败）。
-    assert set(ACTION_MAP.values()) <= {"resume", "retry", "abort", "skip"}
+    assert set(ACTION_MAP.values()) <= {"resume", "retry", "abort", "skip", "amend"}
 
 
 def test_pending_human_queue(env):
@@ -442,14 +442,23 @@ def test_human_action_reject_cancels(env):
     assert r.json()["run"]["status"] == RunStatus.CANCELLED.value
 
 
-def test_human_action_provide_info_maps_to_resume(env):
+def test_human_action_provide_info_maps_to_amend(env):
+    """``provide_info`` 是「补充信息后继续」，落成 ``amend``。
+
+    原先映射到 ``resume`` 时它等于空动作：节点已 FAILED，resume 什么也不做，
+    补进去的信息既不进 ``bug_input`` 也不触发重跑（见 ISSUE-PROVIDE-INFO-EMPTY-1）。
+    只贴信息不给 ``payload.inputs`` 时仍退化为 resume 继续跑，这是设计里
+    「补充信息供后续参考」的正常用法。
+    """
     client, _, run_id = _waiting_run(env)
     r = client.post(
         f"/api/runs/{run_id}/human-action",
         json={"action": "provide_info", "payload": {"log": "补充日志"}},
     )
     assert r.status_code == 200
-    assert r.json()["mapped_action"] == "resume"
+    assert r.json()["mapped_action"] == "amend"
+    # 没给 inputs ⇒ 不改参数，直接继续
+    assert r.json()["run"]["status"] == RunStatus.WAITING_FOR_REVIEW.value
 
 
 def test_human_action_retry_node_maps_to_retry(env):
@@ -528,6 +537,93 @@ def test_static_index_served_at_root(env):
     assert "fetch(" in html
     assert "cdn." not in html.lower()
     assert "<script src=" not in html.lower()
+
+
+def test_sidebar_width_is_draggable_and_remembered(env):
+    """侧栏宽度必须是可拖的，不能写死像素（用户反馈：330px 把标题挤成省略号）。
+
+    只断「结构存在」不做 DOM 单测：这个页面零依赖、没有测试框架，能用
+    node --check 保证语法，剩下的行为靠人眼看一眼。这里锁三件容易回退的事：
+    —— 宽度走 CSS 变量（写死 px 就再也改不了）；
+    —— 分隔条元素和 mousedown 绑定都在；
+    —— 宽度存进 localStorage（否则每次刷新都回到 330px）。
+    """
+    client, _ = env
+    html = client.get("/").text
+    assert "var(--sidebar-w" in html
+    assert 'id="splitter"' in html
+    assert "splitter.addEventListener(\"mousedown\"" in html
+    assert "localStorage" in html and "bugfix.sidebarW" in html
+    # min-width 仍在：拖到 0 宽会让侧栏彻底消失，用户找不回来
+    assert "min-width: 240px" in html
+
+
+def test_truncated_sidebar_text_carries_a_tooltip(env):
+    """被省略号截断的摘要必须挂 title，否则拖不宽就只能猜。"""
+    client, _ = env
+    html = client.get("/").text
+    assert "sumNode.title = summary" in html
+    assert "nodeNode.title" in html
+
+
+def test_active_node_prefers_the_one_that_is_actually_running(env):
+    """有 RUNNING/WAITING_AGENT 的节点就用它 —— 那才是「正在发生」的。"""
+    runtime = runtime_of(env)
+    run = {
+        "def_id": "test_flow",
+        "status": "RUNNING",
+        "current_node": "prepare",
+        "node_runs": [
+            {"node_key": "prepare", "status": "SUCCEEDED"},
+            {"node_key": "cleanup", "status": "RUNNING"},
+        ],
+    }
+    assert _active_node_key(runtime, run) == "cleanup"
+
+
+def test_active_node_walks_past_the_cursor_when_waiting_for_an_agent(env):
+    """等 agent 时列表拿不到 node_runs，要按定义顺序取 current_node 的下一个。
+
+    这是用户实际遇到的场景：run 在等 analyze，``current_node`` 却停在
+    prepare_repo（游标语义是「已完成」），界面就写着「准备代码工作区」。
+    """
+    runtime = runtime_of(env)
+    run = {"def_id": "test_flow", "status": "WAITING_FOR_AGENT", "current_node": "prepare"}
+    assert _active_node_key(runtime, run) == "cleanup"
+
+
+def test_active_node_is_empty_when_nothing_is_in_flight(env):
+    """跑完了就不该再标一个「等待/进行中」，界面会退回显示上一步。"""
+    runtime = runtime_of(env)
+    done = {"def_id": "test_flow", "status": "WAITING_FOR_HUMAN", "current_node": "cleanup"}
+    assert _active_node_key(runtime, done) == ""
+    # 边界：等待 agent 但 current_node 已经是最后一个节点时不能越界
+    tail = {"def_id": "test_flow", "status": "WAITING_FOR_AGENT", "current_node": "cleanup"}
+    assert _active_node_key(runtime, tail) == ""
+
+
+def test_run_views_carry_active_node(env):
+    """列表和详情都要带这个键，否则前端只能自己去猜（两端会各猜一套）。"""
+    client, _ = env
+    run = _new_run(client)
+    listed = client.get("/api/runs").json()["runs"]
+    assert listed[0]["active_node"] == ""  # 还没 start，没有节点在跑
+    assert "active_node" in client.get(f"/api/runs/{run['id']}").json()
+
+
+def test_sidebar_labels_the_waiting_node_not_the_finished_one(env):
+    """界面必须读 ``active_node``，不能拿 ``current_node`` 当进度条。
+
+    ``current_node`` 是引擎游标（已完成的节点）。直接显示它，run 在等 analyze
+    时列表写着「准备代码工作区」——用户看到的就是「明明在分析却显示上一步」。
+    """
+    client, _ = env
+    html = client.get("/").text
+    assert "run.active_node" in html
+    # 三个展示点都要走新键：列表行、详情头部、等待人工横幅
+    assert html.count("run.active_node") >= 3
+    # 兜底文案要区分「等待/进行中」和「上一步」，不能都叫「当前节点」
+    assert "上一步" in html
 
 
 def test_api_routes_not_shadowed_by_static_mount(env):

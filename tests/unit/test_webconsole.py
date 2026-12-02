@@ -284,3 +284,80 @@ def test_wait_for_nothing_costs_nothing(monkeypatch: pytest.MonkeyPatch, runtime
 
     st = ensure_web_console(runtime, host="127.0.0.1", port=8099, wait_seconds=0.0)
     assert st.started is True
+
+
+# ------------------------------------------------- 跳出调用方的 job object
+
+
+@pytest.mark.skipif(webconsole.os.name != "nt", reason="job object 是 Windows 概念")
+def test_child_breaks_away_from_the_callers_job(
+    monkeypatch: pytest.MonkeyPatch, runtime: _FakeRuntime
+):
+    """被拉起的控制台必须能活过调用方进程。
+
+    ``DETACHED_PROCESS`` 只断开控制台，**不改变 job 归属**：DSH 把 MCP 子进程放
+    在带 ``KILL_ON_JOB_CLOSE`` 的 job 里，job 一关里面所有进程一起死，于是
+    「MCP 退出 → 控制台消失」，而用户看到的只是「控制台又没了」。加
+    ``CREATE_BREAKAWAY_FROM_JOB`` 才是真的脱离。
+    """
+    monkeypatch.delenv(webconsole.ENV_AUTOSTART, raising=False)
+    monkeypatch.setattr(webconsole, "port_open", lambda *a, **k: False)
+    captured: dict[str, object] = {}
+
+    class _Proc:
+        pid = 7
+
+        def poll(self):
+            return None
+
+    def fake_popen(args, **kwargs):
+        captured.update(kwargs)
+        return _Proc()
+
+    monkeypatch.setattr(webconsole.subprocess, "Popen", fake_popen)
+    st = ensure_web_console(runtime, host="127.0.0.1", port=8099, wait_seconds=0.0)
+    assert st.started is True
+    flags = int(captured.get("creationflags") or 0)
+    assert flags & webconsole._CREATE_BREAKAWAY_FROM_JOB
+
+
+# ------------------------------------------------- 「不抛异常」是契约
+
+
+def test_broken_environment_never_reaches_the_caller(
+    monkeypatch: pytest.MonkeyPatch, runtime: _FakeRuntime
+):
+    """环境变量写错不该让 ``bugfix_create_run`` 报错。
+
+    真实的痛点是顺序：run 已经建好、节点已经在跑，调用方却只收到一个工具错误，
+    完全不知道运行其实成功了。这里让取环境变量的函数直接炸，验证错误只体现在
+    ``reason`` 里。
+    """
+
+    def boom(*_a, **_k):
+        raise ValueError("BUGFIX_PORT 不是整数")
+
+    monkeypatch.setattr(webconsole, "env_int", boom)
+    st = ensure_web_console(runtime)
+    assert isinstance(st, ConsoleStatus)
+    assert st.started is False
+    assert "ValueError" in st.reason and "BUGFIX_PORT" in st.reason
+    # 连地址都算不出来时给空串，而不是再抛一次
+    assert st.url == ""
+
+
+def test_port_probe_failure_never_reaches_the_caller(
+    monkeypatch: pytest.MonkeyPatch, runtime: _FakeRuntime
+):
+    """探活本身抛异常也要吞掉——它在内层 try 之外。"""
+    monkeypatch.delenv(webconsole.ENV_AUTOSTART, raising=False)
+
+    def boom(*_a, **_k):
+        raise OSError("socket 用完了")
+
+    monkeypatch.setattr(webconsole, "port_open", boom)
+    st = ensure_web_console(runtime, host="127.0.0.1", port=8099)
+    assert st.started is False
+    assert "OSError" in st.reason
+    # 地址已经算出来了，就该给出来——用户至少能自己去开一眼
+    assert st.url == "http://127.0.0.1:8099"
