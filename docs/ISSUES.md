@@ -5749,6 +5749,248 @@ Rtrmgr is not ready
 2. 历史 run 的 `source_url` 仍可能指向 `/srv/vic`（如 `run_bdc53b5655f145ce`），
    用 `provide_info` 改输入即可，平台不会自动纠正。
 
+## ISSUE-EXEC-WSL-EXITCODE-1：`exit $__bugfix_rc` 被 WSL 启动器预先展开，127 静默变 0
+
+**位置**：`bugfix/capabilities/_exec.py` 的 `_wrap_with_marks` 与 `_resolve_local_shell`
+
+**现象**（实测，run `run_37d58bbb9c544605` 的 `reproduce` 节点）
+
+`analyze` 给出的复现步骤是设备 CLI 命令 `run show version` 这类，节点把它交给
+`control_local` 执行。落库的 `repro_summary.json` 里 8 步全是：
+
+```json
+{"index": 0, "command": "run show version", "exit_code": 0, "judged": "executed_only"}
+```
+
+但磁盘上 `repro_r0_step00.txt` 的 stderr 明明是
+`/bin/bash: line 1: run: command not found`。**退出码 0 与 stderr 矛盾。**
+
+**根因**：包装器最后一句是 `exit $__bugfix_rc`。当 `_resolve_local_shell()` 命中
+`C:\Windows\System32\bash.exe`（WSL 启动器）时，该启动器在把 argv 交给 WSL 内的
+bash **之前**，会按父进程环境把 argv 里的 `$NAME` 预先展开一遍（同 ISSUE-EXEC-ARGV-1
+记录的机制）。`$__bugfix_rc` 在父进程里不存在 ⇒ 展开成空串 ⇒ 脚本实际执行的是
+`exit ` ⇒ 退出码 0。
+
+对照实测（同一条包装脚本，只换 shell）：
+
+| shell | stderr | 退出码 |
+| --- | --- | --- |
+| `C:\Windows\System32\bash.exe`（WSL 启动器） | `run: command not found` | **0** |
+| `...\winuxcmd\usr\bin\bash.EXE`（MSYS） | `run: command not found` | **127** |
+
+**为什么危险**：这会把 ISSUE-REPRO-EXIT127-1 的修复**整个抵消**。那个修复的前提是
+「127 能读出来就能判 `COMMAND_NOT_FOUND`」；退出码被抹成 0 之后，`infra_failure_kind`
+拿到的是一条「命令成功、输出为空」的假观察值，节点 `ok=True`、判 `SUCCEEDED`，
+回传给 analyze 的 `repro_evidence` 全是噪声。本 run 的 `reproduce` 节点就是这样
+假成功的（`reproduced=false`、`decidable=false`、`executed=8/8`，实际 8 步一步都没到设备）。
+
+**复现方式**（不依赖工作流）：
+
+```python
+from bugfix.capabilities._exec import ShellRunner
+from bugfix.contracts import TargetDef
+r = ShellRunner(TargetDef(key="control_local", kind="local"))
+print(r.run("run show version", timeout=30).exit_code)   # WSL 命中时是 0，MSYS 命中时是 127
+```
+
+**修法建议**（未实施，触碰冻结文件）：
+
+1. 包装器不要用 `$VAR` 回传退出码，改成不依赖变量展开的形式，例如
+   `... ; exit $?` 也不行（`$?` 同样会被展开）。可行写法是把整段脚本走 **stdin**
+   而不是 `-c`（TEAM_SPEC 开篇第 1 条已记录「走 stdin 就正常」）。
+2. 或者 `_resolve_local_shell()` 显式拒绝 `System32\bash.exe`，改选 Git bash
+   （`C:\Program Files\Git\bin\bash.exe`）或 winuxcmd，并在找不到时报错而不是
+   静默退化成 WSL 启动器。ISSUE-EXEC-ARGV-1 的「仍未覆盖」第 1 条已经点到这个缺口。
+
+**仍未覆盖**：
+
+- 只在 `control_local` 上验证过。远端 `ssh` 分支的 shell 是设备/编译机上的真 bash，
+  不存在 argv 预展开，`$__bugfix_rc` 正常。
+- 本机 PATH 上同时有 MSYS 与 Git bash，但 `shutil.which("bash")` 在 `subprocess`
+  的搜索顺序下仍可能先命中 `System32`（见 ISSUE-EXEC-ARGV-1），取决于调用方环境。
+
+## ISSUE-EXEC-PYTHONHOME-1：`control_local` 子进程继承 MCP server 的 uv 3.12 环境，脚本报 `SRE module mismatch`
+
+**位置**：`bugfix/capabilities/_exec.py` 的 `ShellRunner`（local 分支）与 MCP server 的启动方式
+
+**现象**（run `run_37d58bbb9c544605` 的 `verify_fix` / `regression` 节点）
+
+`regression_suite` 是本机 Python 3.15 脚本，落库的 `test.log` 全文是：
+
+```
+Traceback (most recent call last):
+  File "D:\dsh-workspace\_bug21746\regress_bug21746.py", line 19, in <module>
+    import traceback
+  File "C:\Users\ezra.zhang\AppData\Roaming\uv\python\cpython-3.12-windows-x86_64-none\Lib\traceback.py", line 5, in <module>
+    import linecache
+  ...
+  File "...\cpython-3.12-windows-x86_64-none\Lib\re\_compiler.py", line 18, in <module>
+    assert _sre.MAGIC == MAGIC, "SRE module mismatch"
+AssertionError: SRE module mismatch
+```
+
+解释器是 3.15（`sys.version` = `3.15.0a6 ... [MSC v.1944 64 bit (AMD64)]`、
+`sys.executable` = `...\Python315\python.exe`），标准库却来自 3.12。
+
+**根因**：平台子进程继承 MCP server 的 `PYTHONHOME`。用只依赖内建 `sys`/`os` 的探针
+脚本（不 `import re`）在节点里跑，拿到：
+
+```
+PYTHONHOME=C:\Users\ezra.zhang\AppData\Roaming\uv\python\cpython-3.12-windows-x86_64-none
+UV_INTERNAL__PYTHONHOME=（同上）
+sys.path 里混进 4 条 cpython-3.12 的 DLLs/Lib/site-packages
+cwd=D:\dsh-workspace\bug-workflow
+```
+
+MCP server 是被 uv 用 3.12 拉起的（`Get-CimInstance Win32_Process` 可见
+`"...\uv\python\cpython-3.12-windows-x86_64-none\python.exe" -m bugfix.mcp.server`），
+它把 `PYTHONHOME` 传给了每一个 `control_local` 子进程。同一个脚本在 `ops_bash`
+（干净环境）里永远不报错，所以这个问题只在**平台内**出现。
+
+**为什么 `env -u` 救不了**：`env -u PYTHONHOME ...` 在 MSYS bash 里有效，但当
+local shell 是 WSL 启动器时，WSL interop 层会**重新注入** Windows 侧环境变量，
+`env -u` 管不到。实测三种写法在 WSL bash 下全部仍报 `SRE module mismatch`：
+
+| 写法 | 结果 |
+| --- | --- |
+| `env -u PYTHONHOME python315 x.py` | 仍失败 |
+| `PYTHONHOME=<3.15 路径> python315 x.py` | 仍失败 |
+| `python315 -E x.py`（忽略所有 `PYTHON*`） | **通过** |
+| `python315 -I x.py`（隔离模式） | **通过** |
+
+**当前绕过方式**（写进 `bug_input`，不是平台修复）：`verify_suite` /
+`regression_suite` 前面加 `-E`。
+
+**修法建议**（未实施，触碰冻结文件）：`ShellRunner` 的 local 分支在 `env` 里显式
+剔除 `PYTHONHOME` / `PYTHONPATH` / `PYTHONSTARTUP` / `UV_INTERNAL__*`，或整体改成
+「白名单环境 + 必要变量」。能力层跑的是**用户脚本**，不该继承平台自身的解释器环境。
+
+**仍未覆盖**：
+
+- 只验证了 Windows + WSL/uv 这一种组合。Linux 上 MCP server 若被 venv 拉起，
+  同样会把 `PYTHONHOME` 带下去，未验证。
+- `-E` 只是绕开，不是修复：任何未加 `-E` 的用户脚本仍会踩到。
+
+## ISSUE-DEF-RELOAD-1：改了 `definitions/*.yaml` 之后，运行中的 Runtime 不重载
+
+**位置**：`bugfix/runtime.py` 的 `_load_definitions`（只在 `__init__` 里调一次）
+
+**现象**：把 `definitions/bug_fix.yaml` 里 `summary` 节点的 `bindings` 补上
+`verify`/`regression`/`repo` 三项（`file sha256` 与 `workflow_def.yaml_sha256`
+都已是新值）之后，`bugfix_resume_run` 生成的 `summary` 节点仍然只拿到
+`['inputs','analysis','plan','applied','diff']` 五个键，报告继续印「未修复验证判定：未运行」。
+
+**根因**：`Runtime.__init__` → `_load_definitions()` 把 YAML 解析结果缓存进
+`self._defs`，此后不再读盘；`upsert_workflow_def` 只写库，`Engine` 用的是
+`self._defs` 里的对象。进程不重启，定义就永远是启动那一刻的版本。而
+`bugfix/api/app.py`、`bugfix/mcp/tools.py` 里都**没有** reload 入口
+（`grep -n reload` 零命中）。
+
+**影响**：所有「改定义 → 重跑某个节点」的操作都会静默失效，且没有任何提示。
+本轮我只能起一个独立进程（`Runtime('bugfix.db','definitions','artifacts')` +
+`resume_run`）来完成重生成——这不是用户能自然想到的操作。
+
+**修法建议**：加 `Runtime.reload_definitions()`（重扫目录 + `upsert` + 刷新
+`_defs`），并暴露成 `POST /api/definitions/reload` 与 MCP 工具；或在
+`_engine()` 里比对 `yaml_sha256` 与磁盘，不一致就重载。
+
+**仍未覆盖**：上次验证过 `file sha256 == db sha256`（`7e007442...`），所以不是
+「没写库」，纯粹是内存缓存。另需注意：重载会改变已存在 run 的后续行为，
+是否要按 run 冻结定义版本（`workflow_run.def_version` 已存 1）需产品决策。
+
+## ISSUE-DIFF-SIDE-EFFECTS-1：`collect_diff` 把编译副产物一起抓进补丁
+
+**位置**：`definitions/bug_fix.yaml` 的 `collect_diff` 节点（`capability: git.diff`）
++ `bugfix/capabilities/git.py:672-675`
+
+**现象**：`run_37d58bbb9c544605`（bug 21746）第一次 `collect_diff` 抓到三个文件：
+
+```
+ linux                              | 2 +-
+ pica/sif/mlag/mlag_mgr.cc          | 2 +-
+ pica/webserver/frontend/angular.json | 38 +++++++-------
+ 1 file changed, 16 insertions(+), 26 deletions(-)
+```
+
+其中 `linux` 是子模块指针（`4caebe45d90` → `88ab240f27e`），`angular.json` 被
+`configure`/autogen 改写——两者都跟修复无关，是 `build` 阶段留下的。
+
+**根因**：`git.diff` 本身支持 `params.paths` 白名单
+（`git diff <since> -- <paths>`，`git.py:672-675`），但 `definitions/bug_fix.yaml`
+里 `collect_diff` 节点**没设 `paths`**，于是 `git diff <base_commit>` 把工作区
+所有改动都算进来。
+
+**影响**：交付给审查的 patch 混入无关改动；更糟的是 `apply_fix` 节点自己在
+`files_changed` 里只报真实改动（+9/-1），两边对不上，审查者会怀疑补丁完整性。
+本轮是靠手工 `git checkout -- linux angular.json` 还原后才得到干净补丁。
+
+**修法建议**：`collect_diff` 的 `paths` 取 `{{ nodes.apply_fix.output.files_changed }}`
+的 `path` 列表（`apply_fix` 的输出里已有），从源头把范围钉死；或者
+`git.diff` 增加 `exclude_paths` 默认排除子模块与 autogen 目标文件。
+
+**已修一部分**：同一份报告里出现两个加删数的次要问题（`summary.py` 的文件清单用
+`apply_fix` 自述的 `+9/-1`，§五 用 git 实算的 `+2/-1`）已经处理——
+`render_summary` 在「单文件 + `diff.files_changed == 1`」时改用
+`diff.insertions/deletions`，多文件仍保留逐文件自述（git 只给总数）。
+用例：`tests/unit/test_report_summary.py` 的
+`test_per_file_line_counts_prefer_the_git_diff_over_the_agent_claim` 与
+`test_multi_file_diff_keeps_the_per_file_breakdown`。
+
+**仍未覆盖**：`apply_fix` 的 `files_changed` 是 Agent 自述，不是 git 实算，
+两者不一致时应该以谁为准需要产品决策（本轮以 git 实算为准并人工核对）。
+
+## ISSUE-REPORT-CASES-1：报告印了「判定：pass」，却看不出跑了几条用例
+
+**位置**：`report/bug_fix.md` 的 §7.1 / §7.2
+
+**现象**：`run_37d58bbb9c544605` 的 `verify_fix` 与 `regression` 都真跑过
+（4/4 与 8/8 通过，各 8 分钟），但报告第 7 节只有两行：
+
+```
+### 7.1 修复验证
+- **判定**：pass
+### 7.2 回归
+- **判定**：pass
+```
+
+**根因**：模板判断的是 `verify.cases_total is defined`，而 `test.run` 输出的键
+是 `total` / `passed` / `failed` / `skipped`（见 `bugfix/capabilities/test.py`
+的返回结构与 `run_37d58bbb9c544605` 的 `output_json`）。字段名对不上，`is defined`
+恒假，整段被跳过。同理 `verify.reason`（「命令退出码 0，解析到 4 条通过用例」）
+也没被渲染。
+
+**影响**：这比缺字段更危险——「真跑了 4 条全过」和「根本没跑」在报告里长得一样，
+都是「判定：pass」。审查者无法据此判断验证强度。
+
+**修法**：模板改用 `total` / `passed`，并把 `reason`、`failed_cases` 一起渲染。
+用例：`tests/unit/test_capabilities_a.py` 的
+`test_report_section7_renders_case_counts_from_real_node_output`。
+
+## ISSUE-REPORT-UNVERIFIED-1：第 9 节只会印「未验证项：无」，说不出「验到什么程度」
+
+**位置**：`definitions/bug_fix.yaml` 的 `report` 节点 bindings +
+`bugfix/capabilities/report.py:_collect_missing`
+
+**现象**：报告第 9 节印 `无。`，而实际情况是——实验室拓扑复现不出该缺陷、根因只有
+静态收敛（confidence 0.55）、`reproduce` 节点的命令全部 `command not found`、
+`deploy` 的版本回读是人工补的。这些全都进了报告正文的别处，唯独第 9 节说「无」。
+
+**根因**：`_collect_missing` 只收集「字段缺失」（`_REQUIRED_BLOCKS` /
+`_KEY_FIELDS`），而上面这些是**结论层面的不确定**，字段一个不少，所以一条都不进
+`unverified`。
+
+**影响**：`verify` 的 pass 只证明「没引入回退」，不等于「缺陷已被修复」。第 9 节
+把两者混为一谈，等于替审查者下了他没下过的结论。
+
+**修法**：`report` 节点的 bindings 增加 `unverified: "{{ inputs.unverified }}"`，
+由建 run 的人在 `bug_input.unverified` 里逐条写清「验证到了什么程度」；
+`schemas/bug_fix_input.json` 补上该字段声明（`array` of `string`）。用例：
+`test_report_section9_lists_caller_supplied_unverified_items`。
+
+**仍未覆盖**：`unverified` 目前只能建 run 时给，run 中途补不了（`provide_info`
+不回写 inputs，见 ISSUE-PROVIDE-INFO-EMPTY-1）。跑完才发现「该记的没记」时，
+只能改库里的 `bug_input_json` 再重跑 `report`。
+
 ## ISSUE-UI-LAYOUT-1：侧栏拖宽后详情区被压塌，上半部分被内容覆盖
 
 **现象。** 用户反馈两条：①Web 控制台「UI 太丑」；②「左边侧栏拉伸时，拉长会直接
@@ -5913,6 +6155,109 @@ params.setdefault("__runner__", ShellRunner(target, default_timeout=default_time
 **仍未覆盖。** ① 判据是"结果逐字节相同"，调用方若在重发前重排了 JSON 键顺序
 仍会被判迟到（实际无影响，只是不够宽松）；② 幂等只在 `SUCCEEDED` 上生效，
 `FAILED` / `SKIPPED` 的重发仍报 `STALE_CLAIM`，人工重试要靠 `submit_human_action(retry_node)`。
+
+## ISSUE-BUILD-BUDGET-FALSE-FAIL-1：编译预算小于真实编译时长，节点"假失败"
+
+**现象。** bug 18599（`run_832e628a8d07443b`）：build 节点两次跑满 3600 秒被判
+`BUILD_TIMEOUT`（`exit_code=124`、`duration_ms=3604000` / `3603000`），界面两格红；
+但同一份 `build.log` 里 `grep -cE " error: |Error [0-9]+$"` 是 **0**，全是 GCC 的
+`note:`（`parameter passing ... changed in GCC 7.1`、`variable tracking size limit
+exceeded`）。核对远端：编译进程仍在正常推进（`arm-linux-gnueabi-gcc` → SDK →
+`Building library libepdm`），最终 15:35 正常产出
+`PicOS-9.7-...-S5860.bin`（179082774 字节，两次 `stat -c%s` 一致），日志末
+`>>> Finished building s5860 on ...`。
+
+即"节点红了，活其实在正常干"，产物还比节点结论晚出——用户第一反应是"编译失败了？"，
+而实际什么都没坏。
+
+**根因（两条叠加）。**
+
+1. **预算不足。** `definitions/bug_fix.yaml` 的 build 节点 `timeout_sec: 3600`，
+   `bugfix/capabilities/build.py` 的 `DEFAULT_TIMEOUT_SEC = 3600`。而 s5860 从零全量
+   编译实测 **2~5 小时**（`ISSUE-BUILD-LONG-TASK-1` 已记录这个量级，但数字一直没改）。
+   3600 秒必然落在"编译还在正常跑"的区间里，把节点判成 `BUILD_TIMEOUT`。
+2. **服务器跑的是旧代码。** 决定性证据：Web 控制台进程与 MCP server 进程分别启动于
+   2026-12-02 19:02 / 16:44，而"`BUILD_TIMEOUT` 不可自动重试"的修复 `5348214`
+   提交于 2026-12-03 11:52。所以那次 run 里 `BUILD_TIMEOUT` 仍被判成可重试
+   （`run_event` `seq=42 node.failed` 之后紧跟 `seq=43 node.retry_scheduled`），
+   自动起了第二棵编译树——与 `ISSUE-BUILD-TIMEOUT-RETRY-1` 是同一类并发编译，
+   只是因为进程没重启而绕过了该修复。
+
+**修法。**
+
+- `build.py`：`DEFAULT_TIMEOUT_SEC` 3600 → **21600**（6 小时，覆盖实测上界再留余量），
+  注释写明依据。
+- `definitions/bug_fix.yaml`：build 节点 `timeout_sec` 同步改 21600（定义里的值会盖掉
+  默认值，两处必须一致）。
+- `envfile.py` 的 `PARAM_SPECS` 与 `docs/CONFIG.md` / `.env.example`（由
+  `tools/gen_env_docs.py` 生成）同步，否则 `test_generated_docs_are_up_to_date` 会红。
+- 超时文案抽成 `_timeout_hint(seconds)`，明确写"**不要 retry**，等它自己产包后用
+  `skip_node` 跳过本节点、从 deploy 继续"。实测人工第一反应就是点重试，然后撞
+  `configure: error: could not determine arm-linux-gnueabi-ar interface`。
+
+**用例。** `tests/unit/test_build_timeout_budget.py`（5 条）：默认预算 ≥5h、
+定义与默认值一致、`BUILD_TIMEOUT` 在 `_NON_RETRYABLE_BUILD` 里、超时文案含
+retry 提醒与 `skip_node`、文案保留实际耗时。
+
+**变异验证。** ① `DEFAULT_TIMEOUT_SEC` 改回 3600 → 2 条红；② yaml 里改回 3600 →
+`test_definition_build_node_matches_the_default` 红；均恢复后 5 passed。
+
+**仍未覆盖。** 进程不重启这一环是运维动作，代码管不了；界面仍会显示"失败"格，
+只是节点不会再在一个小时处假红。真正的判据改进（超时后探测远端编译是否仍在跑、
+若在跑就长等而不判失败）需要 build 能力能访问远端进程表，留作后续。
+
+## ISSUE-SKIP-STATUS-AMBIGUOUS-1：一个 SKIPPED 三种含义，界面上分不出来
+
+**现象。** bug 18599 的 run 里，网页上 `reproduce`、`build_params`、`build`、
+`verify_fix`（两次）都显示"跳过"，但它们是**三件完全不同的事**：
+
+| 节点 | 实际情况 |
+| --- | --- |
+| `reproduce` / `build_params` | `when` 条件为假，引擎自己跳过；这次 run 本来就不需要它们 |
+| `build` | 两次 3600s 超时失败后人工 `skip_node` 绕过；节点**没有产出**，deploy 是从"没包"的状态接着走的（包是人工另行产出后补上的） |
+| `verify_fix` ×2 | 人工 `retry_node`：这两行历史被置 SKIPPED，同一节点后面**又跑了一次并成功** |
+
+第三类最容易误读：用户看到 verify 节点标着"跳过"，实际它后来成功了。
+
+**根因。** 三种来源写同一个 `NodeStatus.SKIPPED`：
+
+- `engine.py` 的 `when` 分支调 `store.mark_node_skipped(...)`，`error` 是
+  `{"code":"SKIPPED","message":"when 条件为假: ..."}`；
+- `runtime.py` 的人工 `skip` / `retry` 都走 `store.reset_failed_node_run()`，
+  只靠 `error.superseded_reason` 的**自由文本**区分（调用方可以自定义 reason，
+  不可靠）；
+- 前端 `index.html` 用 `lastByKey(nrs)` 取每个 node_key 最后一条记录，统一渲染
+  `SKIPPED: "跳过"` 与 `.node.skip`（半透明 + 删除线）。
+
+于是"重试被取代"也被划了一道删除线。
+
+**修法。**
+
+- `store.mark_node_skipped()` 增可选 `source`，`when` 跳过写 `source="when"`。
+- `store.reset_failed_node_run()` 增 `kind`（默认 `"retry"`），落库为
+  `error.superseded_kind`；`runtime.py` 的 skip 分支传 `kind="skip"`。
+- `bugfix/api/app.py` 增 `_annotate_skip_kinds(run)`，在 `/api/runs` 与
+  `/api/runs/{id}` 上为每条 SKIPPED 行派生 `skip_kind`
+  ∈ `when` / `human_skip` / `superseded_retry` / `""`；老行（没有
+  `superseded_kind`、只有 `superseded_by_human`）按 retry 解释，因为加这个字段前
+  的 SKIPPED 全部来自 `reset_failed_node_run`。
+- `index.html`：`nodeStatusZh(status, nr)` 按 `skip_kind` 显示
+  「条件跳过」/「人工跳过」/「已重跑」，`superseded_retry` 用 `.node.superseded`
+  中性色、**去掉删除线**，tooltip 分别解释。
+
+**用例。** `tests/unit/test_skip_kind.py`（13 条：派生规则 7 条 + 落库 4 条 +
+API 端到端 2 条）与 `tests/unit/test_skip_kind_ui.py`（5 条：文案映射、渲染签名、
+两处调用点、样式类、tooltip）。
+
+**变异验证。** ① `_annotate_skip_kinds` 直接 return → 8 条红；② `store` 不写
+`superseded_kind` → 3 条红；③ `engine` 不传 `source` → 1 条红（这条最初**没红**，
+因为派生逻辑有 message 前缀兜底，补了"落库必须带 `source`"的断言后才红）；
+④ 前端去掉 `SKIP_KIND_ZH` 分支 → 1 条红；⑤ `superseded` 退回 `skip` 类 → 1 条红。
+均恢复后分别 13 / 5 passed。
+
+**仍未覆盖。** 列表接口的 `node_runs` 走同一函数，但现有用例只覆盖了详情页；
+另外"跳过"的格子仍占位显示，没有在流程条上直接标出"绕过"与"重跑过"的视觉差异
+（只换了文案与颜色）。
 
 ## 仍未处理（记录在案，未纳入本轮）
 
