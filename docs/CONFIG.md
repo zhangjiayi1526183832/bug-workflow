@@ -184,7 +184,7 @@ BUGFIX_DEVICE_CREDENTIALS=dut1=pw-a,dut2=pw-a,dut3=pw-b,dut4=pw-b
 | `device` | 复现/验证用的实验室交换机标识，必须与拓扑库 devices[].name 完全一致（如 "dut2"）。给出后由 resolve_device 节点从拓扑查出管理地址与架构，无需再手填 device_host。 | 人填：从拓扑里挑一台 |
 | `build_command` | 编译命令。不硬编码，必须由输入或定义提供（设计 §1.7）。 | 人填：该项目真实构建命令 |
 | `build_artifact_globs` | 编译产物的 glob，例如 ["build/*.bin"] | 人填：与构建命令配套 |
-| `verify_suite` | 验证修复用的测试套件/TCL 脚本 | 人填：针对该 bug 的验证命令 |
+| `verify_suite` | 验证修复用的测试套件/TCL 脚本 | 人填：针对该 bug 的验证命令。脚本自己连设备；把真实的设备交互夹在 `===== CLI SESSION <设备> =====` 与 `===== END CLI SESSION =====` 之间打印，报告第五节的「自测过程」会原样贴出这段（提示符 + 敲的命令 + 设备回显）；`PASS CASE` / `FAIL CASE` 行会一并收进来，判定仍以退出码为准 |
 | `regression_suite` | 回归测试命令（必须是可执行命令，不是套件别名；不填则节点报 MISSING_SUITE） | 人填：回归测试命令 |
 
 > `regression_suite` 曾经有个 `default: "smoke"`，已删除：平台会把裸词当

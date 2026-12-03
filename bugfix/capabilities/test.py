@@ -255,20 +255,34 @@ def parse_generic_counts(text: str) -> dict[str, Any] | None:
 
 
 #: 用例脚本里用来标记「过程节点」的行格式：``[prepare] ...`` / ``[state] ...``。
-#: 这是本平台用例脚本的既有约定（参见 _bug18599 的 verify 脚本），
 #: 与用例名相关的 ``PASS CASE`` / ``FAIL CASE`` 行一起构成自测过程。
 _RE_TAGGED_STEP = re.compile(r"^\[(?P<tag>[A-Za-z][\w .-]{0,20})\]\s*(?P<text>.+)$")
 _RE_CASE_RESULT = re.compile(r"^(?P<verdict>PASS|FAIL|SKIP)\s+CASE\s+(?P<text>.+)$")
 
-#: 自测过程最多保留多少行。报告只放「重要操作过程」（用户 m01011 第 3 条），
+#: 设备会话块的分隔符。用例脚本把真实交换机交互原样夹在中间，
+#: 报告里要的是这一段（提示符 + 敲的命令 + 设备回显），不是脚本自己的摘要。
+_RE_SESSION_BEGIN = re.compile(r"^=+\s*CLI SESSION\s+(?P<dev>\S+)\s*=+$")
+_RE_SESSION_END = re.compile(r"^=+\s*END CLI SESSION\s*=+$")
+
+#: 自测过程最多保留多少步。报告只放「重要操作过程」，
 #: 全量 test.log 已经作为产物单独留存，这里只取骨架。
 _MAX_STEPS = 40
 #: 单行最长字符数。show 输出的一整行常有几百字符，截断避免报告被单行撑爆。
 _MAX_STEP_CHARS = 240
+#: 单个设备会话最多保留多少行。铺配置时一条命令一行，整段照搬会把报告淹掉。
+_MAX_SESSION_LINES = 60
 
 
 def extract_steps(text: str, *, limit: int = _MAX_STEPS) -> list[dict[str, str]]:
     """从用例脚本输出里抽出「自测过程」步骤序列。
+
+    三类内容会被留下来：
+
+    * ``===== CLI SESSION <设备> ===== ... ===== END CLI SESSION =====``
+      之间的**设备会话原文**（kind=``session``，额外带 ``device``）——
+      这是用户要的「在交换机上面输入输出的那些」；
+    * ``[prepare]/[state]/[trigger]`` 这类带方括号标签的脚本说明行；
+    * ``PASS CASE`` / ``FAIL CASE`` 判定行。
 
     为什么在能力层抽而不是让报告去读 test.log：报告能力（report.summary）
     只拿得到节点 outputs，读文件会引入 artifact 路径耦合与脱敏风险；
@@ -279,25 +293,53 @@ def extract_steps(text: str, *, limit: int = _MAX_STEPS) -> list[dict[str, str]]
     不能因此让节点失败或把结论降级。
     """
     steps: list[dict[str, str]] = []
-    for raw in text.splitlines():
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        raw = lines[i]
         line = raw.strip()
-        if not line:
-            continue
-        m = _RE_TAGGED_STEP.match(line)
-        if m:
-            body = m.group("text").strip()
-            steps.append({"kind": m.group("tag").strip().lower(), "text": body[:_MAX_STEP_CHARS]})
+
+        begin = _RE_SESSION_BEGIN.match(line)
+        if begin:
+            dev = begin.group("dev")
+            body: list[str] = []
+            i += 1
+            while i < len(lines) and not _RE_SESSION_END.match(lines[i].strip()):
+                body.append(lines[i].rstrip())
+                if len(body) >= _MAX_SESSION_LINES:
+                    body.append(f"（会话超过 {_MAX_SESSION_LINES} 行，已截断，完整内容见 test.log）")
+                    while i < len(lines) and not _RE_SESSION_END.match(lines[i].strip()):
+                        i += 1
+                    break
+                i += 1
+            i += 1  # 跳过 END 行
+            steps.append(
+                {"kind": "session", "device": dev, "text": "\n".join(body).strip("\n")}
+            )
         else:
-            m = _RE_CASE_RESULT.match(line)
-            if m:
-                steps.append(
-                    {
-                        "kind": m.group("verdict").lower(),
-                        "text": ("CASE " + m.group("text")).strip()[:_MAX_STEP_CHARS],
-                    }
-                )
+            if line:
+                m = _RE_TAGGED_STEP.match(line)
+                if m:
+                    body_text = m.group("text").strip()
+                    steps.append(
+                        {
+                            "kind": m.group("tag").strip().lower(),
+                            "text": body_text[:_MAX_STEP_CHARS],
+                        }
+                    )
+                else:
+                    m = _RE_CASE_RESULT.match(line)
+                    if m:
+                        steps.append(
+                            {
+                                "kind": m.group("verdict").lower(),
+                                "text": ("CASE " + m.group("text")).strip()[:_MAX_STEP_CHARS],
+                            }
+                        )
+            i += 1
+
         if len(steps) >= limit:
-            steps.append({"kind": "truncated", "text": f"（过程记录超过 {limit} 行，已截断）"})
+            steps.append({"kind": "truncated", "text": f"（过程记录超过 {limit} 步，已截断）"})
             break
     return steps
 

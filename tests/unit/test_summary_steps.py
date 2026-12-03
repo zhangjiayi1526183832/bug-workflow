@@ -1,15 +1,20 @@
-"""总结文档第五节要能看到自测过程（用户要求：初始状态 → 下了哪些命令 → show 到啥）。
+"""总结文档第五节要能看到「交换机上真实的输入输出」。
 
 事故背景：run_832e628a8d07443b（bug 18599）的总结里，第五节只有「修复验证判定：
-pass」「回归判定：pass」两行判定，外加 diff 统计和 patch sha256。读者看不到到底
-跑了什么、先是什么状态、改了什么、之后变成什么——而这恰恰是判断「真的修好了」
-唯一能看的东西（全量日志在产物里，但没人会专门去翻）。
+pass」两行判定，外加 diff 统计和 patch sha256。读者看不到到底在交换机上敲了什么、
+交换机回了什么——而这恰恰是判断「真的修好了」唯一能看的东西（全量日志在产物里，
+但没人会专门去翻）。
 
-做法：``test.run`` 从日志里抽出带标签的关键步骤塞进 ``outputs["steps"]``，
-``report.summary`` 渲染成清单。这里同时锁住两侧：
+第一版只抽脚本自己打的 ``[prepare]/[state]`` 摘要行，用户 m01653 指出理解错了：
+要的是**设备会话原文**，不是脚本作者加工的说明。所以 ``test.run`` 现在把
+``===== CLI SESSION <设备> =====`` 与 ``===== END CLI SESSION =====`` 之间的
+原文抽成 kind=``session`` 的步骤，``report.summary`` 渲染成带设备名的代码块；
+用户后来补的 ``[tag]`` 摘要行与 ``PASS CASE`` 判定行仍然保留，作为骨架。
+
+这里同时锁住两侧：
 
 * 抽不出来时必须返回空列表，不能编步骤（宁可空着让人去补脚本）；
-* 报告里抽不到步骤时要说清是「脚本没打标记」还是「压根没跑」，不能留个空章节。
+* 报告里抽不到步骤时要说清是「脚本没打会话」还是「压根没跑」，不能留个空章节。
 """
 
 from __future__ import annotations
@@ -17,17 +22,29 @@ from __future__ import annotations
 from bugfix.capabilities.summary import _render_steps, render_summary
 from bugfix.capabilities.test import extract_steps
 
-#: 真实日志片段（run_832e628a8d07443b 的 verify_fix 产物，节选）。
-REAL_LOG = """[prepare] connecting dut3
-[prepare] connecting dut4
-[prepare] dut4 MLAG side (node 1)
-[state] dut4 ae1 -> Physical interface: ae1, Enabled, error-discard False, Physical link is Up
-[trigger] dut4 set interface aggregate-ethernet ae1 family ethernet-switching vlan members 201
+#: 真实日志片段（_bug18599/verify_bug18599.py 的输出，节选）。
+#: 会话块之间夹着的说明行与判定行也保留，用来锁住「两者并存」的行为。
+REAL_LOG = """# --- 初始状态：dut4 的 ae1 ---
+===== CLI SESSION dut4 =====
+admin@PICOS> show interface aggregate-ethernet ae1 | match "Physical interface|Members|te-1/1/9"
+Physical interface: ae1, Enabled, error-discard False, Physical link is Up
+  Members         Status          Port Speed
+  te-1/1/9        Up(active)      1Gb/s
+admin@PICOS>
+===== END CLI SESSION =====
+# --- 触发后：dut4 的 ae1 ---
+===== CLI SESSION dut4 =====
+admin@PICOS# set interface aggregate-ethernet ae1 family ethernet-switching vlan members 201
+admin@PICOS# commit
 Commit OK.
-[state] dut4 ae1 -> Physical interface: ae1, Enabled, error-discard True(MLAG), Physical link is Down(MLAG)
-[rollback] dut4 delete interface aggregate-ethernet ae1 family ethernet-switching vlan members 201
-PASS CASE 1 baseline ae1 Up
-PASS CASE 3 error-discard True(MLAG)
+admin@PICOS> show interface aggregate-ethernet ae1 | match "Physical interface|Members|te-1/1/9"
+Physical interface: ae1, Enabled, error-discard True(MLAG), Physical link is Down(MLAG)
+  Members         Status          Port Speed
+  te-1/1/9        Down            Auto
+admin@PICOS>
+===== END CLI SESSION =====
+PASS CASE 1 基线 ae1 Up 且 error-discard False
+PASS CASE 3 被 MLAG down 后 error-discard True(MLAG)
 Total: 5, Passed: 5, Failed: 0
 VERDICT: PASS
 """
@@ -38,27 +55,49 @@ VERDICT: PASS
 # --------------------------------------------------------------------------
 
 
-def test_extracts_tagged_and_case_lines_from_a_real_log() -> None:
-    steps = extract_steps(REAL_LOG)
-    kinds = [s["kind"] for s in steps]
-    assert kinds == ["prepare", "prepare", "prepare", "state", "trigger", "state", "rollback", "pass", "pass"]
-    assert steps[4]["text"].startswith("dut4 set interface aggregate-ethernet ae1")
-    assert "error-discard True(MLAG)" in steps[5]["text"]
+def test_extracts_device_sessions_between_markers() -> None:
+    """会话块原文进 steps，并带上设备名。"""
+    sessions = [s for s in extract_steps(REAL_LOG) if s["kind"] == "session"]
+    assert len(sessions) == 2
+    assert sessions[0]["device"] == "dut4"
+    assert "error-discard False, Physical link is Up" in sessions[0]["text"]
+    assert "error-discard True(MLAG), Physical link is Down(MLAG)" in sessions[1]["text"]
+    # 敲的命令必须在里面 —— 只留 show 结果就看不出做过什么
+    assert "vlan members 201" in sessions[1]["text"]
+
+
+def test_session_body_keeps_commit_ok() -> None:
+    """会话原文不能过滤：``Commit OK.`` 是设备真实应答的一部分。
+
+    早期版本按「噪音」把 ``Commit OK.`` 删掉，结果读者无法确认 commit 成功——
+    会话块里一律不过滤，过滤只对会话外的说明行生效。
+    """
+    sessions = [s for s in extract_steps(REAL_LOG) if s["kind"] == "session"]
+    assert "Commit OK." in sessions[1]["text"]
 
 
 def test_drops_the_noise_between_steps() -> None:
-    """``Commit OK.``、``Total: ...``、``VERDICT: PASS`` 这些不该混进过程清单。
-
-    过程清单是给人扫一眼的骨架；把每条 CLI 回显的 ``Commit OK.`` 都列出来只是噪音。
-    """
+    """``Total: ...`` / ``VERDICT`` 这类汇总行不该混进过程清单。"""
     text = "\n".join(s["text"] for s in extract_steps(REAL_LOG))
-    assert "Commit OK" not in text
-    assert "Total: 5" not in text
     assert "VERDICT" not in text
 
 
+def test_case_lines_still_collected() -> None:
+    steps = extract_steps(REAL_LOG)
+    passes = [s for s in steps if s["kind"] == "pass"]
+    assert len(passes) == 2
+    assert passes[1]["text"].startswith("CASE 3")
+
+
+def test_tagged_lines_still_collected() -> None:
+    """脚本自己打的 ``[state]`` 摘要行仍可用（不是所有脚本都会打会话块）。"""
+    steps = extract_steps("[prepare] connecting dut3\n[state] ae1 -> Up\n")
+    assert [s["kind"] for s in steps] == ["prepare", "state"]
+    assert steps[1]["text"] == "ae1 -> Up"
+
+
 def test_returns_empty_for_a_log_without_markers() -> None:
-    """脚本没打标记时必须返回空列表 —— 绝不能猜。"""
+    """脚本既不打会话也不打标记时必须返回空列表 —— 绝不能猜。"""
     assert extract_steps("connecting...\nsome output\nall done\n") == []
 
 
@@ -76,10 +115,28 @@ def test_caps_the_step_count_and_says_so() -> None:
 
 
 def test_truncates_a_single_long_line() -> None:
-    """超长反馈（比如整段 show 输出粘在一行）要截断，否则报告被它撑爆。"""
+    """超长摘要行（比如整段 show 输出粘在一行）要截断，否则报告被它撑爆。"""
     steps = extract_steps("[state] " + "x" * 5000)
     assert len(steps) == 1
     assert len(steps[0]["text"]) <= 240
+
+
+def test_truncates_a_very_long_session() -> None:
+    """会话块太长时截断并说明去哪看全文，不能静默丢也不能撑爆报告。"""
+    body = "\n".join(f"line {i}" for i in range(200))
+    log = "===== CLI SESSION dut4 =====\n%s\n===== END CLI SESSION =====" % body
+    steps = extract_steps(log)
+    assert len(steps) == 1
+    assert steps[0]["kind"] == "session"
+    assert "已截断" in steps[0]["text"]
+    assert steps[0]["text"].count("\n") <= 61
+
+
+def test_unterminated_session_does_not_swallow_the_rest() -> None:
+    """END 缺失时只能取到日志结尾，且不能抛异常。"""
+    steps = extract_steps("===== CLI SESSION dut4 =====\nadmin@PICOS> show foo\nPhysical link is Up")
+    assert steps[0]["kind"] == "session"
+    assert "Physical link is Up" in steps[0]["text"]
 
 
 def test_ignores_untagged_case_word_inside_prose() -> None:
@@ -92,27 +149,46 @@ def test_ignores_untagged_case_word_inside_prose() -> None:
 # --------------------------------------------------------------------------
 
 
-def test_renders_tags_in_chinese() -> None:
-    out = _render_steps({"verdict": "pass", "suite": "verify.py", "steps": extract_steps(REAL_LOG)}, {})
-    assert "**修复验证**" in out
-    assert "[准备]" in out and "[触发]" in out and "[通过]" in out
-    assert "Physical interface: ae1, Enabled, error-discard False" in out
+def test_renders_session_as_a_fenced_block_with_device_name() -> None:
+    """会话要原样放，带设备名，读者能分清是哪台机器。"""
+    out = _render_steps(
+        {"verdict": "pass", "suite": "verify_bug18599.py", "steps": extract_steps(REAL_LOG)},
+        {},
+    )
+    assert "```text dut4" in out
+    assert "error-discard True(MLAG), Physical link is Down(MLAG)" in out
+    # 原文不能加列表前缀，否则贴回去没法核对
+    assert "- admin@PICOS>" not in out
+
+
+def test_renders_case_lines_as_bullets() -> None:
+    out = _render_steps({"verdict": "pass", "suite": "v.py", "steps": extract_steps(REAL_LOG)}, {})
+    assert "- `[通过]` CASE 3" in out
+
+
+def test_renders_tagged_lines_translated() -> None:
+    """老脚本没有会话块，只打 ``[prepare]`` 摘要时仍要翻译成中文。"""
+    out = _render_steps(
+        {"verdict": "pass", "steps": [{"kind": "prepare", "text": "connecting dut3"}]}, {}
+    )
+    assert "- `[准备]` connecting dut3" in out
 
 
 def test_renders_totals_when_present() -> None:
     out = _render_steps(
         {"verdict": "pass", "total": 5, "passed": 5, "failed": 0, "skipped": 0,
-         "steps": [{"kind": "state", "text": "x"}]},
+         "steps": [{"kind": "session", "device": "dut4", "text": "x"}]},
         {},
     )
     assert "合计 5 例" in out and "通过 5" in out
 
 
-def test_says_script_did_not_mark_steps_when_test_ran() -> None:
-    """跑了但没打标记 → 说清缺什么、怎么补，而不是留空。"""
+def test_says_script_did_not_print_sessions_when_test_ran() -> None:
+    """跑了但没打会话 → 说清缺什么、怎么补，而不是留空。"""
     out = _render_steps({"verdict": "pass", "suite": "old_script.py"}, {})
-    assert "没有输出过程标记" in out
-    assert "`[prepare]/[state]/[trigger]/[rollback]`" in out
+    assert "没有输出过程记录" in out
+    assert "`===== CLI SESSION <设备> =====`" in out
+    assert "`PASS CASE`/`FAIL CASE`" in out
 
 
 def test_says_no_test_output_when_nothing_ran() -> None:
@@ -128,8 +204,8 @@ def test_renders_both_suites() -> None:
     assert "**修复验证**" in out and "**回归验证**" in out
 
 
-def test_section_five_carries_the_steps() -> None:
-    """端到端：第五节里真的能看到自测过程（不是只在辅助函数里）。"""
+def test_section_five_carries_the_sessions() -> None:
+    """端到端：第五节里真的能看到设备会话（不是只在辅助函数里）。"""
     md = render_summary(
         {
             "inputs": {"bug_id": "18599", "title": "t"},
@@ -139,7 +215,8 @@ def test_section_five_carries_the_steps() -> None:
     head = md.index("## 五、验证与交付")
     section = md[head:]
     assert "### 自测过程" in section
-    assert "[触发]" in section
+    assert "```text dut4" in section
+    assert "Physical link is Down(MLAG)" in section
 
 
 def test_unknown_tag_is_shown_as_is_not_invented() -> None:

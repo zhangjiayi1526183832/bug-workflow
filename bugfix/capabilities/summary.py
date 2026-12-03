@@ -45,6 +45,7 @@ _STEP_KIND_ZH = {
     "pass": "通过",
     "fail": "失败",
     "skip": "跳过",
+    "session": "会话",
     "truncated": "截断",
 }
 
@@ -80,7 +81,7 @@ def _render_steps(verify: dict[str, Any], regression: dict[str, Any]) -> str:
         steps = node.get("steps")
         if not isinstance(steps, (list, tuple)) or not steps:
             continue
-        lines = [f"**{title}**（`{_suite_label(node.get('suite'))}`）", "", "```"]
+        lines = [f"**{title}**（`{_suite_label(node.get('suite'))}`）", ""]
         for step in steps:
             if not isinstance(step, dict):
                 continue
@@ -88,9 +89,17 @@ def _render_steps(verify: dict[str, Any], regression: dict[str, Any]) -> str:
             text = str(step.get("text") or "").strip()
             if not text:
                 continue
+            if kind == "session":
+                # 设备会话原样放：读者要能一眼看出敲了什么、交换机回了什么。
+                dev = str(step.get("device") or "").strip()
+                lines.append(f"```text{(' ' + dev) if dev else ''}")
+                lines.extend(text.split("\n"))
+                lines.append("```")
+                lines.append("")
+                continue
             label = _STEP_KIND_ZH.get(kind)
-            lines.append(f"[{label}] {text}" if label else text)
-        lines += ["```", ""]
+            lines.append(f"- `[{label}]` {text}" if label else f"- {text}")
+        lines.append("")
         if node.get("total") is not None:
             lines.append(
                 f"合计 {node.get('total')} 例：通过 {node.get('passed')}，"
@@ -110,9 +119,10 @@ def _render_steps(verify: dict[str, Any], regression: dict[str, Any]) -> str:
     ]
     if ran:
         return (
-            f"**缺失**：{'、'.join(ran)}已执行（判定见上），但用例脚本没有输出过程标记。"
-            "需要补充：让用例脚本按 `[prepare]/[state]/[trigger]/[rollback]` 前缀打印"
-            "关键步骤，或把 `PASS CASE`/`FAIL CASE` 行写进输出。"
+            f"**缺失**：{'、'.join(ran)}已执行（判定见上），但用例脚本没有输出过程记录。"
+            "需要补充：让用例脚本把真实的设备交互夹在"
+            "`===== CLI SESSION <设备> =====` 与 `===== END CLI SESSION =====` 之间打印，"
+            "报告会把这段原文贴进本节；`PASS CASE`/`FAIL CASE` 行也会一并收进来。"
         )
     return "**缺失**：本次没有可用的测试节点输出。需要补充：重跑 verify_fix / regression。"
 

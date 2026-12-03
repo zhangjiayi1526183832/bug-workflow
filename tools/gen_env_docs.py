@@ -114,7 +114,13 @@ STRONG_FIELDS: tuple[tuple[str, str], ...] = (
     ("device", "人填：从拓扑里挑一台"),
     ("build_command", "人填：该项目真实构建命令"),
     ("build_artifact_globs", "人填：与构建命令配套"),
-    ("verify_suite", "人填：针对该 bug 的验证命令"),
+    (
+        "verify_suite",
+        "人填：针对该 bug 的验证命令。脚本自己连设备；把真实的设备交互夹在"
+        " `===== CLI SESSION <设备> =====` 与 `===== END CLI SESSION =====` 之间打印，"
+        "报告第五节的「自测过程」会原样贴出这段（提示符 + 敲的命令 + 设备回显）；"
+        "`PASS CASE` / `FAIL CASE` 行会一并收进来，判定仍以退出码为准",
+    ),
     ("regression_suite", "人填：回归测试命令"),
 )
 

@@ -6259,6 +6259,54 @@ API 端到端 2 条）与 `tests/unit/test_skip_kind_ui.py`（5 条：文案映�
 另外"跳过"的格子仍占位显示，没有在流程条上直接标出"绕过"与"重跑过"的视觉差异
 （只换了文案与颜色）。
 
+## ISSUE-REPORT-STEPS-1：第五节「自测过程」印的是脚本自己的摘要，不是设备会话
+
+**现象。** bug 18599 的总结第五节长这样：
+
+```
+修复验证（verify_bug18599.py）
+[prepare] connecting dut3
+[state] dut4 ae1 -> Physical interface: ae1, Enabled, error-discard False, Physical link is Up
+[trigger] dut4 set interface aggregate-ethernet ae1 family ethernet-switching vlan members 201
+[rollback] dut4 delete interface aggregate-ethernet ae1 family ethernet-switching vlan members 201
+```
+
+读者看到的全是脚本**自己写的摘要行**，交换机实际回了什么——提示符、敲下去的命令、
+`show interface aggregate-ethernet ae1` 的整段输出——一句都没有。用户要的恰恰是后者：
+「我说的自测过程是在交换机上面输入输出的那些，而不是你自己写的相关验证的 python
+脚本」（m01653）。
+
+**根因。** 早期实现把「自测过程」定义成脚本按 `[prepare]/[state]/[trigger]/[rollback]`
+前缀打的标签行（`test.py:extract_steps` 只认这几种正则），而 `lab.py` 的
+`Dev.show()/config()` 只把原始回显写进 `self.log`，**从不 print**。两边一配合，
+平台上能看到的就只有摘要。
+
+**修法。**
+
+- 用例脚本侧（`_bug18599/verify_bug18599.py`、`regress_bug18599.py` +
+  `_bug21746/lab.py`）：`open_dev(name, echo=True)` 打开回显，`run()/show()/config()`
+  在每次交互后把 `normalize()` 过的原文按
+  `===== CLI SESSION <设备> =====` / `===== END CLI SESSION =====` 打到 stdout；
+  `config(..., echo="brief")` 只丢 `The same value is set to node` 这类纯回执，
+  铺配置时不会把报告刷满。脚本自己不再打 `[state]` 摘要。
+- 平台侧：`extract_steps` 认这两个分隔符，产出
+  `{"kind": "session", "device": <dev>, "text": <原文>}`；`_render_steps` 把会话渲染成
+  带设备名的 ```` ```text <dev> ```` 代码块，`[tag]` 行与 `PASS CASE` 行仍按列表项输出。
+  单段会话超过 60 行时截断并写明「已截断，完整内容见 test.log」，不静默丢。
+
+**用例。** `tests/unit/test_summary_steps.py` 重写为 23 条，围绕会话块：
+识别/设备名/正文保留 `Commit OK.`/超长截断/未闭合不吞后文/渲染成代码块（原文不能加
+列表前缀）/第五节端到端能查到 `Physical link is Down(MLAG)`/缺少会话时的提示文案。
+
+**变异验证。** ① `extract_steps` 不认会话块 → 6 条红；② `_render_steps` 把会话当普通
+步骤 → 2 条红；③ 会话体过滤掉 `Commit OK.` → 1 条红；④ 超长会话静默截断 → 1 条红；
+⑤ END 之后多吞一行 → 1 条红；⑥ session 步骤丢掉 `device` → 3 条红。
+全部恢复后 23 passed。
+
+**仍未覆盖。** 会话原文按行截断在 60 行，`show running-config` 这类整段输出仍要靠
+产物里的 `test.log`；另外 `_render_steps` 只对 verify/regression 两个节点生效，
+`reproduce` 节点的设备交互目前不进第五节。
+
 ## 仍未处理（记录在案，未纳入本轮）
 
 无。本轮清单已全部收口。
