@@ -5801,6 +5801,119 @@ Rtrmgr is not ready
 的手感没做真机验证，只验了 `mousedown` + `mousemove`；③`.compact` 的 720px 阈值是
 按截图目测定的，没有对照真实产物名长度做回归。
 
+## ISSUE-BUILD-NODE-BUDGET-1：workflow 里写 `timeout_sec` 对 build/deploy/verify 不生效
+
+**现象。** `definitions/bug_fix.yaml` 把 build 写成 `timeout_sec: 3600`，改成 7200 再跑，
+实际仍然在 3600 秒被判超时；`BUGFIX_NODE_TIMEOUT_SEC` 也是这样被绕过的。
+
+**根因。** 引擎按节点预算建好 runner 并注入：
+
+```python
+# bugfix/engine/engine.py
+default_timeout = int(node.timeout_sec or self._defaults["node_timeout_sec"])
+params.setdefault("__runner__", ShellRunner(target, default_timeout=default_timeout))
+```
+
+但能力层自己的 `_resolve_timeout(params)` 只认 `params.timeout_sec` 和无参的 env 常量
+（`build.py` / `deploy.py` 读 `BUGFIX_BUILD_TIMEOUT_SEC` / `BUGFIX_DEPLOY_TIMEOUT_SEC`，
+`test.py` 直接吃 1800）。没人去读 runner 上那个已经设好的值，于是节点的
+`timeout_sec` 只影响引擎创建的 runner 对象，从不影响 `runner.run(timeout=...)` 的实参。
+三处 `_resolve_timeout` 的形参签名里还有个 `default`，调用方无一处传，等于死参数。
+
+**修法。** `bugfix/capabilities/_exec.py` 增 `node_timeout_sec(params, default)`：优先取
+`params["__runner__"].default_timeout`（`isinstance(int)`、非 bool、>0 才算数），
+否则回落调用方给的默认值。`build.py` / `test.py` / `deploy.py` 的 `_resolve_timeout`
+把各自的 env 常量作为 `default` 传进去，显式 `params.timeout_sec` 仍然最优先。
+
+**用例（11 例，新增文件）。** `tests/unit/test_node_budget_idempotent.py`：
+`test_build_uses_node_budget_when_timeout_not_given` 断言
+`[t for cmd, t in runner.calls if cmd == "make"] == [7200]`；另有
+`test_node_timeout_sec_reads_injected_runner`、`test_node_timeout_sec_falls_back_without_runner_budget`
+（无 `__runner__`、假 runner 无该属性、值为 0）与
+`test_explicit_timeout_still_wins_over_node_budget`。
+
+**变异验证。** 把 `build.py` 的 default 分支改回只读 `env_int(...)` →
+`test_build_uses_node_budget_when_timeout_not_given` 红
+（`assert [3600] == [7200]`）；恢复后 11 passed。
+
+**仍未覆盖。** ① `verify_fix` / `regression` 的 `__verify_runner__` 走的是同一条路，
+但本轮只给 build 加了"节点预算优先"的用例，`test.py` 的改动靠既有 71 例回归兜着；
+② `deploy` 的 `timeout_sec` 与 `reconnect_wait_sec × reconnect_attempts` 仍有口径不一致
+（见上文 4173 行那条待定项），本轮没动。
+
+## ISSUE-BUILD-TIMEOUT-RETRY-1：编译超时后自动重试，在脏现场再起一份编译
+
+**现象。** 真跑 build（bug 18531，`run_503825e44d49464d`）：attempt 0 跑满 3600 秒被判
+`BUILD_TIMEOUT`（exit=124），引擎按 `retryable` 立刻起 attempt 1，393 秒后
+`BUILD_FAILED`：`configure: error: could not determine arm-linux-gnueabi-ar interface`
+→ `configure: error: ./configure failed for pica` → `ERROR: Failed in building XORPLUS`。
+同一时刻人工去远端看，容器里的 `bash ./build.sh s5860` 还在跑（etimes 4015s+），
+`build/` 目录还在从 5.3G 往上涨。
+
+**根因。** 两层叠加：
+
+1. `bugfix/capabilities/build.py` 的 `retryable=(code not in ("BUILD_STALE_CACHE", "BUILD_DANGLING_MACROS"))`
+   把 `BUILD_TIMEOUT` 归进了"可重试"，注释写的是"编译失败可重试（环境抖动居多）"；
+2. `ShellRunner.run()` 的超时只终止发起命令的那一端（ssh / `docker exec` 的本地进程），
+   远端容器里的编译进程变成孤儿继续写同一棵 `build/` 树。于是重试的两份 `configure`
+   在同一 `pica/` 目录里并发，互相看到半成品。
+
+**修法。** `build.py` 提常量 `_NON_RETRYABLE_BUILD = ("BUILD_TIMEOUT", "BUILD_STALE_CACHE", "BUILD_DANGLING_MACROS")`，
+返回时 `retryable=(code not in _NON_RETRYABLE_BUILD)`；超时分支单独给 hint：
+超时只终止了本地执行通道，远端可能仍有编译在写同一份 `build/`，先确认并清理残留
+编译进程（如 `docker exec ... ps -ef | grep build.sh`）再人工 retry。
+
+**用例（同上文件）。** `test_build_timeout_is_not_retryable` 断言
+`code == "BUILD_TIMEOUT"`、`retryable is False` 且消息含"残留"；
+`test_build_plain_failure_stays_retryable` 守住反面：普通编译失败（`exit_code=2`、
+`stderr="error: expected ';'"`）仍必须是 `BUILD_FAILED` + `retryable is True`。
+
+**变异验证。** 把 `BUILD_TIMEOUT` 从 `_NON_RETRYABLE_BUILD` 里删掉 →
+`test_build_timeout_is_not_retryable` 红（`assert True is False`）；恢复后 11 passed。
+
+**仍未覆盖。** ① 只把"自动重试"关掉了，**没有**自动清理远端孤儿进程，
+超时后仍然要人工确认；② 与本文件 `ISSUE-BUILD-LONG-TASK-1`（三层时间预算互不相容）
+是互补关系而非替代：那条讲"预算总量不够"，这条讲"超时后别在脏现场再来一遍"。
+
+## ISSUE-SUBMIT-IDEMPOTENT-1：提交响应丢失后重发，只能收到 STALE_CLAIM
+
+**现象。** MCP 侧 `bugfix_submit_agent_result` 超时（客户端先断），但服务端其实已经接受；
+调用方按"没收到就是没成功"重发同一份结果，收到
+`STALE_CLAIM: 节点状态为 SUCCEEDED，不再是待回传状态`。整条链路上没有任何信号能把
+"我提交了两次"和"别人抢先提交了"区分开。
+
+**根因。** `bugfix/db/store.py` 的 `verify_claim()` 只认 `status == WAITING_AGENT` +
+`claim_token` 相等 + 租约未过期，而"接受成功"这条路径上 `finish_node()` 的 UPDATE 固定带
+`lease_owner = NULL, lease_expires_at = NULL, claim_token = NULL` —— 成功的那一刻凭据就被
+销毁了。于是重发时三条校验全不成立，且`output_json` 里那份已经落盘的结果根本没被看过。
+
+**修法。** 不改表结构，改用"结果内容"判重放：`store.py` 增
+`find_replayed_submission(task_id, result) -> sqlite3.Row | None`，只在
+"节点已 `SUCCEEDED` 且 `output_json` 内层 `{"result": ...}` 与本次 result 相等"时返回该行；
+`engine.submit_agent_result()` 开头命中就直接返回当前 run 的 `RunOutcome`
+（`reason="该结果此前已被接受（重放提交），未重复推进"`），不重复 `finish_node`、
+不重复 `advance`；`runtime.submit_agent_result()` 的预校验同样先看重放再 `verify_claim`。
+结果不同、状态是 FAILED、`output_json` 解不开，一律退回原语义继续 `STALE_CLAIM`。
+
+**用例（同上文件）。** `test_replayed_submission_is_accepted_without_re_advancing`
+（断言 `"已被接受" in reason`，且 `node_run` 记录数不变）、
+`test_different_result_after_success_is_still_stale`、
+`test_replay_detection_requires_sumsuccess_status`、
+`test_replay_detection_survives_non_json_output`、
+`test_replay_payload_is_the_stored_result_itself`。既有三处必须保持的语义（
+`tests/unit/test_foundation.py::test_agent_claim_and_stale_submit` 的"换内容即迟到"、
+`tests/unit/test_mcp.py::test_stale_claim_after_lease_expiry` 的"旧 token 必拒"、
+`tests/unit/test_run_lease.py::test_submit_agent_result_is_not_silently_dropped`）
+全部未改且通过。
+
+**变异验证。** 把 `engine.py` 里的 `find_replayed_submission(...)` 换成 `replayed = None` →
+`test_replayed_submission_is_accepted_without_re_advancing` 红
+（`StoreError: STALE_CLAIM: 节点状态为 SUCCEEDED`）；恢复后 11 passed。
+
+**仍未覆盖。** ① 判据是"结果逐字节相同"，调用方若在重发前重排了 JSON 键顺序
+仍会被判迟到（实际无影响，只是不够宽松）；② 幂等只在 `SUCCEEDED` 上生效，
+`FAILED` / `SKIPPED` 的重发仍报 `STALE_CLAIM`，人工重试要靠 `submit_human_action(retry_node)`。
+
 ## 仍未处理（记录在案，未纳入本轮）
 
 无。本轮清单已全部收口。
