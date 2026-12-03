@@ -634,7 +634,9 @@ class Runtime:
     def submit_agent_result(
         self, task_id: str, claim_token: str, result: dict[str, Any]
     ) -> RunOutcome:
-        row = self.store.verify_claim(task_id, claim_token)
+        row = self.store.find_replayed_submission(task_id, result)
+        if row is None:
+            row = self.store.verify_claim(task_id, claim_token)
         run_id = row["run_id"]
         with self._lock(run_id):
             run = self._require(run_id)

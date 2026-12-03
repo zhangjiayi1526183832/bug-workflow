@@ -824,6 +824,18 @@ class Engine:
         self, task_id: str, claim_token: str, result: dict[str, Any]
     ) -> RunOutcome:
         """Harness 回传结果。校验 token + 租约 + schema 后才接受。"""
+        replayed = self.store.find_replayed_submission(task_id, result)
+        if replayed is not None:
+            # 同一次提交的重放：结果与已落盘的一致，状态不会再变。
+            # 直接回报当前 run 状态，避免调用方把「响应丢失」当成提交失败。
+            run = self._require_run(replayed["run_id"])
+            return RunOutcome(
+                run["id"],
+                run["status"],
+                run.get("current_node"),
+                "该结果此前已被接受（重放提交），未重复推进",
+            )
+
         row = self.store.verify_claim(task_id, claim_token)
         run_id = row["run_id"]
         node = self.wf.node(row["node_key"])

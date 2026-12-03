@@ -29,7 +29,7 @@ from ..contracts import (
 from ..envfile import env_int
 from ..remotepaths import prepare as prepare_remote_dir
 from ..remotepaths import remote_dir as remote_dir_of
-from ._exec import ExecResult, ShellRunner
+from ._exec import ExecResult, ShellRunner, node_timeout_sec
 from .registry import BaseCapability, register
 
 __all__ = ["DeployRunCapability"]
@@ -385,7 +385,9 @@ def _resolve_verify_runner(
 
 def _resolve_timeout(params: dict[str, Any], default: int | None = None) -> int:
     if default is None:
-        default = env_int("BUGFIX_DEPLOY_TIMEOUT_SEC", DEFAULT_TIMEOUT_SEC)
+        default = node_timeout_sec(
+            params, env_int("BUGFIX_DEPLOY_TIMEOUT_SEC", DEFAULT_TIMEOUT_SEC)
+        )
     raw = params.get("timeout_sec")
     if raw in (None, ""):
         return default

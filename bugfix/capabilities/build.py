@@ -31,7 +31,7 @@ from ..contracts import (
     EvidenceType,
 )
 from ..envfile import env_int
-from ._exec import ExecResult, ShellRunner
+from ._exec import ExecResult, ShellRunner, node_timeout_sec
 from .registry import BaseCapability, register
 
 __all__ = ["BuildRunCapability"]
@@ -41,6 +41,9 @@ __all__ = ["BuildRunCapability"]
 _EXIT_WORKDIR_MISSING = 97
 
 DEFAULT_TIMEOUT_SEC = 3600
+
+#: 这几种失败重试同一条件仍会失败，或会在脏现场并发再跑一次，只能人工处理。
+_NON_RETRYABLE_BUILD = ("BUILD_TIMEOUT", "BUILD_STALE_CACHE", "BUILD_DANGLING_MACROS")
 
 # 产物收集脚本的输出行标记。脚本用 printf 在每行前打这个前缀，
 # 解析器只认带前缀的行——SSH 走 bash -lc（login shell），远端 /etc/profile
@@ -374,7 +377,9 @@ def _resolve_timeout(params: dict[str, Any], default: int | None = None) -> int:
     """
     if default is None:
         # 真编译首次可能 3-4 小时，默认值来自 BUGFIX_BUILD_TIMEOUT_SEC
-        default = env_int("BUGFIX_BUILD_TIMEOUT_SEC", DEFAULT_TIMEOUT_SEC)
+        default = node_timeout_sec(
+            params, env_int("BUGFIX_BUILD_TIMEOUT_SEC", DEFAULT_TIMEOUT_SEC)
+        )
     raw = params.get("timeout_sec")
     if raw in (None, ""):
         return default
@@ -584,7 +589,15 @@ class BuildRunCapability(BaseCapability):
             code = "BUILD_TIMEOUT" if status == "timeout" else "BUILD_FAILED"
             tail = results[-1].tail(3000) if results else "<无输出>"
             hint = ""
-            if status != "timeout" and _looks_like_stale_cache(tail):
+            if status == "timeout":
+                # 本地超时只杀了发起命令的那一端，编译器常常还在远端写同一棵
+                # build/ 树；此时自动重试等于两份编译并发（ISSUE-BUILD-TIMEOUT-RETRY-1）。
+                hint = (
+                    "；超时只终止了本地执行通道，远端可能仍有编译在写同一份 build/。"
+                    "先确认并清理残留编译进程（如 docker exec … ps -ef | grep build.sh），"
+                    "再人工 retry"
+                )
+            elif _looks_like_stale_cache(tail):
                 # 这一条几乎总是「换了平台但 build/ 里还是上一个平台的产物」。
                 # 不自动重试（重试同一条件还会失败），要人确认后带
                 # platform_cache=always 重跑。
@@ -594,7 +607,7 @@ class BuildRunCapability(BaseCapability):
                     "另一个平台的构建缓存。确认后带 platform_cache=always 重跑，"
                     "或手工清掉 build/sdk、build/arm、build/linux"
                 )
-            elif status != "timeout" and _looks_like_dangling_macro(tail):
+            elif _looks_like_dangling_macro(tail):
                 # 清 ``build/`` 救不了：问题在**源码树**里（ISSUE-WORKTREE-SYMLINK-1）。
                 # 本方法在编译前已经清过一轮，还报这个说明链接是在编译过程中
                 # 由 autoreconf/libtoolize 新造出来的，或路径不在扫描范围内。
@@ -611,7 +624,7 @@ class BuildRunCapability(BaseCapability):
                 code,
                 f"构建{'超时' if status == 'timeout' else '失败'}"
                 f"（exit={build_exit}）：{tail}{hint}",
-                retryable=(code not in ("BUILD_STALE_CACHE", "BUILD_DANGLING_MACROS")),
+                retryable=(code not in _NON_RETRYABLE_BUILD),
                 **outputs,
             )
 

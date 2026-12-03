@@ -30,7 +30,7 @@ from ..contracts import (
     EvidenceType,
     Verdict,
 )
-from ._exec import ExecResult, ShellRunner
+from ._exec import ExecResult, ShellRunner, node_timeout_sec
 from .registry import BaseCapability, register
 
 __all__ = ["TestRunCapability"]
@@ -115,6 +115,7 @@ def _resolve_runner(
 
 
 def _resolve_timeout(params: dict[str, Any], default: int = DEFAULT_TIMEOUT_SEC) -> int:
+    default = node_timeout_sec(params, default)
     raw = params.get("timeout_sec")
     if raw in (None, ""):
         return default

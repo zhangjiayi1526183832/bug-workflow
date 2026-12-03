@@ -732,6 +732,35 @@ class Store:
             )
         return {"lease_expires_at": expires}
 
+    def find_replayed_submission(
+        self, task_id: str, result: dict[str, Any]
+    ) -> sqlite3.Row | None:
+        """识别「同一次提交的重放」，返回当初被接受的那一行。
+
+        背景（ISSUE-SUBMIT-IDEMPOTENT-1）：提交成功会走 ``finish_node``，把
+        ``claim_token`` 和租约一起清空；此时若 MCP 侧超时后重发同一份结果，
+        ``verify_claim`` 只能看到「状态已是 SUCCEEDED」进而判 STALE_CLAIM，
+        调用方无从区分「服务端没收到」和「收到了但我没拿到响应」。
+
+        判据只认「节点已成功且落盘结果与本次逐字节相同」：结果相同意味着
+        重放不会改变任何状态，可以安全地幂等返回。结果不同仍是迟到提交，
+        继续由 ``verify_claim`` 拒绝。
+        """
+        with self.read() as cur:
+            cur.execute("SELECT * FROM node_run WHERE id = ?", (task_id,))
+            row = cur.fetchone()
+        if not row:
+            return None
+        if row["status"] != NodeStatus.SUCCEEDED.value:
+            return None
+        try:
+            stored = json.loads(row["output_json"]) if row["output_json"] else None
+        except ValueError:
+            return None
+        if isinstance(stored, dict) and stored.get("result") == result:
+            return row
+        return None
+
     def verify_claim(self, task_id: str, claim_token: str) -> sqlite3.Row:
         """校验提交凭据。迟到提交必须拒绝（设计文档 §5.3）。"""
         with self.read() as cur:

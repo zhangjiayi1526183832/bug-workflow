@@ -30,6 +30,7 @@ __all__ = [
     "ExecResult",
     "ShellRunner",
     "artifact_rel_path",
+    "node_timeout_sec",
     "save_text_artifact",
     "sha256_file",
 ]
@@ -193,6 +194,20 @@ def _truncate(s: str) -> tuple[str, bool]:
         + s[-_TAIL_KEEP:],
         True,
     )
+
+
+def node_timeout_sec(params: dict[str, Any], default: int) -> int:
+    """取节点级时间预算。
+
+    引擎按 ``node.timeout_sec`` 建 runner（``ShellRunner.default_timeout``），
+    能力层若只看自己的 env 常量，workflow 里写的 ``timeout_sec`` 就完全无效
+    （ISSUE-BUILD-NODE-BUDGET-1）。显式 ``params.timeout_sec`` 仍由调用方优先处理。
+    """
+    runner = params.get("__runner__")
+    value = getattr(runner, "default_timeout", None)
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return default
 
 
 #: ``TargetDef.extra["login_shell"]`` 的三种取值。见 ISSUE-EXEC-LOGIN-1。
