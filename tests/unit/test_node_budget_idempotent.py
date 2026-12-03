@@ -256,7 +256,7 @@ def test_different_result_after_success_is_still_stale(engine_env) -> None:
         eng.submit_agent_result(task.task_id, task.claim_token, {"summary": "changed"})
 
 
-def test_replay_detection_requires_sumsuccess_status(engine_env) -> None:
+def test_replay_detection_requires_success_status(engine_env) -> None:
     """只有 SUCCEEDED 才算「已接受」；FAILED 节点不能被重放放行。"""
     store, eng, run_id = engine_env
     task = _claim(store, run_id)

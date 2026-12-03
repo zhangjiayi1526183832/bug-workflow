@@ -5898,7 +5898,7 @@ params.setdefault("__runner__", ShellRunner(target, default_timeout=default_time
 **用例（同上文件）。** `test_replayed_submission_is_accepted_without_re_advancing`
 （断言 `"已被接受" in reason`，且 `node_run` 记录数不变）、
 `test_different_result_after_success_is_still_stale`、
-`test_replay_detection_requires_sumsuccess_status`、
+`test_replay_detection_requires_success_status`、
 `test_replay_detection_survives_non_json_output`、
 `test_replay_payload_is_the_stored_result_itself`。既有三处必须保持的语义（
 `tests/unit/test_foundation.py::test_agent_claim_and_stale_submit` 的"换内容即迟到"、
