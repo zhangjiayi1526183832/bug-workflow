@@ -412,6 +412,12 @@ nodes:
         verify: "{{ nodes.verify_fix.output }}"
         regression: "{{ nodes.regression.output }}"
         repro: "{{ nodes.reproduce.output }}"
+        # 模板第 9 节只列「字段缺失」，不列「结论上的不确定」（例如实验室拓扑
+        # 复现不出该缺陷时，verify 的 pass 只证明没引入回退）。这类话必须由
+        # 建 run 的人写进 inputs.unverified，否则报告会印「未验证项：无」，
+        # 等于把「验不了」说成「都验过了」。report.py 的 _collect_missing 会把
+        # 这里给的值与缺失项合并后一起渲染。
+        unverified: "{{ inputs.unverified }}"
 
   # 13. 交付：保留修改，不 commit / 不 push / 不 merge（V1 §4、§14）
   #     这是 noop 节点，它的存在让 _finalize 时 current_node 落在明确的交付点上。

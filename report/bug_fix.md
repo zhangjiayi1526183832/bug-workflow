@@ -194,7 +194,11 @@ Git 实算结果：相对 `{{ diff.since }}` **无改动**。若 Agent 声称改
 {% if verify %}
 - **判定**：{{ verify.verdict or '缺失' }}
 {% if verify.summary %}- **说明**：{{ verify.summary }}{% endif %}
-{% if verify.cases_total is defined %}- **用例**：{{ verify.cases_passed or 0 }} / {{ verify.cases_total }}{% endif %}
+{% if verify.reason %}- **说明**：{{ verify.reason }}{% endif %}
+{% if verify.total is defined %}- **用例**：{{ verify.passed or 0 }} / {{ verify.total }}{% endif %}
+{% if verify.failed_cases %}
+- **失败用例**：{% for c in verify.failed_cases %}{{ c }}{% if not loop.last %}；{% endif %}{% endfor %}
+{% endif %}
 {% else %}
 **缺失**：未取得验证结果。按 V1 §9，验证未通过或无法判定时本缺陷**不得**进入待审查状态。
 {% endif %}
@@ -204,7 +208,8 @@ Git 实算结果：相对 `{{ diff.since }}` **无改动**。若 Agent 声称改
 {% if regression %}
 - **判定**：{{ regression.verdict or '缺失' }}
 {% if regression.summary %}- **说明**：{{ regression.summary }}{% endif %}
-{% if regression.cases_total is defined %}- **用例**：{{ regression.cases_passed or 0 }} / {{ regression.cases_total }}{% endif %}
+{% if regression.reason %}- **说明**：{{ regression.reason }}{% endif %}
+{% if regression.total is defined %}- **用例**：{{ regression.passed or 0 }} / {{ regression.total }}{% endif %}
 {% if regression.skipped_cases %}
 - **跳过用例**：{% for s in regression.skipped_cases %}{{ s.reason or s.name }}；{% endfor %}
 {% endif %}

@@ -221,6 +221,7 @@ BUGFIX_DEVICE_CREDENTIALS=dut1=pw-a,dut2=pw-a,dut3=pw-b,dut4=pw-b
 | `platform` | build.sh 的平台名（s3410/s5810/s5860/x86h/...）。填了它（或 model）且没填 build_command 时，build_params 节点会查 picos-build-params skill 的表把 build_command 补出来。可查不可猜：平台名写错不会在 create_run 被拒，要等编译几小时或刷错机器才发现。合法值见 skill 的 16 个参数全集。 |
 | `model` | 设备市场型号（如 S5860-48XMG-U），可替代 platform：查表脚本会自己映射到 build.sh 平台名。与 platform 同时给时 platform 优先。查不到会判 PLATFORM_NOT_FOUND 并给出候选与建议，不会瞎猜一个。 |
 | `extra` | 调用方附加的自由字段，原样透传给能力层 |
+| `unverified` | 结论层面的未验证项，逐条写进报告第 9 节。有别于字段缺失：这里写的是「验证到了什么程度、哪些结论仍不成立」，例如实验室拓扑复现不出该缺陷、根因仅静态收敛未上机取证。不填则报告第 9 节只列字段缺失项。 |
 | `device_host` | 设备管理 IP 或主机名（ssh/tftp 目标）。仅在没有 topology 可查时手填；提供了 topology + device 时以资产库解析结果为准。 |
 | `platform_cache` | 编译缓存策略，控制 build/ 里跨平台共用的子目录（sdk/arm/linux/…）何时清理。auto（默认）= 构建命令或产物 glob 变化时清理——同一个 worktree 换平台编译会踩到上一个平台留下的 .d 依赖（里面写着 sysroot 绝对路径），不清就会在编了几十分钟后报找不到头文件；always = 无条件清理，人确认缓存脏了时用；never = 从不清，共享缓存且确认同平台复用时用。不填等同 auto。 |
 

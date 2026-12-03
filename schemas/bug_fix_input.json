@@ -143,6 +143,13 @@
       "type": "object",
       "description": "调用方附加的自由字段，原样透传给能力层"
     },
+    "unverified": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "结论层面的未验证项，逐条写进报告第 9 节。有别于字段缺失：这里写的是「验证到了什么程度、哪些结论仍不成立」，例如实验室拓扑复现不出该缺陷、根因仅静态收敛未上机取证。不填则报告第 9 节只列字段缺失项。"
+    },
     "device_host": {
       "type": "string",
       "description": "设备管理 IP 或主机名（ssh/tftp 目标）。仅在没有 topology 可查时手填；提供了 topology + device 时以资产库解析结果为准。"

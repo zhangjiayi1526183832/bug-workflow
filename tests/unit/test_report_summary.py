@@ -91,6 +91,41 @@ def test_missing_files_changed_does_not_render_an_empty_section() -> None:
     assert "重跑 apply_fix" in text
 
 
+def test_per_file_line_counts_prefer_the_git_diff_over_the_agent_claim() -> None:
+    """一份报告里不能出现两个加删数。
+
+    `apply_fix` 的 `files_changed` 是 Agent 自述，之后人工按「注释从简」精简过
+    注释，行数就会和 `collect_diff` 的 git 实算对不上（ISSUE-DIFF-SIDE-EFFECTS-1）。
+    单文件场景下一律用 git 实算，保证 §四 的文件清单与 §五 的 diff 统计一致。
+    """
+    b = {
+        **FULL,
+        "applied": {"files_changed": [
+            {"path": "pica/sif/mlag/mlag_mgr.cc", "summary": "改 flag", "lines_added": 9, "lines_removed": 1}
+        ]},
+        "diff": {"stat": "pica/sif/mlag/mlag_mgr.cc | 3 ++-", "patch_sha256": "abc123",
+                 "files_changed": 1, "insertions": 2, "deletions": 1},
+    }
+    text = render_summary(b)
+    assert "+2/-1" in text, "文件清单没有采用 git 实算的行数"
+    assert "+9/-1" not in text, "Agent 自述的旧行数仍在，报告自相矛盾"
+
+
+def test_multi_file_diff_keeps_the_per_file_breakdown() -> None:
+    """多文件时 git 只给总数，逐文件行数仍用 Agent 自述，不能丢。"""
+    b = {
+        **FULL,
+        "applied": {"files_changed": [
+            {"path": "a.cc", "summary": "改 A", "lines_added": 3, "lines_removed": 0},
+            {"path": "b.cc", "summary": "改 B", "lines_added": 1, "lines_removed": 2},
+        ]},
+        "diff": {"stat": "2 files changed", "patch_sha256": "abc123",
+                 "files_changed": 2, "insertions": 4, "deletions": 2},
+    }
+    text = render_summary(b)
+    assert "+3/-0" in text and "+1/-2" in text
+
+
 def test_worktree_path_lands_in_the_report() -> None:
     text = render_summary(FULL)
     assert "/srv/w/tree" in text

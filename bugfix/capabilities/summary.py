@@ -143,9 +143,16 @@ def render_summary(b: dict[str, Any]) -> str:
 
     files = applied.get("files_changed") or []
     if isinstance(files, list) and files and isinstance(files[0], dict):
+        # 行数优先用 collect_diff 的 git 实算：apply_fix 的 files_changed 是 Agent
+        # 自述，事后被人工微调（如按注释从简原则精简注释）就会和 §五 的 diff 统计
+        # 打架，一份报告里出现两个加删数。ISSUE-DIFF-SIDE-EFFECTS-1。
+        real_lines = None
+        if diff.get("files_changed") == 1 and len(files) == 1:
+            real_lines = (diff.get("insertions"), diff.get("deletions"))
         files_txt = "\n".join(
             f"- `{f.get('path', '?')}`（{f.get('summary', '')}；"
-            f"+{f.get('lines_added', 0)}/-{f.get('lines_removed', 0)}）"
+            f"+{real_lines[0] if real_lines else f.get('lines_added', 0)}"
+            f"/-{real_lines[1] if real_lines else f.get('lines_removed', 0)}）"
             for f in files
         )
     else:

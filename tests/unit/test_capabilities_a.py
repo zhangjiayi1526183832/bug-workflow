@@ -1077,6 +1077,74 @@ def test_report_section6_without_diff_binding_keeps_old_behavior(tmp_path: Path)
 # --------------------------------------------------------------------------
 
 
+# --------------------------------------------------------------------------
+# report.generate §7/§9：用例数与未验证项
+# --------------------------------------------------------------------------
+
+
+def test_report_section7_renders_case_counts_from_real_node_output(
+    tmp_path: Path,
+) -> None:
+    """`test.run` 输出的键是 `total`/`passed`，模板曾读 `cases_total`/`cases_passed`。
+
+    结果就是报告永远只印「判定：pass」，看不出跑了几条用例——真实跑过和没跑过
+    在报告里长得一样，这比缺字段更危险。
+    """
+    ctx = _ctx(tmp_path)
+    bindings = _report_bindings(None)
+    bindings["verify"] = {
+        "verdict": "pass", "reason": "命令退出码 0，解析出 4 条通过", "total": 4,
+        "passed": 4, "failed": 0, "skipped": 0,
+    }
+    bindings["regression"] = {
+        "verdict": "pass", "reason": "命令退出码 0，解析出 8 条通过", "total": 8,
+        "passed": 8, "failed": 0, "skipped": 0,
+    }
+
+    result = report_cap.ReportGenerateCapability().run(
+        ctx, {"template": str(_REPORT_TEMPLATE), "bindings": bindings}
+    )
+
+    assert result.ok, result.summary
+    md = _artifact_path(ctx, result.outputs["markdown_artifact_id"]).read_text(
+        encoding="utf-8"
+    )
+    assert "4 / 4" in md, "修复验证的用例数没渲染出来"
+    assert "8 / 8" in md, "回归的用例数没渲染出来"
+    # reason 是能力节点对判定的解释，不该被丢掉
+    assert "解析出 4 条通过" in md
+
+
+def test_report_section9_lists_caller_supplied_unverified_items(
+    tmp_path: Path,
+) -> None:
+    """结论层面的不确定必须能进报告。
+
+    第 9 节原本只列「字段缺失」；实验室拓扑复现不出缺陷、根因仅静态收敛这类
+    情况不属于字段缺失，模板会印「无」，等于把「验不了」说成「都验过了」。
+    """
+    ctx = _ctx(tmp_path)
+    bindings = _report_bindings(None)
+    bindings["unverified"] = [
+        "本实验室拓扑复现不出该现象，verify 的 pass 只证明没引入回退",
+        "根因来自静态收敛，未在设备上反查硬件表项",
+    ]
+
+    result = report_cap.ReportGenerateCapability().run(
+        ctx, {"template": str(_REPORT_TEMPLATE), "bindings": bindings}
+    )
+
+    assert result.ok, result.summary
+    md = _artifact_path(ctx, result.outputs["markdown_artifact_id"]).read_text(
+        encoding="utf-8"
+    )
+    assert "只证明没引入回退" in md
+    assert "未在设备上反查硬件表项" in md
+    # 有内容时不能再印「无。」
+    section9 = md.split("## 9. 未验证项", 1)[1]
+    assert section9.strip().splitlines()[0] != "无。"
+
+
 def test_intake_normalize_fills_defaults(tmp_path: Path) -> None:
     ctx = _ctx(tmp_path)
     result = intake_cap.IntakeNormalizeCapability().run(
