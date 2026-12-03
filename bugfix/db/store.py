@@ -555,13 +555,22 @@ class Store:
                     iteration=row["iteration"],
                 )
 
-    def mark_node_skipped(self, node_run_id: str, reason: str) -> None:
-        """跳过必须记录原因，不得静默跳过（设计文档 §4 节点 10）。"""
+    def mark_node_skipped(
+        self, node_run_id: str, reason: str, *, source: str = ""
+    ) -> None:
+        """跳过必须记录原因，不得静默跳过（设计文档 §4 节点 10）。
+
+        ``source`` 用来区分「谁让它跳过的」：引擎按 ``when`` 条件自动跳过时传
+        ``"when"``，人工动作走的是 ``reset_failed_node_run``（那边记
+        ``superseded_kind``）。界面需要把这两种混在同一个 SKIPPED 状态里、
+        但含义完全不同的情况分开讲，否则用户看到「跳过」不知道该不该补跑。
+        """
         if not reason or not reason.strip():
             raise StoreError("跳过节点必须给出 reason")
-        self.finish_node(
-            node_run_id, NodeStatus.SKIPPED, error={"code": "SKIPPED", "message": reason}
-        )
+        err: dict[str, Any] = {"code": "SKIPPED", "message": reason}
+        if source:
+            err["source"] = source
+        self.finish_node(node_run_id, NodeStatus.SKIPPED, error=err)
 
     # ------------------------------------------------------------ Agent 租约
 
@@ -1036,7 +1045,7 @@ class Store:
     # ------------------------------------------------------------ 人工重试
 
     def reset_failed_node_run(
-        self, run_id: str, *, reason: str = "人工重试"
+        self, run_id: str, *, reason: str = "人工重试", kind: str = "retry"
     ) -> dict[str, Any] | None:
         """把 run 里最近一个 FAILED 节点标记为 SKIPPED，并回退执行指针。
 
@@ -1061,6 +1070,12 @@ class Store:
             err = json.loads(row["error_json"] or "{}")
             err["superseded_by_human"] = True
             err["superseded_reason"] = reason
+            # 人工 retry 与人工 skip 走的是同一段逻辑（都把这行置 SKIPPED），
+            # 但它们在界面上是两件事：retry 的 SKIPPED 只表示「这次尝试被取代，
+            # 同一节点后面还会重跑一次」，skip 的 SKIPPED 表示「这个节点被绕过、
+            # 没有产出」。只靠 reason 文本区分不可靠（调用方可以自定义 reason），
+            # 所以显式记一个 kind，供前端区分展示。
+            err["superseded_kind"] = kind
             cur.execute(
                 "UPDATE node_run SET status = ?, ended_at = ?, error_json = ? WHERE id = ?",
                 (

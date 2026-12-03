@@ -406,6 +406,9 @@
   .node.wait .st { color: var(--warn); font-weight: 600; }
   .node.skip { opacity: .5; }
   .node.skip .nm { text-decoration: line-through; }
+  /* 被重试取代的历史尝试：不是跳过，别划掉，只用淡一点的底色区别于正常完成 */
+  .node.superseded { opacity: .8; background: color-mix(in srgb, var(--panel) 70%, var(--border) 30%); }
+  .node.superseded .nm { text-decoration: none; }
   .node-arrow {
     flex: 0 0 auto; align-self: center; padding: 0 4px;
     color: var(--border-strong); font-size: 12px; user-select: none;
@@ -896,7 +899,22 @@ function nodeTitle(run, key) {
   return map[key] || key || "-";
 }
 
-function nodeStatusZh(status) {
+//: SKIPPED 在库里有三种来源，含义差很多，不能都叫「跳过」：
+//: when = 条件不满足、引擎自己跳过（真没跑，也不需要跑）；
+//: human_skip = 人工绕过失败节点（真没跑成，后继是在缺它产出的情况下继续的）；
+//: superseded_retry = 人工重试时把这行历史归档（**没被跳过**，后面重跑过）。
+//: 后端在 node_runs[].skip_kind 上给出，取不到就退回「跳过」。
+const SKIP_KIND_ZH = {
+  when: "条件跳过",
+  human_skip: "人工跳过",
+  superseded_retry: "已重跑",
+};
+
+function nodeStatusZh(status, nr) {
+  if (status === "SKIPPED" && nr) {
+    const kind = SKIP_KIND_ZH[nr.skip_kind];
+    if (kind) return kind;
+  }
   return STATUS_ZH[status] || status || "?";
 }
 
@@ -941,7 +959,7 @@ function nodeStrip(run) {
       status === "RUNNING" ? "running" :
       status === "SUCCEEDED" ? "ok" :
       status === "FAILED" ? "fail" :
-      status === "SKIPPED" ? "skip" :
+      status === "SKIPPED" ? (nr && nr.skip_kind === "superseded_retry" ? "superseded" : "skip") :
       status === "WAITING_AGENT" ? "wait" : ""
     );
     const n = el("div", cls + (key === activeKey ? " is-active" : ""));
@@ -951,7 +969,7 @@ function nodeStrip(run) {
     body.appendChild(el("span", "nm", nodeTitle(run, key)));
 
     const sub = el("span", "sub");
-    sub.appendChild(el("span", "st", nodeStatusZh(status)));
+    sub.appendChild(el("span", "st", nodeStatusZh(status, nr)));
     if (nr && nr.duration_ms !== null && nr.duration_ms !== undefined && nr.duration_ms >= 0) {
       sub.appendChild(el("span", "st", fmtDuration(nr.duration_ms)));
     }
@@ -961,7 +979,10 @@ function nodeStrip(run) {
     body.appendChild(sub);
     n.appendChild(body);
 
-    const tip = [nodeTitle(run, key) + "（" + key + "）", "状态：" + nodeStatusZh(status)];
+    const tip = [nodeTitle(run, key) + "（" + key + "）", "状态：" + nodeStatusZh(status, nr)];
+    if (nr && nr.skip_kind === "when") tip.push("条件不满足，本次运行不需要该节点");
+    if (nr && nr.skip_kind === "human_skip") tip.push("人工跳过，该节点没有产出证据");
+    if (nr && nr.skip_kind === "superseded_retry") tip.push("本次尝试已被人工重试取代，不是跳过");
     if (nr && nr.started_at) tip.push("开始：" + fmtTime(nr.started_at));
     if (nr && nr.error && nr.error.message) tip.push("错误：" + nr.error.code + " " + nr.error.message);
     n.title = tip.join(LF);

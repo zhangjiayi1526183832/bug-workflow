@@ -763,7 +763,7 @@ class Runtime:
             # current_node = 已执行完的节点），于是下一次从它的后继开始。
             # 这与 retry 的差别：retry 回退到前驱重跑同一节点，skip 不再执行它。
             skipped = self.store.reset_failed_node_run(
-                run_id, reason=reason or "人工跳过"
+                run_id, reason=reason or "人工跳过", kind="skip"
             )
             if skipped:
                 self._resume_after(run_id, skipped["node_key"])

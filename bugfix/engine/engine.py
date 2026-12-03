@@ -314,7 +314,7 @@ class Engine:
                     if not evaluate(node.when, scope):
                         nr = self.store.create_node_run(run_id, nxt, self._iteration(run, node))
                         self.store.mark_node_skipped(
-                            nr["id"], f"when 条件为假: {node.when}"
+                            nr["id"], f"when 条件为假: {node.when}", source="when"
                         )
                         # 跳过的节点按线性顺序前进，**不能**走 _advance_pc：
                         # 若该节点是循环体最后一个节点（如 reproduce），伪造成

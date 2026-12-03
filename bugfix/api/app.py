@@ -223,7 +223,39 @@ def _brief_run(runtime: Any, run: dict[str, Any]) -> dict[str, Any]:
     out["node_titles"] = titles(out.get("def_id")) if callable(titles) else {}
     #: 界面该显示成「当前节点」的那一个；``current_node`` 是已完成的节点
     out["active_node"] = _active_node_key(runtime, out)
+    _annotate_skip_kinds(out)
     return redact_params(out)
+
+
+def _annotate_skip_kinds(run: dict[str, Any]) -> None:
+    """给每条 SKIPPED 的 node_run 补 ``skip_kind``，就地修改。
+
+    同一个 SKIPPED 在库里其实有三种来源，含义差很多，界面必须分开讲：
+
+    - ``when``：节点的 ``when`` 条件为假，引擎自己跳过的。**真没执行**，
+      这次 run 根本不需要它（比如分析结论是「不需要复现」时的 reproduce 节点）。
+    - ``human_skip``：人工 ``skip_node`` 绕过失败的节点。**真没跑成功**，
+      后继是从「没有这个节点的产出」的状态继续的，需要人知道。
+    - ``superseded_retry``：人工 ``retry_node`` 时把这行历史置 SKIPPED。
+      **不是跳过**——同一个节点后面还会有新的一次尝试，界面上不该算作「被跳过」。
+
+    第三种最容易误读：用户看到 verify 节点标着「跳过」，实际上它后面重跑成功了。
+    前端要按这里给出的值换文案和颜色，而不是统统显示「跳过」。
+    """
+    for row in run.get("node_runs") or []:
+        if not isinstance(row, dict) or row.get("status") != "SKIPPED":
+            continue
+        err = row.get("error")
+        err = err if isinstance(err, dict) else {}
+        kind = err.get("superseded_kind")
+        if kind == "retry" or (err.get("superseded_by_human") and kind != "skip"):
+            row["skip_kind"] = "superseded_retry"
+        elif kind == "skip":
+            row["skip_kind"] = "human_skip"
+        elif err.get("source") == "when" or str(err.get("message") or "").startswith("when 条件为假"):
+            row["skip_kind"] = "when"
+        else:
+            row["skip_kind"] = ""
 
 
 def _active_node_key(runtime: Any, run: dict[str, Any]) -> str:
@@ -455,6 +487,7 @@ def create_app(
         # 这四类副本里都能有同一串明文，
         # 只抹其中一处等于没抹。
         # 凭据：ISSUE-CRED-IN-URL-1。
+        _annotate_skip_kinds(run)
         return redact_params(run)
 
     # ---------------------------------------------------------------- 生命周期控制
