@@ -82,7 +82,7 @@ python -m bugfix --mcp    # 启动时自动加载 .env
 | 变量 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
 | `BUGFIX_NODE_TIMEOUT_SEC` | int | `1800` | 节点默认超时；节点自己写了 timeout_sec 时以节点为准 |
-| `BUGFIX_BUILD_TIMEOUT_SEC` | int | `3600` | 编译超时；真编译首次可能 3-4 小时。节点 timeout_sec 优先 |
+| `BUGFIX_BUILD_TIMEOUT_SEC` | int | `21600` | 编译超时；s5860 从零全量编译实测 2-5 小时，给 6 小时。节点 timeout_sec 优先 |
 | `BUGFIX_DEPLOY_TIMEOUT_SEC` | int | `1800` | 部署/刷机单命令超时；节点 timeout_sec 优先 |
 | `BUGFIX_NET_TIMEOUT_SEC` | int | `60` | net.* 单命令超时 |
 | `BUGFIX_REPRO_TIMEOUT_SEC` | int | `120` | 单条复现命令超时 |

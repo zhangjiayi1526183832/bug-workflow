@@ -276,7 +276,9 @@ nodes:
     type: capability
     capability: build.run
     gate: build_result
-    timeout_sec: 3600
+    # 6 小时：s5860 从零全量编译实测 2~5 小时（ISSUE-BUILD-LONG-TASK-1），
+    # 原先的 3600s 会在「编译还在正常跑」时判 BUILD_TIMEOUT，即假失败。
+    timeout_sec: 21600
     params:
       target: code_linux
       workdir: "{{ nodes.prepare_repo.output.workspace }}"

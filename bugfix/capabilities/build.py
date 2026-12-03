@@ -40,7 +40,11 @@ __all__ = ["BuildRunCapability"]
 #: 是为了让「路径配错」和「编译报错」不要混成一个 BUILD_FAILED。
 _EXIT_WORKDIR_MISSING = 97
 
-DEFAULT_TIMEOUT_SEC = 3600
+#: 编译预算。真机实测 s5860 从零全量编译 2~5 小时（见 ISSUE-BUILD-LONG-TASK-1），
+#: 原先的 3600s 必然在「编译还在正常进行」时把节点判成 BUILD_TIMEOUT —— 那正是
+#: 「假失败」：节点红了，编译其实没出错，镜像过一会儿还能正常产出。
+#: 取 6 小时，覆盖实测上界后再留 20% 余量。
+DEFAULT_TIMEOUT_SEC = 21600
 
 #: 这几种失败重试同一条件仍会失败，或会在脏现场并发再跑一次，只能人工处理。
 _NON_RETRYABLE_BUILD = ("BUILD_TIMEOUT", "BUILD_STALE_CACHE", "BUILD_DANGLING_MACROS")
@@ -369,6 +373,25 @@ def _resolve_runner(
     return ShellRunner(target, default_timeout=default_timeout)
 
 
+def _timeout_hint(seconds: int) -> str:
+    """超时后的处置建议。
+
+    本地超时只杀了发起命令的那一端，编译器常常还在远端写同一棵 ``build/`` 树。
+    此时自动重试等于两份编译并发（ISSUE-BUILD-TIMEOUT-RETRY-1），所以文案必须
+    把「别 retry」和「等它产包后用 skip_node 跳过」直接写出来 —— 实测人工第一反应
+    就是点重试，然后撞上 `configure: error: could not determine ...`。
+    """
+    hours = seconds / 3600
+    return (
+        f"；已跑满 {seconds}s（约 {hours:.1f} 小时）。超时只终止了本地执行通道，"
+        "远端可能仍有编译在写同一份 build/。先确认残留编译进程"
+        "（如 docker exec … ps -ef | grep build.sh）：若**还在跑**，不要去 retry"
+        "（会变成两棵编译树写同一份 build/，见 ISSUE-BUILD-TIMEOUT-RETRY-1），"
+        "等它自己产出镜像，然后用 skip_node 跳过本节点、从 deploy 继续；"
+        "若已不在跑，清理干净后再人工 retry"
+    )
+
+
 def _resolve_timeout(params: dict[str, Any], default: int | None = None) -> int:
     """timeout 必须显式给到每条外部命令（TEAM_SPEC §3 规则 6）。
 
@@ -436,7 +459,7 @@ class BuildRunCapability(BaseCapability):
     in:
         workdir        str  构建目录（通常来自 nodes.prepare_repo.output.workdir）
         command        str | list[str]  构建命令，必须由上游参数给（§1.7）
-        timeout_sec    int  单步超时（默认 3600）
+        timeout_sec    int  单步超时（默认 21600，见 DEFAULT_TIMEOUT_SEC）
         env            dict 追加环境变量（叠加在目标机环境之上）
         artifact_globs str | list[str] 构建产物 glob，用于产出 artifacts[]
         skip_if_no_op  bool 命令为空时是否直接成功（默认 False，空命令算配置错误）
@@ -590,13 +613,7 @@ class BuildRunCapability(BaseCapability):
             tail = results[-1].tail(3000) if results else "<无输出>"
             hint = ""
             if status == "timeout":
-                # 本地超时只杀了发起命令的那一端，编译器常常还在远端写同一棵
-                # build/ 树；此时自动重试等于两份编译并发（ISSUE-BUILD-TIMEOUT-RETRY-1）。
-                hint = (
-                    "；超时只终止了本地执行通道，远端可能仍有编译在写同一份 build/。"
-                    "先确认并清理残留编译进程（如 docker exec … ps -ef | grep build.sh），"
-                    "再人工 retry"
-                )
+                hint = _timeout_hint(timeout)
             elif _looks_like_stale_cache(tail):
                 # 这一条几乎总是「换了平台但 build/ 里还是上一个平台的产物」。
                 # 不自动重试（重试同一条件还会失败），要人确认后带

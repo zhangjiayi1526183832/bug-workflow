@@ -150,8 +150,8 @@ PARAM_SPECS: tuple[ParamSpec, ...] = (
     ParamSpec(
         "BUGFIX_BUILD_TIMEOUT_SEC",
         "int",
-        3600,
-        "编译超时；真编译首次可能 3-4 小时。节点 timeout_sec 优先",
+        21600,
+        "编译超时；s5860 从零全量编译实测 2-5 小时，给 6 小时。节点 timeout_sec 优先",
     ),
     ParamSpec(
         "BUGFIX_DEPLOY_TIMEOUT_SEC",
