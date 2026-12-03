@@ -35,6 +35,88 @@ def _bullets(items: Any, empty: str) -> str:
     return "\n".join(f"- {x}" for x in items)
 
 
+#: 自测过程里各类步骤的中文标签。认不出的原样显示（宁可露出英文也别编）。
+_STEP_KIND_ZH = {
+    "prepare": "准备",
+    "baseline": "基线",
+    "state": "状态",
+    "trigger": "触发",
+    "rollback": "回滚",
+    "pass": "通过",
+    "fail": "失败",
+    "skip": "跳过",
+    "truncated": "截断",
+}
+
+
+def _suite_label(suite: Any) -> str:
+    """把 suite 折成一行可读的套件名。
+
+    suite 可能是字符串、也可能是命令列表（test 能力按 argv 存）——直接 str()
+    会在报告里印出 ``['/path/python.exe', '-E', 'x.py']``，读者看到一坨带引号的
+    列表。取列表最后一项的 basename 最接近「用户认得的那个脚本名」。
+    """
+    if isinstance(suite, str):
+        return suite.strip() or "未记录套件"
+    if isinstance(suite, (list, tuple)) and suite:
+        last = str(suite[-1])
+        return last.replace("\\", "/").rsplit("/", 1)[-1] or last
+    return "未记录套件"
+
+
+def _render_steps(verify: dict[str, Any], regression: dict[str, Any]) -> str:
+    """把 verify / regression 节点里的 steps 渲染成「自测过程」清单。
+
+    用户 m01011 第 3 条：报告里要能看到「初始状态 → 下了哪些命令 → show 到什么」，
+    不用太详细，重要的操作过程就行。全量日志另有产物留存，这里只给骨架。
+
+    两个套件都抽不到步骤时明确写「本次未提供过程记录」并说明原因，
+    不空着、也不假装有——空章节最容易被误读成「没做自测」。
+    """
+    blocks: list[str] = []
+    for title, node in (("修复验证", verify), ("回归验证", regression)):
+        if not isinstance(node, dict):
+            continue
+        steps = node.get("steps")
+        if not isinstance(steps, (list, tuple)) or not steps:
+            continue
+        lines = [f"**{title}**（`{_suite_label(node.get('suite'))}`）", "", "```"]
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            kind = str(step.get("kind") or "").strip().lower()
+            text = str(step.get("text") or "").strip()
+            if not text:
+                continue
+            label = _STEP_KIND_ZH.get(kind)
+            lines.append(f"[{label}] {text}" if label else text)
+        lines += ["```", ""]
+        if node.get("total") is not None:
+            lines.append(
+                f"合计 {node.get('total')} 例：通过 {node.get('passed')}，"
+                f"失败 {node.get('failed')}，跳过 {node.get('skipped')}"
+            )
+            lines.append("")
+        blocks.append("\n".join(lines))
+
+    if blocks:
+        return "\n".join(blocks).rstrip()
+
+    # 明确区分「脚本没打标记」与「压根没跑」，避免读者误判
+    ran = [
+        name
+        for name, node in (("修复验证", verify), ("回归验证", regression))
+        if isinstance(node, dict) and node.get("verdict")
+    ]
+    if ran:
+        return (
+            f"**缺失**：{'、'.join(ran)}已执行（判定见上），但用例脚本没有输出过程标记。"
+            "需要补充：让用例脚本按 `[prepare]/[state]/[trigger]/[rollback]` 前缀打印"
+            "关键步骤，或把 `PASS CASE`/`FAIL CASE` 行写进输出。"
+        )
+    return "**缺失**：本次没有可用的测试节点输出。需要补充：重跑 verify_fix / regression。"
+
+
 def render_summary(b: dict[str, Any]) -> str:
     """按 picos-bug-summary 的模板渲染。b 是 bindings。"""
     inp = b.get("inputs") or {}
@@ -151,6 +233,10 @@ def render_summary(b: dict[str, Any]) -> str:
     A(f"- 回归判定：{reg_verdict}")
     A(f"- diff 统计：{_s(stat, '缺失')}")
     A(f"- patch sha256：{_s(patch_sha, '缺失')}")
+    A("")
+    A("### 自测过程")
+    A("")
+    A(_render_steps(verify, regression))
     A("")
     A("**改动位置**（提交代码用这个 worktree）：")
     A("")

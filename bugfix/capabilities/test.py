@@ -254,6 +254,54 @@ def parse_generic_counts(text: str) -> dict[str, Any] | None:
     }
 
 
+#: 用例脚本里用来标记「过程节点」的行格式：``[prepare] ...`` / ``[state] ...``。
+#: 这是本平台用例脚本的既有约定（参见 _bug18599 的 verify 脚本），
+#: 与用例名相关的 ``PASS CASE`` / ``FAIL CASE`` 行一起构成自测过程。
+_RE_TAGGED_STEP = re.compile(r"^\[(?P<tag>[A-Za-z][\w .-]{0,20})\]\s*(?P<text>.+)$")
+_RE_CASE_RESULT = re.compile(r"^(?P<verdict>PASS|FAIL|SKIP)\s+CASE\s+(?P<text>.+)$")
+
+#: 自测过程最多保留多少行。报告只放「重要操作过程」（用户 m01011 第 3 条），
+#: 全量 test.log 已经作为产物单独留存，这里只取骨架。
+_MAX_STEPS = 40
+#: 单行最长字符数。show 输出的一整行常有几百字符，截断避免报告被单行撑爆。
+_MAX_STEP_CHARS = 240
+
+
+def extract_steps(text: str, *, limit: int = _MAX_STEPS) -> list[dict[str, str]]:
+    """从用例脚本输出里抽出「自测过程」步骤序列。
+
+    为什么在能力层抽而不是让报告去读 test.log：报告能力（report.summary）
+    只拿得到节点 outputs，读文件会引入 artifact 路径耦合与脱敏风险；
+    而步骤本来就是测试能力的产出语义之一（做了什么 → 看到什么）。
+
+    抽不到任何步骤时返回空列表——**不是错误**：用例脚本可能根本不打标记
+    （例如直接跑 pytest），这时报告里那一节会说明「本次未提供过程记录」，
+    不能因此让节点失败或把结论降级。
+    """
+    steps: list[dict[str, str]] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        m = _RE_TAGGED_STEP.match(line)
+        if m:
+            body = m.group("text").strip()
+            steps.append({"kind": m.group("tag").strip().lower(), "text": body[:_MAX_STEP_CHARS]})
+        else:
+            m = _RE_CASE_RESULT.match(line)
+            if m:
+                steps.append(
+                    {
+                        "kind": m.group("verdict").lower(),
+                        "text": ("CASE " + m.group("text")).strip()[:_MAX_STEP_CHARS],
+                    }
+                )
+        if len(steps) >= limit:
+            steps.append({"kind": "truncated", "text": f"（过程记录超过 {limit} 行，已截断）"})
+            break
+    return steps
+
+
 def analyse_output(text: str) -> dict[str, Any] | None:
     """按「越具体越优先」的顺序尝试各解析器。全部失败返回 None。"""
     if not text.strip():
@@ -435,6 +483,8 @@ class TestRunCapability(BaseCapability):
             "exit_code": last_exit,
             "timed_out": any(r.timed_out for r in results),
             "duration_sec": round(sum(r.duration_ms for r in results) / 1000.0, 3),
+            # 自测过程（初始状态 / 下了什么命令 / show 到什么）。报告第五节要它。
+            "steps": extract_steps(combined),
         }
 
         summary = f"verdict={verdict.value}：{reason}"
