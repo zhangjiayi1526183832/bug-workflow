@@ -141,9 +141,24 @@ PARAM_SPECS: tuple[ParamSpec, ...] = (
         "额外的 target 覆盖文件路径（优先级高于 .env 里的 BUGFIX_BUILD_*/DEVICE_*）",
     ),
     # ---- 超时（秒）----
-    ParamSpec("BUGFIX_NODE_TIMEOUT_SEC", "int", 1800, "节点默认超时"),
-    ParamSpec("BUGFIX_BUILD_TIMEOUT_SEC", "int", 3600, "编译超时；真编译首次可能 3-4 小时"),
-    ParamSpec("BUGFIX_DEPLOY_TIMEOUT_SEC", "int", 1800, "部署/刷机单命令超时"),
+    ParamSpec(
+        "BUGFIX_NODE_TIMEOUT_SEC",
+        "int",
+        1800,
+        "节点默认超时；节点自己写了 timeout_sec 时以节点为准",
+    ),
+    ParamSpec(
+        "BUGFIX_BUILD_TIMEOUT_SEC",
+        "int",
+        3600,
+        "编译超时；真编译首次可能 3-4 小时。节点 timeout_sec 优先",
+    ),
+    ParamSpec(
+        "BUGFIX_DEPLOY_TIMEOUT_SEC",
+        "int",
+        1800,
+        "部署/刷机单命令超时；节点 timeout_sec 优先",
+    ),
     ParamSpec("BUGFIX_NET_TIMEOUT_SEC", "int", 60, "net.* 单命令超时"),
     ParamSpec("BUGFIX_REPRO_TIMEOUT_SEC", "int", 120, "单条复现命令超时"),
     ParamSpec("BUGFIX_SWITCH_TIMEOUT_SEC", "int", 60, "switch.* 单命令超时"),
