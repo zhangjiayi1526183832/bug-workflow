@@ -1,4 +1,4 @@
-"""MCP 工具层单测：14 个工具的签名/返回值、claim→submit 全流程、STALE_CLAIM、人工动作映射。
+"""MCP 工具层单测：15 个工具的签名/返回值、claim→submit 全流程、STALE_CLAIM、人工动作映射。
 
 只测 ``bugfix/mcp/`` 这一层：不碰 Engine/Store 的内部规则（那些由
 ``test_foundation.py`` / ``test_loop_exit.py`` 覆盖），这里验证的是
@@ -130,8 +130,8 @@ def _force_running(runtime: Runtime, run_id: str) -> None:
 # --------------------------------------------------------------------------
 
 
-def test_tool_registry_has_14_functions_in_design_order() -> None:
-    """14 个工具都在，且顺序与设计 §7 一致。"""
+def test_tool_registry_has_15_functions_in_design_order() -> None:
+    """15 个工具都在，且顺序与设计 §7 一致（第 15 个是 ISSUE-DEF-RELOAD-1 的重载入口）。"""
     expected = [
         "bugfix_create_run",
         "bugfix_get_run",
@@ -147,6 +147,7 @@ def test_tool_registry_has_14_functions_in_design_order() -> None:
         "bugfix_submit_human_action",
         "bugfix_list_artifacts",
         "bugfix_read_artifact",
+        "bugfix_reload_definitions",
     ]
     assert list(mcp_server.TOOL_REGISTRY) == expected
     # 每个函数第一个参数都是 runtime（TOOL_REGISTRY 存的是原函数，带 runtime 入参）
@@ -159,7 +160,7 @@ def test_server_registers_tools_without_runtime_param(runtime: Runtime) -> None:
     """MCP 侧看到的 input_schema 必须不含 runtime —— Harness 不该知道 Runtime 存在。"""
     srv = mcp_server.create_server(runtime)
     listed = anyio.run(srv.list_tools)
-    assert len(listed) == 14
+    assert len(listed) == 15
     names = {t.name for t in listed}
     assert names == set(mcp_server.MCP_TOOL_NAMES)
 
@@ -181,12 +182,12 @@ def test_server_registers_tools_without_runtime_param(runtime: Runtime) -> None:
 
 
 # --------------------------------------------------------------------------
-# 2. 14 个工具都能调用且返回可序列化
+# 2. 15 个工具都能调用且返回可序列化
 # --------------------------------------------------------------------------
 
 
-def test_all_14_tools_callable_and_json_serializable(runtime: Runtime, tmp_path: Path) -> None:
-    """逐个调用 14 个工具，返回值都必须能 ``json.dumps``。"""
+def test_all_15_tools_callable_and_json_serializable(runtime: Runtime, tmp_path: Path) -> None:
+    """逐个调用 15 个工具，返回值都必须能 ``json.dumps``。"""
     results: dict[str, object] = {}
 
     # --- 运行管理（create 内部已经 start）
@@ -284,8 +285,15 @@ def test_all_14_tools_callable_and_json_serializable(runtime: Runtime, tmp_path:
     assert read["sha256"] == sha
     results["bugfix_read_artifact"] = read
 
+    # --- 定义重载（ISSUE-DEF-RELOAD-1）
+    reloaded = tools.bugfix_reload_definitions(runtime)
+    assert reloaded["errors"] == []
+    assert reloaded["definitions"] > 0
+    assert reloaded["definitions"] == len(reloaded["definitions_detail"])
+    results["bugfix_reload_definitions"] = reloaded
+
     # --- 全部返回值必须 JSON 可序列化
-    assert len(results) == 14
+    assert len(results) == 15
     for name, value in results.items():
         json.dumps(value, ensure_ascii=False)  # 抛 TypeError 就说明混进了不可序列化对象
 

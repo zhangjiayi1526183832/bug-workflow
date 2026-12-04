@@ -221,6 +221,60 @@ class Runtime:
         if self._defs and self._default_definition is None:
             self._default_definition = next(iter(self._defs))
 
+    def reload_definitions(self) -> dict[str, Any]:
+        """重新读盘并**整体替换**定义缓存（ISSUE-DEF-RELOAD-1）。
+
+        不在旧 ``_defs`` 上合并：删掉的 YAML 必须跟着消失。一个能读的定义都
+        没有时抛错并保留旧缓存。已在跑的 run 下一轮推进就按新定义走，但
+        ``workflow_run.def_version`` 不变（那是建 run 时的事实）。
+        """
+        if not self.definitions_dir.is_dir():
+            raise RuntimeError_(f"定义目录不存在: {self.definitions_dir}")
+
+        overlay = self._load_targets_overlay()
+        fresh: dict[str, tuple[WorkflowDef, str]] = {}
+        errors: list[dict[str, str]] = []
+        for p in sorted(self.definitions_dir.glob("*.y*ml")):
+            if p.name in _OVERLAY_FILENAMES:
+                continue
+            try:
+                wf, raw = load_workflow_def(p, overlay=overlay)
+            except DefinitionError as e:
+                # 单个文件写坏不能连累其它定义，但要如实报出来：否则「重载成功」
+                # 之后行为没变，人只会怀疑重载没生效。
+                errors.append({"file": p.name, "error": str(e)})
+                log.error("定义加载失败 %s: %s", p.name, e)
+                continue
+            sha = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+            self.store.upsert_workflow_def(wf.id, wf.version, sha, raw)
+            fresh[wf.id] = (wf, raw)
+
+        if not fresh:
+            raise RuntimeError_(
+                f"{self.definitions_dir} 里没有一个可用的定义"
+                f"（失败 {len(errors)} 个）；已保留旧缓存，避免服务失去全部定义"
+            )
+
+        added = sorted(set(fresh) - set(self._defs))
+        removed = sorted(set(self._defs) - set(fresh))
+        changed = sorted(
+            k for k in set(fresh) & set(self._defs) if fresh[k][1] != self._defs[k][1]
+        )
+        self._defs = fresh
+        if self._default_definition not in self._defs:
+            self._default_definition = next(iter(self._defs))
+        log.info(
+            "定义已重载: 共 %d 个（新增 %s，变更 %s，移除 %s）",
+            len(fresh), added or "无", changed or "无", removed or "无",
+        )
+        return {
+            "definitions": len(fresh),
+            "added": added,
+            "changed": changed,
+            "removed": removed,
+            "errors": errors,
+        }
+
     def _load_targets_overlay(self) -> dict[str, Any] | None:
         """汇总所有 target 覆盖（真实内网地址不进仓库）。
 

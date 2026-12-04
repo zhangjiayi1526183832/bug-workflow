@@ -17,7 +17,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi.testclient import TestClient
 
+from bugfix.api.app import create_app
 from bugfix.capabilities import registry
 from bugfix.contracts import CapabilityResult
 from bugfix.engine.loader import DefinitionError, load_workflow_def, load_workflow_def_text
@@ -170,6 +172,47 @@ def test_mcp_node_view_falls_back_to_the_key(runtime: Runtime):
     # 没起名的回落成空串，界面负责退到 node_key（不能是 undefined）
     assert by_key["untitled"]["title"] == ""
     assert payload["nodes"] and all("title" in n for n in payload["nodes"])
+
+
+def test_http_run_views_carry_the_current_node_title(runtime: Runtime):
+    """HTTP 侧也要补 ``current_node_title``（ISSUE-ACTIVE-NODE-1 的残留）。
+
+    界面已改读 ``active_node``，但脚本/导出仍读 ``current_node`` 再自己查名字；
+    以前只有 MCP 的 ``_run_brief`` 补这个键，HTTP 侧恒为 null。
+    """
+    # 另起一份只用有名字节点的定义：跑完停在 ``second``，才验得到真标题。
+    # 顺手走 reload_definitions，避免测试去改 Runtime 私有缓存。
+    (Path(runtime.definitions_dir) / "titles_brief.yaml").write_text(
+        """
+id: titles_brief
+version: 1
+targets:
+  local: {kind: local}
+nodes:
+  first:
+    type: capability
+    capability: t.echo
+    title: "第一个节点"
+  second:
+    type: capability
+    capability: t.echo
+    title: "第二个节点"
+order: [first, second]
+""",
+        encoding="utf-8",
+    )
+    runtime.reload_definitions()
+
+    run = runtime.create_run({"v": "1"}, def_id="titles_brief")
+    runtime.start_run(run["id"])
+
+    client = TestClient(create_app(runtime, scheduler_interval=None))
+    listed = client.get("/api/runs").json()["runs"][0]
+    assert listed["current_node"] == "second"
+    assert listed["current_node_title"] == "第二个节点"
+
+    detail = client.get(f"/api/runs/{run['id']}").json()
+    assert detail["current_node_title"] == "第二个节点"
 
 
 def test_renaming_in_the_definition_shows_up_without_rerunning(runtime: Runtime):

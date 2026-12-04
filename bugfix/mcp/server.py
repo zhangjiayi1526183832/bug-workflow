@@ -1,4 +1,4 @@
-"""MCP Server：把 ``bugfix/mcp/tools.py`` 的 14 个函数注册成 MCP 工具。
+"""MCP Server：把 ``bugfix/mcp/tools.py`` 的 15 个函数注册成 MCP 工具。
 
 设计依据：``Bug_Fix工作流_V1.1_设计补全.md`` §1.3（单进程部署）与 §7（MCP 工具接口）。
 
@@ -58,6 +58,7 @@ from .tools import (
     bugfix_list_runs,
     bugfix_pause_run,
     bugfix_read_artifact,
+    bugfix_reload_definitions,
     bugfix_resume_run,
     bugfix_submit_agent_result,
     bugfix_submit_human_action,
@@ -83,7 +84,7 @@ DEFAULT_SERVER_NAME = "bugfix"
 #: 挂在 FastAPI 上的默认路径；设计 §1.3 规定同端口 ``/mcp``。
 DEFAULT_MOUNT_PATH = "/mcp"
 
-#: 14 个工具的注册顺序（与设计 §7 一致，便于文档对照）。
+#: 15 个工具的注册顺序（与设计 §7 一致，便于文档对照）。
 TOOL_REGISTRY: dict[str, Callable[..., Any]] = {
     fn.__name__: fn for fn in TOOL_FUNCTIONS
 }

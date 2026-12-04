@@ -53,6 +53,7 @@ __all__ = [
     "bugfix_list_runs",
     "bugfix_pause_run",
     "bugfix_read_artifact",
+    "bugfix_reload_definitions",
     "bugfix_resume_run",
     "bugfix_submit_agent_result",
     "bugfix_submit_human_action",
@@ -805,6 +806,32 @@ def bugfix_read_artifact(
     }
 
 
+def bugfix_reload_definitions(runtime: RuntimeLike) -> dict[str, Any]:
+    """重新读取 ``definitions/`` 下的 YAML，替换进程内的定义缓存。
+
+    改 ``bindings`` / ``timeout_sec`` 不必重启进程（ISSUE-DEF-RELOAD-1）。已在跑
+    的 run 下一轮推进就按新定义走，但 ``workflow_run.def_version`` 不跟着变。
+
+    Returns:
+        ``{definitions: int, added: [...], changed: [...], removed: [...],
+        errors: [{file, error}], definitions_detail: [...]}``
+
+        ``errors`` 非空表示有 YAML 写坏了：坏掉的那个文件被跳过，其余照常
+        重载——「重载成功但行为没变」比直接报错更难查。
+    """
+    reload = getattr(runtime, "reload_definitions", None)
+    if not callable(reload):
+        raise MCPToolError(
+            "UNSUPPORTED", "当前 Runtime 没有 reload_definitions，无法重载定义"
+        )
+    try:
+        report = dict(reload())
+    except Exception as exc:  # noqa: BLE001
+        raise _translate(exc) from exc
+    report["definitions_detail"] = runtime.list_definitions()
+    return report
+
+
 #: 供 ``server.py`` 与测试遍历用的注册表（顺序与设计 §7 一致）。
 TOOL_FUNCTIONS: tuple[Any, ...] = (
     bugfix_create_run,
@@ -821,4 +848,5 @@ TOOL_FUNCTIONS: tuple[Any, ...] = (
     bugfix_submit_human_action,
     bugfix_list_artifacts,
     bugfix_read_artifact,
+    bugfix_reload_definitions,
 )

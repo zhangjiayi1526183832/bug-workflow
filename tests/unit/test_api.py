@@ -101,6 +101,39 @@ def test_capabilities_and_definitions(env):
     assert defs[0]["nodes"] == ["prepare", "cleanup"]
 
 
+def test_reload_definitions_picks_up_yaml_change(env):
+    """ISSUE-DEF-RELOAD-1：改完 YAML 不重启进程也要生效。"""
+    client, runtime = env
+    yaml_path = Path(runtime.definitions_dir) / "test_flow.yaml"
+    yaml_path.write_text(
+        DEF_TEXT.replace("  cleanup:", "  verify:").replace("prepare, cleanup", "prepare, verify"),
+        encoding="utf-8",
+    )
+
+    r = client.post("/api/definitions/reload")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["errors"] == []
+    assert body["definitions"] == 1
+    assert body["changed"] == ["test_flow"]
+    assert body["added"] == [] and body["removed"] == []
+    assert body["definitions_detail"][0]["nodes"] == ["prepare", "verify"]
+
+def test_reload_definitions_reports_broken_yaml_without_losing_cache(env):
+    """一个 YAML 写坏时：坏的那个进 errors，其它照常重载，服务不失忆。"""
+    client, runtime = env
+    (Path(runtime.definitions_dir) / "test_flow.yaml").write_text(
+        "id: test_flow\nnodes:\n  - this is not a mapping\n", encoding="utf-8"
+    )
+    r = client.post("/api/definitions/reload")
+    # 目录里只剩一个坏定义 → 保留旧缓存并报 400（而不是把服务清空）
+    assert r.status_code == 400
+    assert client.get("/api/definitions").json()["definitions"][0]["nodes"] == [
+        "prepare",
+        "cleanup",
+    ]
+
+
 # --------------------------------------------------------------------------
 # 创建 / 列表 / 详情
 # --------------------------------------------------------------------------

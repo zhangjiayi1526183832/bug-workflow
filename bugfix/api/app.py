@@ -224,6 +224,8 @@ def _brief_run(runtime: Any, run: dict[str, Any]) -> dict[str, Any]:
     out["node_titles"] = titles(out.get("def_id")) if callable(titles) else {}
     #: 界面该显示成「当前节点」的那一个；``current_node`` 是已完成的节点
     out["active_node"] = _active_node_key(runtime, out)
+    # 以前只有 MCP 的 _run_brief 补，HTTP 侧恒为 null（ISSUE-ACTIVE-NODE-1）
+    out["current_node_title"] = (out["node_titles"] or {}).get(out.get("current_node") or "", "")
     _annotate_skip_kinds(out)
     return redact_params(out)
 
@@ -483,6 +485,10 @@ def create_app(
         for art in run.get("artifacts") or []:
             art["download_url"] = f"/api/runs/{run_id}/artifacts/{art['id']}"
         run["active_node"] = _active_node_key(runtime, run)
+        # 与列表同一个键，调用方不必两套形状（ISSUE-ACTIVE-NODE-1）
+        run["current_node_title"] = (run.get("node_titles") or {}).get(
+            run.get("current_node") or "", ""
+        )
         # 同上：详情与列表必须用同一套脱敏，否则「列表看不到、点进去就看到了」。
         # ``bug_input_json`` 是同一份数据的字符串副本，不 pop 掉等于脱敏白做
         # （2026-12-01 实测：只抹 ``bug_input`` 时明文仍从这一列原样返回）。
@@ -660,6 +666,20 @@ def create_app(
     def definitions() -> dict[str, Any]:
         defs = runtime.list_definitions()
         return {"definitions": defs, "count": len(defs)}
+
+    @app.post("/api/definitions/reload")
+    def reload_definitions() -> dict[str, Any]:
+        """改了 YAML 不想重启进程时用（ISSUE-DEF-RELOAD-1）。
+
+        重启会打断正在跑的 run，而改一个 ``bindings`` 表达式是很日常的动作。
+        重载只换内存缓存，不动数据库里的 run 与 node_run。
+        """
+        try:
+            report = runtime.reload_definitions()
+        except RuntimeError_ as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        report["definitions_detail"] = runtime.list_definitions()
+        return report
 
     # ---------------------------------------------------------------- MCP 挂载
     # 必须在 StaticFiles 之前：Starlette 按注册顺序匹配，挂到 "/" 的 StaticFiles

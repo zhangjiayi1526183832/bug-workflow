@@ -244,7 +244,7 @@ def test_real_mcp_client_drives_workflow_to_final_state(
     url, runtime, _base = live_server
     facts = asyncio.run(_drive(url))
 
-    assert facts["tool_count"] == 14
+    assert facts["tool_count"] == 15
     assert facts["create_status"] == "WAITING_FOR_AGENT"
     assert facts["submitted"] == ["analyze", "plan"]
     assert facts["final_status"] == "WAITING_FOR_REVIEW"
