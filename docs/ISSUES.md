@@ -6402,6 +6402,59 @@ c32f06c（渲染真实会话）                      2026-12-03 18:42:07
 **仍未覆盖。** 这条只是登记，没有改代码。用户当前要的是「自测过程进工作流」，本次
 改动（ISSUE-REPORT-STEPS-2）在重启后才生效；重启动作由用户决定时机。
 
+## ISSUE-REPORT-STEPS-3：重复的 `show running-config` 吃光自测过程配额，裁掉的正是证据
+
+**位置** `bugfix/capabilities/summary.py:44 _render_steps()`（`_MAX_TOTAL_LINES`、
+会话扁平化循环）。
+
+**现象。** bug 22236 用新版 summary 重刷后，第五节确实出现了 `### 自测过程` 和设备
+会话，但 455 行的总结里，会话块中间印的是：
+
+```
+（中间省略 675 行，完整输入输出见 test.log 产物）
+```
+
+被省略掉的恰好是 round 2 / round 3 的 `delete protocols mlag` → `rollback` →
+`show mac-address table` 三段——而「连续三轮每轮都能恢复」这条结论就靠它们证明。
+
+**根因。** 两件事叠加：
+
+1. `verify_bug22236.py` 每轮都 `show running-config`，26 段会话里它出现 8 次，
+   其中 **6 次一字不差**（每段 61 行，共 366 行）。同类重复还有 `show mlag
+   domain 1`（5 次）、`show mac-address table`。
+2. `_render_steps` 当时只有「总行数封顶 120 行」这一道闸，且**不做任何去重**，
+   于是 795 行原始会话里 366 行是重复回显，配额被它们吃掉，
+   真正会变的那几段反而被判为「中间」。
+
+实测（两棵 test.log 现读，`extract_steps` 之后）：
+
+```
+verify  nr_f371d59068474779  steps 34  sessions 26  lines 616
+regress nr_839575722417450f  steps 22  sessions 16  lines 179
+合计 795 行；按整段文本去重后 495 行（阈值 30 行以上才判重，短会话不压）
+```
+
+**修法（已落地）。**
+
+- `_MAX_TOTAL_LINES` 由 `120` 改为 `400`，注释写明「不替脚本决定哪些轮次值得看，
+  只防病态输入」。
+- 扁平化时按 `(设备, 整段文本)` 判重：命中则只保留命令行本身 + 一行
+  `（与上面同一条命令的输出相同，省略 N 行）`；未命中整段展开。
+  **必须比整段文本，不能只比命令名**——同一条 `show` 前后输出是会变的，
+  按命令名判重会把真实变化一起丢掉。
+
+改后同一份数据渲染出 **349 行、无「中间省略」**，只在重复处留 18 处省略说明。
+
+**用例。** `tests/unit/test_summary_steps.py`：两条预算用例的输入从 `range(200)`
+提到 `range(900)`、阈值断言改 `<410`；新增
+`test_identical_session_output_is_shown_once`（三次同命令、两同变一：断言命令出现
+3 次、含「与上面同一条命令的输出相同」、含变化后的 `members 200`）。
+`pytest tests/unit/test_summary_steps.py` 29 passed；`pytest tests` 1077 passed。
+
+**仍未覆盖。** 去重是**全等**判重，`show mac-address table` 这种「只差一行
+Type/Age」的输出仍会整段重复贴出。要再省，得引入「列级差异高亮」或按命令
+白名单只留头部 N 行——但那会削弱「原文可核」这条底线，本轮不做。
+
 ## 仍未处理（记录在案，未纳入本轮）
 
 无。本轮清单已全部收口。
