@@ -319,6 +319,25 @@ def _new_runtime(tmp_path: Path) -> Runtime:
     )
 
 
+def _await_background(rt: Runtime, run_id: str, outcome: Any, *, timeout: float = 120.0):
+    """等后台节点把 run 拉回 RUNNING，返回那一刻的 RunOutcome。
+    
+    后台线程跑完会自己推进，推进结果不回到这里，所以用轮询「run 是否已离开
+    WAITING_FOR_EXTERNAL」判断，再取一次 run 的状态重构成 RunOutcome。
+    """
+    import time
+
+    from bugfix.engine.engine import RunOutcome
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        run = rt.get_run(run_id)
+        if run["status"] != "WAITING_FOR_EXTERNAL":
+            return RunOutcome(run_id, run["status"], run.get("current_node"))
+        time.sleep(0.02)
+    raise AssertionError(f"后台节点迟迟没结束: {outcome}")
+
+
 def _run_loop(
     rt: Runtime,
     run_id: str,
@@ -346,6 +365,10 @@ def _run_loop(
             continue
         if status == "RUNNING":
             outcome = rt.advance_run(run_id)
+            continue
+        if status == "WAITING_FOR_EXTERNAL":
+            # 后台节点（真定义里 build 就是）在新线程里跑，这里等它把 run 拉回来。
+            outcome = _await_background(rt, run_id, outcome)
             continue
         if status == "PAUSED":
             outcome = rt.resume_run(run_id)
