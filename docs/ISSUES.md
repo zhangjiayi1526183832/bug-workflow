@@ -4197,15 +4197,46 @@ Software Image   : /data/PicOS-9.8.7-fixbug-18897-EC1-bdc7bfe9b1.bin
 `recover_interrupted` 不区分有无句柄 → 「带句柄不判死」与「无句柄要救回」两条同时红；
 `_collect` 的 `pending` 直接当失败 → 重试用例红。
 
-**仍未覆盖**：①回探节奏就是 `tick()` 的心跳（默认 5 秒），没有退避——一个跑 5
-小时的编译会被回探约 3600 次，每次一条 `kill -0`，代价可接受但没实测过；
-②`cancel_run` 只改库状态，**不会**去目标机杀那个后台进程，任务会继续跑到完
-（与「提交给目标机」这个选择本身一致：平台够不着它，但也就杀不掉它）；
-③跨机器的长任务仍要求控制机到编译机的 ssh 通路在整段时间里可用，断了回探会
-一直 `unknown`（表现为原地等，不会误判）；
-④第二段的 `build.run` 只有在节点声明 `background: true` 时才走 submit/collect，
-写在同一节点上的 `gate`（`build_result`）是在 `collect` 之后才评的，中间隔着
-最长数小时——门禁本身没问题，但「门禁判定时用的还是不是当初那份产物」没有校验。
+**lead 的第二轮修法（已落地，2026-12-04 晚）** —— 把上面四条逐个收口：
+
+① **回探退避**：句柄里记 `poll_count` 与 `next_poll_at`，间隔从 `external_poll_initial_sec`
+（默认 5 秒）翻倍到 `external_poll_max_sec`（默认 300 秒）封顶；`_poll_due()` 没到点
+就不去问目标机，只把 `RunOutcome` 原样返回。一份三小时的编译因此只被回探几十次。
+配置值 0 是合法值（关掉退避），所以读配置用 `_poll_sec()` 而不是 `x or default`。
+
+② **`cancel_run` 杀远端任务**：新增 `_bgjob.stop_job()`（`kill -TERM -<pid>` 打**整个
+进程组**，`setsid` 起的会话首进程就是组号；宽限 `grace_sec` 秒不走再 `-KILL`）与
+`build.run` 的 `action=stop` 分支。`Runtime.cancel_run()` 在 run 处于
+`WAITING_FOR_EXTERNAL` 时先调 `Engine.stop_external()` 再改状态，事件里带
+`stopped_external`。只杀 bash 会留下 `docker exec` / `make` 继续写 `build/`，
+下一轮又踩着「目录非空」，所以必须打组。停不掉**不算**失败（run 已经取消了，
+这里只负责尽力清场），`_stop` 一律返回 `ok=True`。
+
+③ **失联不再无限静默**：`_on_poll_error()` 把 `unknown` 单独计数（`external_errors`，
+探到一次就归零），连续到 `external_poll_max_errors`（默认 12）次就把该 node_run
+判 `EXTERNAL_POLL_LOST` 并转 `WAITING_FOR_HUMAN`，`human_action` 里带日志路径与
+最后一次错误原文。单次连不上仍然只是继续等——判失败会白丢一份还在跑的编译。
+
+④ **产物时效**：`_stale_artifacts()` 比对产物 `mtime` 与句柄里的 `started_at`
+（留 60 秒时钟容差），比任务开始还旧就报 `BUILD_ARTIFACT_STALE`（不可重试）：
+`make` 认为无事可做直接成功时，`build/` 里留着的是上一轮的镜像，刷上去就是
+旧固件。同步路径（`_run_sync`）与后台路径（`_collect`）都接了这个检查。
+
+用例：`tests/unit/test_external_poll_backoff.py`（8 例，翻倍/封顶/0 关退避/
+未到点不探/计数归零/停人工/停完清句柄）、`tests/unit/test_build_stop_and_stale.py`
+（8 例，stop 打进程组、无 pid 路径报错、旧产物判 stale、新产物放行、取消真调 stop）、
+`tests/unit/test_build_background_job.py` 补 5 例 `stop_job` 四态。
+
+变异验证：`_poll_due` 恒真 → 未到点不探红；`_stale_artifacts` 恒返回空 →
+两条 stale 用例红；`cancel_run` 不调 `stop_external` → 「取消要真去停」红。
+
+**仍未覆盖**：①`stop_job` 依赖目标机上还能执行命令——ssh 彻底断了就杀不掉，
+只会在事件里留一条 warn；②`BUILD_ARTIFACT_STALE` 只比 `mtime`，「产物被别的
+任务覆盖但时间更新」这种情况看不出来；③回探间隔是全局默认值，没有按任务类型
+区分（未来若加别的后台能力可能要拆）。④第二段的 `build.run` 只有在节点声明
+`background: true` 时才走 submit/collect，写在同一节点上的 `gate`（`build_result`）
+是在 `collect` 之后才评的，中间隔着最长数小时——门禁本身没问题，但「门禁判定时
+用的还是不是当初那份产物」只靠第 ④ 条的 `mtime` 兜着。
 
 **已知相关记录**：`definitions/bug_fix.yaml` 的 `build` 节点 `timeout_sec: 3600` 是设计阶段定的，当时按「增量编译」估的；worktree 模型是后来加的，两者没有对齐过。
 
