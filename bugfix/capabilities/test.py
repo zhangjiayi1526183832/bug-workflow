@@ -264,6 +264,20 @@ _RE_CASE_RESULT = re.compile(r"^(?P<verdict>PASS|FAIL|SKIP)\s+CASE\s+(?P<text>.+
 _RE_SESSION_BEGIN = re.compile(r"^=+\s*CLI SESSION\s+(?P<dev>\S+)\s*=+$")
 _RE_SESSION_END = re.compile(r"^=+\s*END CLI SESSION\s*=+$")
 
+#: 设备提示符。没有显式会话标记时靠它兜底切块——老脚本（lab.py 的早期版本）
+#: 并不打印 ``===== CLI SESSION =====``，但设备回显里本来就带着提示符，
+#: 用 ``admin@dut3> show ...`` 这种行当锚点一样能还原出「敲了什么、回了什么」。
+#: ISSUE-REPORT-STEPS-2：不能要求每个写脚本的人先学会打标记才看得到自测过程。
+#: ``rest`` 是提示符后面的内容（通常是敲的命令），空提示符时为空串。
+_RE_DEVICE_PROMPT = re.compile(r"^admin@(?P<dev>[^\s>#]+)\s*[>#](?P<rest>.*)$")
+
+#: 脚本自己打的段落行（``[prepare]`` / ``[PASS] R1a`` 等）。兜底切块时遇到它
+#: 说明本段设备交互已经结束，后面的内容归下一条步骤。
+_RE_SCRIPT_LINE = re.compile(r"^\[[A-Za-z]")
+
+#: 结果汇总行（``Total: 5, Passed: 5`` / ``VERDICT: PASS``）。同样作为切块终点。
+_RE_SUMMARY_LINE = re.compile(r"^(?:Total|VERDICT)\b")
+
 #: 自测过程最多保留多少步。报告只放「重要操作过程」，
 #: 全量 test.log 已经作为产物单独留存，这里只取骨架。
 _MAX_STEPS = 40
@@ -273,14 +287,86 @@ _MAX_STEP_CHARS = 240
 _MAX_SESSION_LINES = 60
 
 
+def _collapse_blank_lines(lines: list[str]) -> list[str]:
+    """收拾设备回显里的空行。
+
+    两个层次：
+
+    1. 连续空行压成一个（真正的分节停顿保留一处）；
+    2. **空行占比超过三分之一时全部删掉**。终端回显每行以 ``\\r\\n`` 结尾，按行切开后
+       变成「内容 / 空行 / 内容 / 空行」——一个 30 行的 show 撑成 60 行，报告里
+       全是空白，读者要滚很久才看到 ``Physical link is Down``。这种整齐相间的
+       空行是传输产物，不是设备排版；真正的分段空行不会占到三分之一。
+    """
+    out: list[str] = []
+    for line in lines:
+        if not line.strip() and out and not out[-1].strip():
+            continue
+        out.append(line)
+    if out:
+        blanks = sum(1 for line in out if not line.strip())
+        if blanks * 3 > len(out):
+            out = [line for line in out if line.strip()]
+    # 去掉段首段尾的空行
+    while out and not out[0].strip():
+        out.pop(0)
+    while out and not out[-1].strip():
+        out.pop()
+    return out
+
+
+def _session_has_output(body: list[str]) -> bool:
+    """这段会话里是否已经出现过「设备回显」（提示符之外的非空行）。
+
+    ``admin@dut3# set vlans ...`` 只有命令没有回显；``show ...`` 后面跟着表格
+    才算有了结果。用它决定下一条提示符要不要另起一段：配置命令连成一段，
+    show 结果各自成段。
+    """
+    for line in body:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        prompt = _RE_DEVICE_PROMPT.match(stripped)
+        if prompt:
+            continue  # 提示符行（含后面跟的命令）不算回显
+        return True
+    return False
+
+
+def _has_session_content(body: list[str]) -> bool:
+    """这段会话里除了空提示符，还有没有别的东西。
+
+    设备在命令之间会补打空提示符（``admin@dut4# `` 后跟空行），把它单独渲染成
+    一个代码块只有一行提示符，读者得不到任何信息。
+
+    注意「提示符后面跟着命令」算**有内容**：``admin@dut3# set vlans ...`` 这行
+    本身就是「敲了什么」的证据，不能因为它以提示符开头就丢掉——铺配置的日志
+    里几乎每一行都是这种形态，误判会把整段验证过程清空。
+    """
+    for line in body:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        prompt = _RE_DEVICE_PROMPT.match(stripped)
+        if prompt and not prompt.group("rest").strip():
+            continue  # 纯提示符，无命令无回显
+        return True
+    return False
+
+
 def extract_steps(text: str, *, limit: int = _MAX_STEPS) -> list[dict[str, str]]:
     """从用例脚本输出里抽出「自测过程」步骤序列。
 
-    三类内容会被留下来：
+    抽出来的东西按重要性排：
 
-    * ``===== CLI SESSION <设备> ===== ... ===== END CLI SESSION =====``
-      之间的**设备会话原文**（kind=``session``，额外带 ``device``）——
-      这是用户要的「在交换机上面输入输出的那些」；
+    * **设备会话原文**（kind=``session``，额外带 ``device``）——用户要的就是
+      「在交换机上面输入输出的那些」。两种来源，优先用前者：
+      1. 脚本显式打的 ``===== CLI SESSION <设备> =====`` / ``===== END CLI SESSION =====``
+         分隔符之间的内容；
+      2. 没有分隔符时退回**提示符兜底**：以 ``admin@<设备>[>#]`` 为锚点切段。
+         用户实际在跑的老脚本（``lab.py`` 早期版本）从不打印分隔符，日志里只有
+         提示符——要求每个脚本作者先学会打标记才看得到自测过程，这功能对他们
+         等于不存在（ISSUE-REPORT-STEPS-2）。
     * ``[prepare]/[state]/[trigger]`` 这类带方括号标签的脚本说明行；
     * ``PASS CASE`` / ``FAIL CASE`` 判定行。
 
@@ -288,12 +374,15 @@ def extract_steps(text: str, *, limit: int = _MAX_STEPS) -> list[dict[str, str]]
     只拿得到节点 outputs，读文件会引入 artifact 路径耦合与脱敏风险；
     而步骤本来就是测试能力的产出语义之一（做了什么 → 看到什么）。
 
-    抽不到任何步骤时返回空列表——**不是错误**：用例脚本可能根本不打标记
-    （例如直接跑 pytest），这时报告里那一节会说明「本次未提供过程记录」，
+    抽不到任何步骤时返回空列表——**不是错误**：用例脚本可能压根不连设备
+    （例如直接跑 pytest），这时报告里那一节会说明缺什么、怎么补，
     不能因此让节点失败或把结论降级。
     """
     steps: list[dict[str, str]] = []
     lines = text.splitlines()
+    # 老脚本不打 ``===== CLI SESSION =====``，但设备回显自带提示符。有标记就按标记切，
+    # 没标记才退回提示符切——两者同时启用会把手打标记的日志切成双份。
+    use_prompt = not any(_RE_SESSION_BEGIN.match(l.strip()) for l in lines)
     i = 0
     while i < len(lines):
         raw = lines[i]
@@ -314,8 +403,55 @@ def extract_steps(text: str, *, limit: int = _MAX_STEPS) -> list[dict[str, str]]
                 i += 1
             i += 1  # 跳过 END 行
             steps.append(
-                {"kind": "session", "device": dev, "text": "\n".join(body).strip("\n")}
+                {
+                    "kind": "session",
+                    "device": dev,
+                    "text": "\n".join(_collapse_blank_lines(body)),
+                }
             )
+        elif use_prompt and _RE_DEVICE_PROMPT.match(raw):
+            # 无标记模式：从这条提示符开始收。切段规则——**只有当前段里已经出现过
+            # 设备回显**时，下一条提示符才另起一段。连续几条 set 命令（每条只有
+            # 命令回显、没有输出）会归在同一段里，否则铺 20 条配置就是 20 个碎块；
+            # 而 ``show ...`` 拿到输出后，下一条命令自然另起一段。
+            dev = _RE_DEVICE_PROMPT.match(raw).group("dev")
+            body = [raw.rstrip()]
+            i += 1
+            while i < len(lines):
+                cur = lines[i]
+                cur_stripped = cur.strip()
+                if _RE_SCRIPT_LINE.match(cur_stripped) or _RE_SUMMARY_LINE.match(cur_stripped):
+                    break
+                prompt = _RE_DEVICE_PROMPT.match(cur)
+                if prompt:
+                    if prompt.group("dev") != dev:
+                        break
+                    if _session_has_output(body):
+                        break
+                body.append(cur.rstrip())
+                i += 1
+                if len(body) >= _MAX_SESSION_LINES:
+                    body.append(f"（会话超过 {_MAX_SESSION_LINES} 行，已截断，完整内容见 test.log）")
+                    # 跳到本段结束（脚本行 / 汇总行 / 换设备），让下一轮从干净处开始
+                    while i < len(lines):
+                        nxt = lines[i].strip()
+                        if _RE_SCRIPT_LINE.match(nxt) or _RE_SUMMARY_LINE.match(nxt):
+                            break
+                        nxt_prompt = _RE_DEVICE_PROMPT.match(lines[i])
+                        if nxt_prompt and nxt_prompt.group("dev") != dev:
+                            break
+                        i += 1
+                    break
+            # 设备在两条命令之间会补打一个空提示符。单独成段的空提示符
+            # （既没敲命令也没回显）不记录，否则报告里全是只有一行的代码块。
+            if _has_session_content(body):
+                steps.append(
+                    {
+                        "kind": "session",
+                        "device": dev,
+                        "text": "\n".join(_collapse_blank_lines(body)),
+                    }
+                )
         else:
             if line:
                 m = _RE_TAGGED_STEP.match(line)

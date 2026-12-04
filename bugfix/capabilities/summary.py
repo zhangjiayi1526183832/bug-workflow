@@ -35,83 +35,86 @@ def _bullets(items: Any, empty: str) -> str:
     return "\n".join(f"- {x}" for x in items)
 
 
-#: 自测过程里各类步骤的中文标签。认不出的原样显示（宁可露出英文也别编）。
-_STEP_KIND_ZH = {
-    "prepare": "准备",
-    "baseline": "基线",
-    "state": "状态",
-    "trigger": "触发",
-    "rollback": "回滚",
-    "pass": "通过",
-    "fail": "失败",
-    "skip": "跳过",
-    "session": "会话",
-    "truncated": "截断",
-}
-
-
-def _suite_label(suite: Any) -> str:
-    """把 suite 折成一行可读的套件名。
-
-    suite 可能是字符串、也可能是命令列表（test 能力按 argv 存）——直接 str()
-    会在报告里印出 ``['/path/python.exe', '-E', 'x.py']``，读者看到一坨带引号的
-    列表。取列表最后一项的 basename 最接近「用户认得的那个脚本名」。
-    """
-    if isinstance(suite, str):
-        return suite.strip() or "未记录套件"
-    if isinstance(suite, (list, tuple)) and suite:
-        last = str(suite[-1])
-        return last.replace("\\", "/").rsplit("/", 1)[-1] or last
-    return "未记录套件"
+#: 「自测过程」整节最多多少行。一次修 bug 会在设备上敲几十条命令，
+#: 全贴上报告就是几百行，读者找不到「修好没修好」那几行。超出后保留头尾、
+#: 省略中间并注明去哪看全文，不静默丢。
+_MAX_TOTAL_LINES = 120
 
 
 def _render_steps(verify: dict[str, Any], regression: dict[str, Any]) -> str:
-    """把 verify / regression 节点里的 steps 渲染成「自测过程」清单。
+    """把 verify / regression 节点里的设备会话渲染成「自测过程」。
 
-    用户 m01011 第 3 条：报告里要能看到「初始状态 → 下了哪些命令 → show 到什么」，
-    不用太详细，重要的操作过程就行。全量日志另有产物留存，这里只给骨架。
+    用户 m01011 第 3 条：报告里要能看到「初始状态 → 下了哪些命令 → show 到什么」。
+    用户 m01653 纠正过方向：要的是**设备上真实的输入输出**，不是脚本自己打的摘要。
+    用户 m02439 / m02445 又收紧了形态：「只需要自测过程的代码块」——一个块就够，
+    不要每个会话一个块，也不要 CASE 清单和「合计 N 例」。
 
-    两个套件都抽不到步骤时明确写「本次未提供过程记录」并说明原因，
-    不空着、也不假装有——空章节最容易被误读成「没做自测」。
+    所以产出是**一个** ```text 块：按设备分节（``----- dut4 -----``），把两个套件
+    的会话按出现顺序接起来。判定行、脚本说明行都不再进报告——判定在上一行的
+    「修复验证判定 / 回归判定」里已经说了，重复只会把设备交互淹掉。
+
+    两个套件都抽不到会话时明确写缺什么、怎么补，不空着也不假装有。
     """
-    blocks: list[str] = []
-    for title, node in (("修复验证", verify), ("回归验证", regression)):
+    sessions: list[dict[str, str]] = []
+    for node in (verify, regression):
         if not isinstance(node, dict):
             continue
         steps = node.get("steps")
-        if not isinstance(steps, (list, tuple)) or not steps:
+        if not isinstance(steps, (list, tuple)):
             continue
-        lines = [f"**{title}**（`{_suite_label(node.get('suite'))}`）", ""]
         for step in steps:
             if not isinstance(step, dict):
                 continue
-            kind = str(step.get("kind") or "").strip().lower()
-            text = str(step.get("text") or "").strip()
-            if not text:
+            if str(step.get("kind") or "").strip().lower() != "session":
                 continue
-            if kind == "session":
-                # 设备会话原样放：读者要能一眼看出敲了什么、交换机回了什么。
-                dev = str(step.get("device") or "").strip()
-                lines.append(f"```text{(' ' + dev) if dev else ''}")
-                lines.extend(text.split("\n"))
-                lines.append("```")
-                lines.append("")
-                continue
-            label = _STEP_KIND_ZH.get(kind)
-            lines.append(f"- `[{label}]` {text}" if label else f"- {text}")
-        lines.append("")
-        if node.get("total") is not None:
-            lines.append(
-                f"合计 {node.get('total')} 例：通过 {node.get('passed')}，"
-                f"失败 {node.get('failed')}，跳过 {node.get('skipped')}"
+            text = str(step.get("text") or "").strip("\n")
+            if text.strip():
+                sessions.append(
+                    {"device": str(step.get("device") or "").strip(), "text": text}
+                )
+
+    if sessions:
+        # 先拼成 (设备, 行) 的扁平序列，再决定怎么裁。
+        flat: list[tuple[str, str]] = []
+        for item in sessions:
+            for text_line in item["text"].split("\n"):
+                flat.append((item["device"], text_line))
+
+        # 整节有总行数上限：一次修 bug 会在设备上敲几十条命令，全贴上就是几百行，
+        # 读者反而找不到「修好没修好」那几行。
+        #
+        # 裁的时候**保留头尾**，不能只留前面：开头是「改之前什么样」，结尾才是
+        # 「改完什么样」——恰恰是判断修没修好的两个关键点。中间省略并注明去哪看全文。
+        if len(flat) > _MAX_TOTAL_LINES:
+            head_n = _MAX_TOTAL_LINES * 2 // 5
+            tail_n = _MAX_TOTAL_LINES - head_n
+            omitted = len(flat) - head_n - tail_n
+            flat = (
+                flat[:head_n]
+                + [("", f"（中间省略 {omitted} 行，完整输入输出见 test.log 产物）")]
+                + flat[-tail_n:]
             )
-            lines.append("")
-        blocks.append("\n".join(lines))
 
-    if blocks:
-        return "\n".join(blocks).rstrip()
+        lines = ["```text"]
+        last_dev = None
+        for dev, text_line in flat:
+            # 设备变化时打分节标题；省略行（dev 为空）不打断分节状态。
+            if dev and dev != last_dev:
+                if len(lines) > 1 and lines[-1].strip():
+                    lines.append("")
+                lines.append(f"----- {dev} -----")
+                last_dev = dev
+            lines.append(text_line)
+        lines.append("```")
+        # 分节标题后紧跟空行会让块内出现连续空行，压一下
+        cleaned: list[str] = []
+        for line in lines:
+            if not line.strip() and cleaned and not cleaned[-1].strip():
+                continue
+            cleaned.append(line)
+        return "\n".join(cleaned)
 
-    # 明确区分「脚本没打标记」与「压根没跑」，避免读者误判
+    # 明确区分「跑过但脚本没打设备会话」与「压根没跑」，避免误判成「没做自测」
     ran = [
         name
         for name, node in (("修复验证", verify), ("回归验证", regression))
@@ -119,10 +122,11 @@ def _render_steps(verify: dict[str, Any], regression: dict[str, Any]) -> str:
     ]
     if ran:
         return (
-            f"**缺失**：{'、'.join(ran)}已执行（判定见上），但用例脚本没有输出过程记录。"
+            f"**缺失**：{'、'.join(ran)}已执行（判定见上），但用例脚本没有输出设备会话。"
             "需要补充：让用例脚本把真实的设备交互夹在"
-            "`===== CLI SESSION <设备> =====` 与 `===== END CLI SESSION =====` 之间打印，"
-            "报告会把这段原文贴进本节；`PASS CASE`/`FAIL CASE` 行也会一并收进来。"
+            "`===== CLI SESSION <设备> =====` 与 `===== END CLI SESSION =====` 之间打印；"
+            "老脚本不打标记也可以——只要把设备回显原样打印出来（含 `admin@<设备>>` 提示符），"
+            "报告同样能还原出「敲了什么、回了什么」。"
         )
     return "**缺失**：本次没有可用的测试节点输出。需要补充：重跑 verify_fix / regression。"
 

@@ -97,12 +97,86 @@ def test_tagged_lines_still_collected() -> None:
 
 
 def test_returns_empty_for_a_log_without_markers() -> None:
-    """脚本既不打会话也不打标记时必须返回空列表 —— 绝不能猜。"""
+    """既不打会话标记、也没有设备提示符时必须返回空列表 —— 绝不能猜。"""
     assert extract_steps("connecting...\nsome output\nall done\n") == []
 
 
 def test_returns_empty_for_empty_input() -> None:
     assert extract_steps("") == []
+
+
+#: 老脚本的真实输出形状：不打 ``===== CLI SESSION =====``，设备回显里只有提示符。
+#: 取自 run_503825e44d49464d 的 verify 日志（bug 18531），内网地址换成 RFC5737
+#: 文档地址以免触发脱敏守卫——被测的是切段逻辑，不是地址本身。
+LEGACY_LOG = """[prepare] connecting dut3
+admin@dut3# set protocols mlag domain 1 node 0
+admin@dut3# set protocols mlag domain 1 peer-ip 192.0.2.2 peer-link "ae2"
+
+
+admin@dut3#
+[state] 等 MLAG 收敛
+admin@dut3> show mlag domain 1
+
+
+Domain ID: 1    Domain MAC: 48:6E:73:FF:00:01    Node ID: 0
+
+
+Peer Link  Peer IP          Peer Vlan  Neighbor Status  Config Matched  MAC Synced
+
+
+ae2        192.0.2.2    4000       ESTABLISHED      Yes             Yes
+
+
+admin@dut3>
+Total: 1, Passed: 1, Failed: 0
+VERDICT: PASS
+"""
+
+
+def test_falls_back_to_device_prompts_without_markers() -> None:
+    """老脚本不打会话标记，也要能抽出设备会话（ISSUE-REPORT-STEPS-2）。
+
+    用户真实环境里跑的脚本是 lab.py 早期版本，从不打印
+    ``===== CLI SESSION =====``；只有 ``admin@dut3>`` 这种提示符。
+    要求每个脚本作者先学会打标记才看得到自测过程，等于这个功能对他们不存在。
+    """
+    sessions = [s for s in extract_steps(LEGACY_LOG) if s["kind"] == "session"]
+    assert len(sessions) == 2
+    assert sessions[0]["device"] == "dut3"
+    # 敲的命令要看得见
+    assert "set protocols mlag domain 1 node 0" in sessions[0]["text"]
+    # show 的回显也要看得见
+    assert "ESTABLISHED" in sessions[1]["text"]
+    assert "show mlag domain 1" in sessions[1]["text"]
+
+
+def test_prompt_fallback_stops_at_script_and_summary_lines() -> None:
+    """兜底切块不能把 ``[state]`` 说明行和 ``VERDICT`` 吞进设备会话。"""
+    sessions = [s for s in extract_steps(LEGACY_LOG) if s["kind"] == "session"]
+    for s in sessions:
+        assert "[state]" not in s["text"]
+        assert "[prepare]" not in s["text"]
+        assert "VERDICT" not in s["text"]
+        assert "Total:" not in s["text"]
+
+
+def test_prompt_fallback_drops_empty_prompts() -> None:
+    """只有提示符、没有命令也没有回显的空段不记录。
+
+    设备在命令之间会补打空提示符；逐段留会得到几十个只有
+    ``admin@dut3>`` 一行的代码块，把报告撑满且毫无信息量。
+    """
+    for s in extract_steps(LEGACY_LOG):
+        if s["kind"] == "session":
+            assert s["text"].strip() not in ("admin@dut3>", "admin@dut3#")
+
+
+def test_markers_win_over_prompts_when_both_present() -> None:
+    """打了标记就按标记切，不能因为回显里有提示符再切一遍。"""
+    sessions = [s for s in extract_steps(REAL_LOG) if s["kind"] == "session"]
+    assert len(sessions) == 2
+    # 标记模式下整段 show 都在一个块里，而不是被提示符切成碎块
+    assert sessions[1]["text"].count("admin@PICOS") <= 4
 
 
 def test_caps_the_step_count_and_says_so() -> None:
@@ -149,46 +223,81 @@ def test_ignores_untagged_case_word_inside_prose() -> None:
 # --------------------------------------------------------------------------
 
 
-def test_renders_session_as_a_fenced_block_with_device_name() -> None:
-    """会话要原样放，带设备名，读者能分清是哪台机器。"""
+def test_renders_all_sessions_in_one_fenced_block() -> None:
+    """用户 m02439：只需要自测过程**一个**代码块。
+
+    早期版本每个会话一个 ```text 块，一份日志里有十几个，读者翻不到重点。
+    现在整节只有一个块，设备之间用 ``----- <设备> -----`` 分隔。
+    """
     out = _render_steps(
         {"verdict": "pass", "suite": "verify_bug18599.py", "steps": extract_steps(REAL_LOG)},
         {},
     )
-    assert "```text dut4" in out
-    assert "error-discard True(MLAG), Physical link is Down(MLAG)" in out
-    # 原文不能加列表前缀，否则贴回去没法核对
-    assert "- admin@PICOS>" not in out
+    assert out.startswith("```text\n")
+    assert out.endswith("\n```")
+    assert out.count("```text") == 1
 
 
-def test_renders_case_lines_as_bullets() -> None:
-    out = _render_steps({"verdict": "pass", "suite": "v.py", "steps": extract_steps(REAL_LOG)}, {})
-    assert "- `[通过]` CASE 3" in out
+def test_sessions_are_split_by_device_not_by_step() -> None:
+    """换设备才打分隔标题；同一台设备的连续段落不重复打。"""
+    out = _render_steps(
+        {
+            "verdict": "pass",
+            "steps": [
+                {"kind": "session", "device": "dut4", "text": "a1"},
+                {"kind": "session", "device": "dut4", "text": "a2"},
+                {"kind": "session", "device": "dut3", "text": "b1"},
+            ],
+        },
+        {},
+    )
+    assert out.count("----- dut4 -----") == 1
+    assert out.count("----- dut3 -----") == 1
+    # 原文顺序保留
+    assert out.index("a1") < out.index("a2") < out.index("b1")
 
 
-def test_renders_tagged_lines_translated() -> None:
-    """老脚本没有会话块，只打 ``[prepare]`` 摘要时仍要翻译成中文。"""
+def test_case_lines_are_not_in_the_block() -> None:
+    """用户 m02445：「第二个选项的也不用」——CASE 清单不进报告。
+
+    判定已经由上一行的「修复验证判定 / 回归判定」给出，再列一遍 CASE
+    只会把读者要看的设备交互挤走。
+    """
+    out = _render_steps(
+        {"verdict": "pass", "suite": "v.py", "steps": extract_steps(REAL_LOG)}, {}
+    )
+    assert "CASE 3" not in out
+    assert "[通过]" not in out
+
+
+def test_tagged_script_lines_are_not_in_the_block() -> None:
+    """脚本自己打的 ``[prepare]`` 摘要也不进报告——要的是设备原文。"""
     out = _render_steps(
         {"verdict": "pass", "steps": [{"kind": "prepare", "text": "connecting dut3"}]}, {}
     )
-    assert "- `[准备]` connecting dut3" in out
+    # 只有脚注没有会话 → 落到缺失分支，而不是把标签行当内容印出来
+    assert "[准备]" not in out
+    assert "connecting dut3" not in out
 
 
-def test_renders_totals_when_present() -> None:
+def test_total_line_is_not_rendered() -> None:
+    """用户 m02445：合计/通过数不用——判定行里已经有结论。"""
     out = _render_steps(
         {"verdict": "pass", "total": 5, "passed": 5, "failed": 0, "skipped": 0,
          "steps": [{"kind": "session", "device": "dut4", "text": "x"}]},
         {},
     )
-    assert "合计 5 例" in out and "通过 5" in out
+    assert "合计" not in out
+    assert "通过 5" not in out
 
 
 def test_says_script_did_not_print_sessions_when_test_ran() -> None:
     """跑了但没打会话 → 说清缺什么、怎么补，而不是留空。"""
     out = _render_steps({"verdict": "pass", "suite": "old_script.py"}, {})
-    assert "没有输出过程记录" in out
+    assert "没有输出设备会话" in out
     assert "`===== CLI SESSION <设备> =====`" in out
-    assert "`PASS CASE`/`FAIL CASE`" in out
+    # 老脚本靠提示符也能被认出来，这条要写明，否则读者以为必须改脚本
+    assert "admin@<设备>>" in out
 
 
 def test_says_no_test_output_when_nothing_ran() -> None:
@@ -196,12 +305,44 @@ def test_says_no_test_output_when_nothing_ran() -> None:
     assert "没有可用的测试节点输出" in out
 
 
-def test_renders_both_suites() -> None:
+def test_budget_caps_the_block_and_says_where_to_look() -> None:
+    """整节行数封顶，超出后注明去哪看全文（不静默丢）。"""
+    huge = "\n".join(f"line {i}" for i in range(200))
     out = _render_steps(
-        {"verdict": "pass", "suite": "v.py", "steps": [{"kind": "state", "text": "a"}]},
-        {"verdict": "pass", "suite": "r.py", "steps": [{"kind": "state", "text": "b"}]},
+        {"verdict": "pass", "steps": [{"kind": "session", "device": "dut4", "text": huge}]}, {}
     )
-    assert "**修复验证**" in out and "**回归验证**" in out
+    assert "中间省略" in out
+    assert "test.log" in out
+    # 封顶后总行数不会失控（围栏 + 上限 + 说明）
+    assert out.count("\n") < 130
+
+
+def test_budget_keeps_both_the_head_and_the_tail() -> None:
+    """裁的时候不能只留开头——结尾才是「改完什么样」。
+
+    现场：一次修 bug 在设备上敲几十条命令，超了 120 行上限后旧实现直接截断，
+    报告最后停在半截的 ``show mlag domain 1`` 表头，「修好没修好」那一行恰好被
+    吃掉。开头（改之前）和结尾（改之后）都必须留。
+    """
+    lines = [f"step {i}" for i in range(200)]
+    lines[0] = "BEFORE: error-discard False"
+    lines[-1] = "AFTER: error-discard True(MLAG)"
+    out = _render_steps(
+        {"verdict": "pass", "steps": [{"kind": "session", "device": "dut4", "text": "\n".join(lines)}]},
+        {},
+    )
+    assert "BEFORE: error-discard False" in out
+    assert "AFTER: error-discard True(MLAG)" in out
+
+
+def test_merges_both_suites_into_the_same_block() -> None:
+    """verify 与 regression 的会话按顺序接进同一个块。"""
+    out = _render_steps(
+        {"verdict": "pass", "steps": [{"kind": "session", "device": "dut4", "text": "verify-side"}]},
+        {"verdict": "pass", "steps": [{"kind": "session", "device": "dut4", "text": "regress-side"}]},
+    )
+    assert out.count("```text") == 1
+    assert out.index("verify-side") < out.index("regress-side")
 
 
 def test_section_five_carries_the_sessions() -> None:
@@ -215,43 +356,21 @@ def test_section_five_carries_the_sessions() -> None:
     head = md.index("## 五、验证与交付")
     section = md[head:]
     assert "### 自测过程" in section
-    assert "```text dut4" in section
+    assert "```text" in section
     assert "Physical link is Down(MLAG)" in section
+    # 原文不能加列表前缀，否则贴回去没法核对
+    assert "- admin@PICOS>" not in section
 
 
-def test_unknown_tag_is_shown_as_is_not_invented() -> None:
-    """认不出的标签只出正文，不编中文标签糊上去。"""
-    out = _render_steps({"verdict": "pass", "steps": [{"kind": "weirdtag", "text": "y"}]}, {})
-    assert "y" in out
-    assert "weirdtag" not in out
-    assert "[未知]" not in out  # 别用占位词冒充翻译
-
-
-def test_suite_as_argv_list_renders_the_script_name() -> None:
-    """suite 是命令列表时不能直接 str()。
-
-    test 能力把 verify_suite 按 argv 存成 list，直接 str() 会在报告里印
-    ``['/path/python.exe', '-E', 'x.py']`` —— 带引号的一坨，读者认不出是哪个脚本。
-    """
-    text = render_summary(
+def test_section_five_works_with_legacy_logs() -> None:
+    """老脚本（无会话标记、只有提示符）端到端也能出内容。"""
+    md = render_summary(
         {
-            "inputs": {"bug_id": "18599", "title": "t"},
-            "verify": {
-                "verdict": "pass",
-                "suite": ["/usr/bin/python3", "-E", "D:/lab/verify_bug18599.py"],
-                "steps": [{"kind": "state", "text": "ae1 -> Up"}],
-            },
+            "inputs": {"bug_id": "18531", "title": "t"},
+            "verify": {"verdict": "pass", "suite": "verify_bug18531.py", "steps": extract_steps(LEGACY_LOG)},
         }
     )
-    assert "`verify_bug18599.py`" in text
-    assert "['/usr/bin/python3'" not in text
-
-
-def test_suite_missing_says_so() -> None:
-    text = render_summary(
-        {
-            "inputs": {"bug_id": "18599", "title": "t"},
-            "verify": {"verdict": "pass", "steps": [{"kind": "state", "text": "x"}]},
-        }
-    )
-    assert "未记录套件" in text
+    section = md[md.index("## 五、验证与交付"):]
+    assert "### 自测过程" in section
+    assert "ESTABLISHED" in section
+    assert "set protocols mlag domain 1 node 0" in section
