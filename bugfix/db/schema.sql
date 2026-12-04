@@ -67,6 +67,8 @@ CREATE TABLE IF NOT EXISTS node_run (
     -- Agent 连续租约过期次数
     lease_expiries    INTEGER NOT NULL DEFAULT 0,
     duration_ms       INTEGER,
+    -- background 节点的外部任务句柄（日志/退出码/pid 路径），跨进程续跑用
+    external_json     TEXT,
     UNIQUE(run_id, node_key, iteration, attempt)
 );
 

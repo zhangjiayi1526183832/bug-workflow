@@ -30,7 +30,7 @@ from ..contracts import (
     TERMINAL_RUN_STATUSES,
 )
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 #: 设计 §5.3：Agent 租约连续过期次数的默认上限。定义里的
 #: ``agent_defaults.max_lease_expiries`` 会覆盖它（见 claim_agent_task）。
@@ -132,7 +132,28 @@ class Store:
             raise StoreError(
                 f"数据库版本 {current} 高于代码期望的 {SCHEMA_VERSION}，拒绝启动"
             )
+        else:
+            self._migrate(cur, current)
+        # 不能写进 schema.sql：老库先执行 schema.sql 时 external_json 还没补上，
+        # 带该列的 partial index 会报 no such column。迁移之后建才安全。
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_node_run_external"
+            " ON node_run(status) WHERE external_json IS NOT NULL"
+        )
         cur.close()
+
+    def _migrate(self, cur: sqlite3.Cursor, current: int) -> None:
+        """把旧库就地升到 SCHEMA_VERSION。
+
+        ``schema.sql`` 用的是 ``CREATE TABLE IF NOT EXISTS``，对已存在的表不会
+        补列——新增列必须在这里显式 ALTER，否则老库读写该列直接报
+        ``no such column``（长期跑着的工作流库就是这么来的）。
+        """
+        if current < 2:
+            cols = {r["name"] for r in cur.execute("PRAGMA table_info(node_run)")}
+            if "external_json" not in cols:
+                cur.execute("ALTER TABLE node_run ADD COLUMN external_json TEXT")
+        self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     # ------------------------------------------------------------ 事件
 
@@ -432,6 +453,7 @@ class Store:
             ("input_json", "input"),
             ("output_json", "output"),
             ("error_json", "error"),
+            ("external_json", "external"),
         ):
             d[dst] = json.loads(d[src]) if d.get(src) else None
         return d
@@ -460,6 +482,27 @@ class Store:
                 "SELECT * FROM node_run WHERE run_id = ?"
                 " ORDER BY started_at IS NULL, started_at, iteration, attempt",
                 (run_id,),
+            )
+            return [self._decode_node(r) for r in cur.fetchall()]
+
+    def set_node_external(
+        self, node_run_id: str, external: dict[str, Any] | None
+    ) -> None:
+        """记录/清除后台任务句柄。句柄落库才能跨进程续跑。"""
+        payload = json.dumps(external, ensure_ascii=False) if external else None
+        with self.tx() as cur:
+            cur.execute(
+                "UPDATE node_run SET external_json = ? WHERE id = ?",
+                (payload, node_run_id),
+            )
+
+    def list_external_node_runs(self, limit: int = 100) -> list[dict[str, Any]]:
+        """所有还挂着后台句柄的 RUNNING 节点，供调度器重启后接着轮询。"""
+        with self.read() as cur:
+            cur.execute(
+                "SELECT * FROM node_run WHERE status = ? AND external_json IS NOT NULL"
+                " ORDER BY started_at, id LIMIT ?",
+                (NodeStatus.RUNNING.value, limit),
             )
             return [self._decode_node(r) for r in cur.fetchall()]
 
@@ -1111,9 +1154,12 @@ class Store:
         now = utcnow()
         failed = requeued = resumed = 0
         with self.tx() as cur:
-            # 1. RUNNING（非 Agent）且无心跳的节点 → FAILED(interrupted)
+            # 1. RUNNING（非 Agent）且**没有后台句柄**的节点 → FAILED(interrupted)
+            #    带句柄的那些不在这里判死：任务在目标机上还在跑，重启后接着轮询
+            #    就行，判 FAILED 等于让人白丢 2~5 小时的编译。
             cur.execute(
-                "SELECT * FROM node_run WHERE status = ?", (NodeStatus.RUNNING.value,)
+                "SELECT * FROM node_run WHERE status = ? AND external_json IS NULL",
+                (NodeStatus.RUNNING.value,),
             )
             for row in cur.fetchall():
                 cur.execute(
@@ -1145,12 +1191,16 @@ class Store:
                 )
                 requeued += 1
 
-            # 3. 后台节点（WAITING_FOR_EXTERNAL）扛不过重启：线程已随进程消失，
-            #    节点在第 1 步已被标 INTERRUPTED，这里把 run 拉回 RUNNING 让它重跑。
-            #    **不能**留在 WAITING_FOR_EXTERNAL：没有任何线程会回来改它，
-            #    而 tick() 只扫 RUNNING，那个 run 就永远不动了。
+            # 3. 后台节点（WAITING_FOR_EXTERNAL）分两种，不能一刀切：
+            #    ① 节点带着 external 句柄：任务在目标机上还在跑，**保持**该状态，
+            #       由调度器按句柄回探——拉回 RUNNING 会让引擎重跑该节点，等于
+            #       再提交一份编译（ISSUE-ORPHAN-EXEC-1 的老问题）。
+            #    ② 没有句柄（线程没来得及落库就崩了）：没有任何线程会回来改它，
+            #       而 tick() 只扫 RUNNING，留在原地就永远不动了，只能拉回重跑。
             cur.execute(
-                "SELECT id FROM workflow_run WHERE status = ?",
+                "SELECT id FROM workflow_run WHERE status = ? AND id NOT IN ("
+                "  SELECT run_id FROM node_run WHERE external_json IS NOT NULL"
+                ")",
                 (RunStatus.WAITING_FOR_EXTERNAL.value,),
             )
             for row in cur.fetchall():

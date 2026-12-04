@@ -402,8 +402,8 @@ def bugfix_pause_run(runtime: RuntimeLike, run_id: str, reason: str = "") -> dic
     **限制**：Runtime 的状态机只允许 ``RUNNING → PAUSED``（见 ``contracts.py``
     的 ``ALLOWED_RUN_TRANSITIONS``）。引擎跑到「需要外部事件」才返回，所以从
     MCP 侧看到的 run 通常已经是 ``WAITING_FOR_AGENT`` 或 ``WAITING_FOR_EXTERNAL``
-    —— 这时暂停会返回 ``STATE_CONFLICT``。后者（后台节点在跑）是硬拒绝：恢复后
-    会再起一份同样的长任务。
+    —— 这时暂停会返回 ``STATE_CONFLICT``。后者（后台节点在跑）是硬拒绝：暂停
+    后再恢复会把同一个节点重新提交一份，等于两份编译写同一棵树。
 
     Returns:
         ``{run_id, status, current_node, reason}``
@@ -420,8 +420,8 @@ def bugfix_resume_run(runtime: RuntimeLike, run_id: str, reason: str = "") -> di
     """恢复运行实例（PAUSED / WAITING_FOR_HUMAN → 继续推进）。
 
     对 ``WAITING_FOR_AGENT`` / ``WAITING_FOR_EXTERNAL`` 的 run 调用不会报错，
-    但也不会推进——前者在等 Harness 领任务，后者在等后台节点跑完，各自会带
-    reason 说明。
+    但也不会推进——前者在等 Harness 领任务，后者在等目标机上的后台任务跑完
+    （调度心跳会去回探，编完自动往下走），各自会带 reason 说明。
     """
     _require_run(runtime, run_id)
     try:

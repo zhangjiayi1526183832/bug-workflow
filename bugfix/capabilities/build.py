@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import posixpath
 import shlex
+from datetime import datetime, timezone
 from typing import Any
 
 from ..contracts import (
@@ -31,6 +32,8 @@ from ..contracts import (
     EvidenceType,
 )
 from ..envfile import env_int
+from ..remotepaths import prepare as prepare_remote_dir
+from . import _bgjob
 from ._exec import ExecResult, ShellRunner, node_timeout_sec
 from .registry import BaseCapability, register
 
@@ -555,6 +558,24 @@ def _as_glob_list(raw: Any) -> list[str]:
     return [str(raw).strip()]
 
 
+def _utcnow() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _elapsed_sec(started_at: Any) -> float:
+    """从 ISO 时间戳算到现在的秒数；算不出就返回 0（不编造耗时）。"""
+    text = str(started_at or "")
+    if not text:
+        return 0.0
+    try:
+        begin = datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=timezone.utc
+        )
+    except ValueError:
+        return 0.0
+    return round((datetime.now(timezone.utc) - begin).total_seconds(), 3)
+
+
 def _summarise_run(results: list[ExecResult]) -> str:
     """把多步执行的尾部日志拼起来，用于失败时给人看。"""
     chunks: list[str] = []
@@ -592,6 +613,249 @@ class BuildRunCapability(BaseCapability):
     name = "build.run"
 
     def run(self, ctx: CapabilityContext, params: dict[str, Any]) -> CapabilityResult:
+        action = str(params.get("action") or "run")
+        if action == "submit":
+            return self._submit(ctx, params)
+        if action == "collect":
+            return self._collect(ctx, params)
+        return self._run_sync(ctx, params)
+
+    # ------------------------------------------------------------ 后台两步
+
+    def _submit(
+        self, ctx: CapabilityContext, params: dict[str, Any]
+    ) -> CapabilityResult:
+        """把编译提交到目标机后台，立刻返回句柄。
+
+        句柄由引擎落进 ``node_run.external_json``：进程重启后按它回探，
+        任务还在跑就接着等，不必从头再编一遍（ISSUE-BUILD-LONG-TASK-1）。
+        """
+        commands = _as_command_list(params.get("command"))
+        if not commands:
+            return CapabilityResult.failure(
+                "MISSING_COMMAND",
+                "build.run 缺少 params.command；构建命令必须来自节点参数（设计 §1.7）",
+                retryable=False,
+            )
+
+        workdir = params.get("workdir") or ctx.workdir
+        timeout = _resolve_timeout(params)
+        env_raw = params.get("env") or {}
+        env: dict[str, str] = {}
+        if isinstance(env_raw, dict):
+            env = {str(k): str(v) for k, v in env_raw.items() if v is not None}
+
+        try:
+            runner = _resolve_runner(ctx, params, timeout)
+        except _NoTarget:
+            return CapabilityResult.failure(
+                "NO_TARGET", "没有可用执行目标（既无 __runner__ 也无 target）", retryable=False
+            )
+
+        busy = self._preflight(ctx, runner, workdir, params)
+        if isinstance(busy, CapabilityResult):
+            return busy
+
+        # 缓存与软链必须在提交前处理：编译一旦在后台跑起来，清 build/ 就是
+        # 在拆别人正在用的地基。
+        global_globs = _as_glob_list(params.get("artifact_globs"))
+        cache_info = _prepare_platform_cache(
+            ctx, runner, str(workdir) if workdir else None, commands, global_globs,
+            timeout=min(timeout, 600),
+            policy=str(params.get("platform_cache") or "auto"),
+        )
+        link_info = _clean_dangling_macro_links(
+            ctx, runner, str(workdir) if workdir else "", timeout=min(timeout, 300)
+        )
+
+        base_dir, err = prepare_remote_dir(runner)
+        if err:
+            return CapabilityResult.failure("REMOTE_DIR_FAILED", err, retryable=True)
+
+        job_name = f"build-{ctx.run_id}-{ctx.node_run_id}"
+        handle, err = _bgjob.start_job(
+            runner,
+            commands=commands,
+            workdir=str(workdir) if workdir else None,
+            base_dir=base_dir,
+            job_name=job_name,
+            timeout=min(timeout, 120),
+        )
+        if err:
+            return CapabilityResult.failure(
+                "BG_SUBMIT_FAILED", err, retryable=True, **cache_info, **link_info
+            )
+        handle["env"] = env
+        handle["artifact_globs"] = _as_glob_list(params.get("artifact_globs"))
+        handle["timeout_sec"] = timeout
+        handle["started_at"] = _utcnow()
+        ctx.log_info(
+            f"[build] 已提交后台编译 pid={handle.get('pid_path')}，"
+            f"日志 {handle['log_path']}"
+        )
+        return CapabilityResult(
+            ok=True,
+            summary=f"编译已提交后台（{len(commands)} 步），等待完成",
+            outputs={
+                "status": "submitted",
+                "handle": handle,
+                "workdir": str(workdir) if workdir else None,
+                "command": commands,
+                **cache_info,
+                **link_info,
+            },
+        )
+
+    def _collect(
+        self, ctx: CapabilityContext, params: dict[str, Any]
+    ) -> CapabilityResult:
+        """回探后台编译：还在跑就返回 pending，结束了就按同步路径的语义收尾。"""
+        handle = params.get("handle") or {}
+        if not isinstance(handle, dict) or not handle.get("exit_path"):
+            return CapabilityResult.failure(
+                "BG_HANDLE_MISSING",
+                "collect 需要 submit 返回的 handle（引擎会把它从 node_run 带回来）",
+                retryable=False,
+            )
+
+        workdir = handle.get("workdir")
+        timeout = int(handle.get("timeout_sec") or _resolve_timeout(params))
+        globs = handle.get("artifact_globs") or []
+        try:
+            runner = _resolve_runner(ctx, params, timeout)
+        except _NoTarget:
+            return CapabilityResult.failure(
+                "NO_TARGET", "没有可用执行目标", retryable=False
+            )
+
+        probe = _bgjob.probe_job(runner, handle)
+        state = probe.get("state")
+        if state in ("running", "unknown"):
+            # unknown 不等于结束：连不上就继续等，判失败会把还在编的任务丢掉。
+            return CapabilityResult(
+                ok=True,
+                summary=f"编译仍在后台执行（{state}）",
+                outputs={"status": "pending", "handle": handle},
+            )
+
+        log_text = _bgjob.read_log_tail(runner, str(handle.get("log_path") or ""))
+        exit_code = probe.get("exit_code")
+        status = "success"
+        if state == "gone":
+            # 进程没了又没写退出码：被 SIGKILL 或机器重启掐掉，结果不可知。
+            status = "lost"
+            exit_code = None
+        elif exit_code not in (None, 0):
+            status = "failed" if exit_code != 124 else "timeout"
+
+        log_ev = self.save_text(
+            ctx,
+            "build.log",
+            log_text or "<后台编译没有留下日志>\n",
+            EvidenceType.LOG,
+            summary=f"构建日志（status={status}）",
+            meta={"status": status, "exit_code": exit_code},
+        )
+        artifacts = self._collect_artifacts(
+            ctx, runner, workdir, _as_glob_list(globs), timeout=min(timeout, 300)
+        )
+        step = {
+            "command": " ".join(handle.get("commands") or []),
+            "exit_code": exit_code,
+            "timed_out": status == "timeout",
+            "duration_ms": 0,
+            "truncated": False,
+        }
+        outputs: dict[str, Any] = {
+            "status": status,
+            "exit_code": exit_code,
+            "log_artifact_id": log_ev.meta["rel_path"],
+            "log_sha256": log_ev.meta["sha256"],
+            "artifacts": artifacts,
+            "artifact_count": len(artifacts),
+            "duration_sec": _elapsed_sec(handle.get("started_at")),
+            "steps": [step],
+            "stdout_tail": (log_text or "")[-2000:],
+            "workdir": workdir,
+            "command": handle.get("commands") or [],
+            "log_path": handle.get("log_path"),
+        }
+
+        if status == "success":
+            return CapabilityResult(
+                ok=True,
+                summary=(
+                    f"构建成功（{len(artifacts)} 个产物，"
+                    f"{outputs['duration_sec']}s）"
+                ),
+                outputs=outputs,
+                evidence=[log_ev],
+                exit_code=0,
+            )
+
+        if status == "lost":
+            return CapabilityResult.failure(
+                "BUILD_LOST",
+                f"后台编译进程已消失但没有留下退出码，结果不可知"
+                f"（日志在 {handle.get('log_path')}）。确认现场后人工重试或 skip_node",
+                retryable=False,
+                **outputs,
+            )
+
+        tail = (log_text or "")[-3000:] or "<无输出>"
+        code = "BUILD_TIMEOUT" if status == "timeout" else "BUILD_FAILED"
+        hint = ""
+        if _looks_like_stale_cache(tail):
+            code = "BUILD_STALE_CACHE"
+            hint = (
+                "；日志里出现 sysroot 路径找不到，通常是 build/ 里残留了"
+                "另一个平台的构建缓存。确认后带 platform_cache=always 重跑"
+            )
+        elif _looks_like_dangling_macro(tail):
+            code = "BUILD_DANGLING_MACROS"
+            hint = "；aclocal 报宏文件不存在，查 m4macros 下的断链后重跑"
+        return CapabilityResult.failure(
+            code,
+            f"构建失败（exit={exit_code}）：{tail}{hint}",
+            retryable=(code not in _NON_RETRYABLE_BUILD),
+            **outputs,
+        )
+
+    def _preflight(
+        self,
+        ctx: CapabilityContext,
+        runner: Any,
+        workdir: Any,
+        params: dict[str, Any],
+    ) -> dict[str, Any] | CapabilityResult:
+        """占用预检。通过返回 busy 字典，不通过直接返回失败的 CapabilityResult。"""
+        busy: dict[str, Any] = {}
+        if str(params.get("preflight_busy") or "auto") == "off":
+            return busy
+        busy = _preflight_workspace(runner, workdir)
+        if busy.get("workspace_busy"):
+            sample = "；".join(busy.get("workspace_processes") or [])
+            return CapabilityResult.failure(
+                "WORKSPACE_BUSY",
+                f"构建目录 {workdir or '<default>'} 已有一份编译在跑"
+                f"（{sample[:300] or '<未取到进程行>'}）。再起一份会变成两棵编译树"
+                "写同一份 build/，第二个只会报「git clone 到非空目录」这类与真实"
+                "原因无关的错（ISSUE-ORPHAN-EXEC-1）。等它跑完用 skip_node 跳过本"
+                "节点，或确认那是别的 worktree 的编译后带 preflight_busy=off 重跑",
+                retryable=False,
+                workdir=str(workdir) if workdir else None,
+                **busy,
+            )
+        if busy.get("workspace_busy") is None:
+            ctx.log_warn(
+                "[build] 无法确认构建目录是否被占用"
+                f"（{busy.get('workspace_probe_error')}），按未被占用继续"
+            )
+        return busy
+
+    def _run_sync(
+        self, ctx: CapabilityContext, params: dict[str, Any]
+    ) -> CapabilityResult:
         commands = _as_command_list(params.get("command"))
         if not commands:
             if params.get("skip_if_no_op"):
@@ -631,27 +895,9 @@ class BuildRunCapability(BaseCapability):
             )
 
         # 别人正在写的树上不能起编译（ISSUE-ORPHAN-EXEC-1），且必须排在清缓存之前。
-        busy: dict[str, Any] = {}
-        if str(params.get("preflight_busy") or "auto") != "off":
-            busy = _preflight_workspace(runner, workdir)
-            if busy.get("workspace_busy"):
-                sample = "；".join(busy.get("workspace_processes") or [])
-                return CapabilityResult.failure(
-                    "WORKSPACE_BUSY",
-                    f"构建目录 {workdir or '<default>'} 已有一份编译在跑"
-                    f"（{sample[:300] or '<未取到进程行>'}）。再起一份会变成两棵编译树"
-                    "写同一份 build/，第二个只会报「git clone 到非空目录」这类与真实"
-                    "原因无关的错（ISSUE-ORPHAN-EXEC-1）。等它跑完用 skip_node 跳过本"
-                    "节点，或确认那是别的 worktree 的编译后带 preflight_busy=off 重跑",
-                    retryable=False,
-                    workdir=str(workdir) if workdir else None,
-                    **busy,
-                )
-            if busy.get("workspace_busy") is None:
-                ctx.log_warn(
-                    "[build] 无法确认构建目录是否被占用"
-                    f"（{busy.get('workspace_probe_error')}），按未被占用继续"
-                )
+        busy = self._preflight(ctx, runner, workdir, params)
+        if isinstance(busy, CapabilityResult):
+            return busy
 
         # 跨平台缓存：build/ 是共用的，换平台后残留的 .d 会让 make 去找
         # 上一份 sysroot（ISSUE-BUILD-STALE-CACHE-1）。必须在执行前处理，

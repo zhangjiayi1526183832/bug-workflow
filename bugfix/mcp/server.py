@@ -309,11 +309,33 @@ def mount_mcp(
 def run_stdio(runtime: Runtime | None = None) -> None:
     """以 stdio 传输运行 MCP Server（阻塞直到 stdin 关闭）。
 
+    除了 MCP 通道本身，还要起一个调度心跳：后台节点（``background: true``）
+    把 run 停在 ``WAITING_FOR_EXTERNAL``，只有 ``tick()`` 会去回探。HTTP 部署
+    由 FastAPI 的 lifespan 起了这个线程，stdio 没有 lifespan——不起的话
+    编译编完了也没人知道，run 就永远停在那里。
+
     Args:
         runtime: 已建好的 Runtime；省略时用环境变量构造（见 :func:`runtime_from_env`）。
     """
+    from ..api.app import DEFAULT_SCHEDULER_INTERVAL, SchedulerThread
+    from ..envfile import env_float
+
     rt = runtime or runtime_from_env()
-    create_server(rt).run(transport="stdio")
+    # 启动自愈：上次进程留下的 RUNNING 节点判失败、过期租约回收。带后台句柄的
+    # 长任务不受影响（store.recover_interrupted 会跳过它们）。
+    try:
+        log.info("启动恢复完成: %s", rt.recover())
+    except Exception:  # 恢复失败不该让 MCP 起不来
+        log.exception("启动恢复失败")
+    interval = env_float("BUGFIX_SCHEDULER_INTERVAL", DEFAULT_SCHEDULER_INTERVAL)
+    scheduler = SchedulerThread(rt, interval) if interval > 0 else None
+    if scheduler is not None:
+        scheduler.start()
+    try:
+        create_server(rt).run(transport="stdio")
+    finally:
+        if scheduler is not None:
+            scheduler.stop()
 
 
 def run_streamable_http(
