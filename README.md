@@ -25,7 +25,7 @@ bugfix/
   db/                schema.sql + store.py
   engine/            engine.py 状态机 / loader.py 定义加载 / gates.py 门禁 / expr.py 表达式 / redact.py 脱敏
   capabilities/      30 个能力实现 + _exec.py ShellRunner + registry.py 注册表
-  mcp/               MCP 工具层（14 个工具，给 Agent 用）
+  mcp/               MCP 工具层（15 个工具，给 Agent 用）
   api/               FastAPI + 单页控制台
 definitions/         工作流 YAML 定义（bug_fix.yaml 是生产定义）
 schemas/             输入与 Agent 结果的 JSON Schema
@@ -213,7 +213,7 @@ tool_timeout_sec = 1800
 
 Linux / macOS 上把 `command` 换成 `<repo>/.venv/bin/python`、路径分隔符换成正斜杠即可。
 
-重启 Codex 后 `codex mcp list` 里能看到 `bugfix`，14 个工具可用：
+重启 Codex 后 `codex mcp list` 里能看到 `bugfix`，15 个工具可用：
 
 | 工具 | 用途 |
 |---|---|
@@ -227,6 +227,7 @@ Linux / macOS 上把 `command` 换成 `<repo>/.venv/bin/python`、路径分隔�
 | `bugfix_get_logs` | 增量拉事件日志（带 `since_seq`） |
 | `bugfix_list_artifacts` / `bugfix_read_artifact` | 列 / 读证据文件 |
 | `bugfix_get_pending_human` / `bugfix_submit_human_action` | 看待办 / 处置（`approve` `reject` `provide_info` `skip_node` `retry_node`） |
+| `bugfix_reload_definitions` | 重载 `definitions/*.yaml`（改完定义不必重启进程） |
 
 用 DSH 的话更省事：`dsh-bundle/` 是一个现成的 bundle，`plugin_manager install_bundle` 装上即可，不用手写上面那段 TOML。详见 [dsh-bundle/README.md](dsh-bundle/README.md)。
 

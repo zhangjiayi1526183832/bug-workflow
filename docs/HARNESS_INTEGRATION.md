@@ -44,7 +44,7 @@ async with Client(
     "http://127.0.0.1:8080/mcp",
     client_info=Implementation(name="my-harness", version="0.1"),
 ) as client:
-    tools = await client.list_tools()      # 14 个工具
+    tools = await client.list_tools()      # 15 个工具
 ```
 
 > 不要用 `app.mount("/mcp", ...)` 自己挂：Starlette 的 `Mount` 匹配不到不带尾斜杠
@@ -266,7 +266,7 @@ bugfix_heartbeat({"task_id": "nr_a1b2c3", "claim_token": "9f8e7d..."})
 
 ## 能力（capability）为什么没有 MCP 工具
 
-你只能看到 14 个工具，全部是**运行管理 / 任务交接 / 产物读取**。像 `build.run`、
+你只能看到 15 个工具，全部是**运行管理 / 任务交接 / 产物读取 / 定义重载**。像 `build.run`、
 `switch.configure`、`inventory.for_arch` 这些能力，**故意没有对应的 MCP 工具**。
 
 原因是设备锁。设备独占在 `bugfix/engine/engine.py:573` 的 `_run_capability` 里抢：

@@ -4078,7 +4078,7 @@ Software Image   : /data/PicOS-9.8.7-fixbug-18897-EC1-bdc7bfe9b1.bin
 
 ## ISSUE-BUILD-LONG-TASK-1：全量编译 3~5 小时，而 build 节点 1 小时超时、MCP 调用 30 分钟超时
 
-**位置**：`definitions/bug_fix.yaml` 的 `build` 节点（`timeout_sec: 3600`）；`dsh-bundle/cordis.patch.yml`（`toolCallTimeoutMs: 1800000`）；`bugfix/engine/engine.py` 的推进模型。
+**位置**：`definitions/bug_fix.yaml` 的 `build` 节点（`timeout_sec` 原 3600，现 21600）；`dsh-bundle/cordis.patch.yml`（`toolCallTimeoutMs: 1800000`）；`bugfix/engine/engine.py` 的推进模型。
 
 **现象**：真跑 bug20861 时暴露——链路上每一环单独看都没问题，合在一起就是跑不完。
 
@@ -4087,7 +4087,7 @@ Software Image   : /data/PicOS-9.8.7-fixbug-18897-EC1-bdc7bfe9b1.bin
 | 层 | 上限 | 出处 |
 | --- | --- | --- |
 | MCP 工具调用 | 30 分钟 | `dsh-bundle/cordis.patch.yml` 的 `toolCallTimeoutMs: 1800000` |
-| build 节点 | 1 小时 | `definitions/bug_fix.yaml` 的 `timeout_sec: 3600` |
+| build 节点 | ~~1 小时~~ → **6 小时** | `definitions/bug_fix.yaml` 的 `timeout_sec`，已从 3600 改成 21600 |
 | 全量 `build.sh` 实测 | 2~5 小时 | 本机历史 7401 秒（2.05 小时，且有全部增量缓存）；worktree 从零 + s5860 无 `BUILD_LITE`，实测已跑 5 小时未完成 |
 
 **为什么这不是「把数字调大」就能解决**
@@ -4116,6 +4116,32 @@ Software Image   : /data/PicOS-9.8.7-fixbug-18897-EC1-bdc7bfe9b1.bin
 1. **异步 build**：`build.run` 提交即返回 `{task_id, log_path}`，引擎进入 `WAITING_FOR_EXTERNAL`，由轮询/回调推进。这是架构级改动，涉及 `contracts.py` 的节点状态机与 `engine` 的推进模型（冻结层）。
 2. **共享构建缓存**：让 worktree 复用主仓库的 `build/`，前提是把 `Makefile`/`.d` 里的绝对路径改成相对路径（`pica8` 侧的改动，按用户 m03224 的「只改业务代码」约束不可行）。
 3. **只编受影响的子树**：改 `pica/sif/mlag/*.cc` 时其实只需要 `make -C os-dev DRIVER` 或 `utils`，几分钟即可出结果。但那样出的不是可刷机镜像，`deploy` 无法验证 —— 属「编译验证」而非「端到端验证」，两种目标要分开设计。
+
+**本轮处置（lead）。**
+
+已落地的部分：build 节点的 `timeout_sec` 从 3600 改成 **21600**（`build.py` 的
+`DEFAULT_TIMEOUT_SEC` 同步，两处必须一致，`test_build_timeout_budget.py` 里有一条
+专锁「定义与默认值相等」）。这把「2~5 小时的编译被 1 小时判死」这条消除了，但
+**没有**消除三层预算互不相容本身：MCP 调用仍是 30 分钟（`dsh-bundle/cordis.patch.yml`
+的 `toolCallTimeoutMs: 1800000`），一次 `bugfix_submit_agent_result` 若触发 build
+仍会先被 30 分钟切断。
+
+根治方向 1（异步 build）本轮**不做**，依据是代码现状而不是排期：
+
+- `bugfix/contracts.py:20-46` 的 `RunStatus` 只有
+  `PENDING / RUNNING / PAUSED / WAITING_FOR_AGENT / WAITING_FOR_HUMAN /
+  WAITING_FOR_REVIEW / FAILED / CANCELLED`，**没有** `WAITING_FOR_EXTERNAL`
+  （全仓 `grep -r WAITING_FOR_EXTERNAL` 零命中），新增枚举值要连带改
+  `ALLOWED_RUN_TRANSITIONS`、`TERMINAL_RUN_STATUSES`，而 `contracts.py` 在冻结层。
+- `bugfix/engine/engine.py:291-333` 的 `advance()` 是 `while True:` 同步循环
+  （注释即「尽可能推进，直到需要等待外部事件」），异步化要把它拆成「提交 / 轮询」
+  两段，`Engine._execute` 的 lease 与 `run_lock`（TTL 300s）语义也要跟着变。
+- 根治方向 2（共享缓存）要改 pica8 侧 `Makefile` 的绝对路径，超出「只改业务代码」
+  的约束；方向 3（只编子树）出不了可刷机镜像，`deploy` 无法验证。
+
+所以本轮维持「人工后台编 + `skip_node` + 从 `deploy` 继续」这条路，并把它的代价
+（build 无自动产物证据、门禁 `build_result` 被跳过）写在这里，等产品定了异步推进
+模型再动。
 
 **已知相关记录**：`definitions/bug_fix.yaml` 的 `build` 节点 `timeout_sec: 3600` 是设计阶段定的，当时按「增量编译」估的；worktree 模型是后来加的，两者没有对齐过。
 
@@ -5548,10 +5574,10 @@ def redact_text(text: str) -> str:
 
 **候选修法（未定）**
 
-- **推荐**：`recover_interrupted` 在改状态前**先记下待清理的 node_run**，由引擎启动时尽力
+- ~~**推荐**~~（本轮未采用，见下）：`recover_interrupted` 在改状态前**先记下待清理的 node_run**，由引擎启动时尽力
   清理它们的进程组（若 `_exec.py` 用 `start_new_session=True` 起的进程，可对整个 pgid 发
   `SIGTERM`）。跨机器（`docker exec` 进容器）时做不到，只能标记。
-- 备选：`build` 这类长任务节点加「先探测上一次的产物/工作目录是否被占用」的前置检查，
+- **备选（本轮已采用，见下）**：`build` 这类长任务节点加「先探测上一次的产物/工作目录是否被占用」的前置检查，
   冲突就报 `WORKSPACE_BUSY` 而不是硬跑。
 - 备选：让 attempt 号带上 owner（`pgid` 或 pid），重复时能识别出「这是上一条命」。
 
@@ -5559,6 +5585,51 @@ def redact_text(text: str) -> str:
 
 清理进程组涉及平台（Linux 进程组）与远程（容器内 pid namespace）两层，且误杀风险高
 （同一 pgid 里可能有用户自己的进程）。需要先把「谁有资格杀谁」定下来。
+
+**lead 的修法（已落地）**：用了「备选：前置占用检查」，`bugfix/capabilities/build.py`：
+
+- 新增 `_preflight_workspace(runner, workdir, timeout)`，复用已有的 `_probe_orphan_build`
+  （`ps -eo pid,ppid,etime,args | grep -F 'build.sh'`），返回三态：
+  `{"workspace_busy": True, "workspace_processes": [...]}` / `{"workspace_busy": None,
+  "workspace_probe_error": ...}` / `{"workspace_busy": False}`。
+- `BuildRunCapability.run()` 在 `_prepare_platform_cache`（清跨平台缓存）**之前**调用它：
+  忙 → 直接 `CapabilityResult.failure("WORKSPACE_BUSY", ..., retryable=False, **busy)`，
+  文案把事故链写进去（「两棵编译树写同一份 `build/`，第二个只会报 git clone 到非空目录」）
+  并给 `preflight_busy=off` 这个显式出口；探测不到 → 只 `log_warn` 放行。
+- `WORKSPACE_BUSY` 加进 `_NON_RETRYABLE_BUILD`：自动重试只会再起一份并发编译，
+  与 ISSUE-BUILD-TIMEOUT-RETRY-1 同一道理。
+
+排在清缓存**之前**是有意的：`_prepare_platform_cache` 会 `rm -rf build/sdk build/arm`，
+在别人正写的树上做这件事本身就是二次破坏。
+
+三态而不是两态，是因为「ps 看不见」既可能是没在跑，也可能是目标机不可达/没有 `ps`
+（`docker exec` 到容器里更常见）。把 None 当 False 会造成「一次探测失败 → 之后每次都
+放行」，把 None 当 True 则会让一次偶发失败把编译永久卡死。所以只告警，把判断留给人。
+
+没采用推荐项（`recover_interrupted` 记 pid 后 killpg）的原因：`node_run` 表没有 pid/pgid 列
+（`bugfix/db/schema.sql`，`SCHEMA_VERSION = 1` 且没有迁移框架），而 `_exec.py` 在 POSIX 侧用的是
+`creationflags=0`，没有 `start_new_session=True`——要杀进程组得先动冻结层的表结构与执行通道，
+且「同一 pgid 里可能有用户自己的进程」这个决策还没定。前置检查不动这两处，却正好堵住
+事故的直接路径（两个 `build.sh` 写同一棵树）。
+
+**用例（新增 `tests/unit/test_build_workspace_busy.py`，9 例）**：
+`test_preflight_reports_busy_when_a_build_is_running`、
+`test_preflight_reports_idle_when_nothing_is_running`、
+`test_preflight_says_unknown_instead_of_idle_when_it_cannot_look`、
+`test_busy_workspace_refuses_to_start_a_second_build`（断言 `error.code`、`retryable is False`、
+文案含 ISSUE 号与进程行）、
+`test_busy_check_runs_before_the_cache_is_touched`（断言没发过 `@@CLEARED@@` 那条命令）、
+`test_busy_workspace_is_not_auto_retried`、`test_free_workspace_still_builds`（正常路径
+`outputs["workspace_busy"] is False`）、`test_unknown_probe_warns_and_keeps_going`、
+`test_preflight_busy_off_skips_the_probe`（断言 `ps_calls() == 0` 且照常编译）。
+
+**变异验证**：①把 `_preflight_workspace` 开头直接 `return {"workspace_busy": False}` →
+5 红（三条探测断言 + 拒绝 + 告警），恢复后 9 passed；②把 `WORKSPACE_BUSY` 那处
+`retryable=False` 改成 `True` → `test_busy_workspace_refuses_to_start_a_second_build` 红，
+恢复后 9 passed。
+
+另外 `tests/integration/test_e2e.py` 的 `FakeShell` 补了一条 `ps -eo` 路由（回空 = 没人编），
+否则 e2e 的 `assert_no_unmatched` 会把这个新命令当成漏匹配。
 
 **仍未覆盖**
 
@@ -5793,7 +5864,7 @@ r = ShellRunner(TargetDef(key="control_local", kind="local"))
 print(r.run("run show version", timeout=30).exit_code)   # WSL 命中时是 0，MSYS 命中时是 127
 ```
 
-**修法建议**（未实施，触碰冻结文件）：
+**修法**（lead 已落地，见下）：
 
 1. 包装器不要用 `$VAR` 回传退出码，改成不依赖变量展开的形式，例如
    `... ; exit $?` 也不行（`$?` 同样会被展开）。可行写法是把整段脚本走 **stdin**
@@ -5801,6 +5872,27 @@ print(r.run("run show version", timeout=30).exit_code)   # WSL 命中时是 0，
 2. 或者 `_resolve_local_shell()` 显式拒绝 `System32\bash.exe`，改选 Git bash
    （`C:\Program Files\Git\bin\bash.exe`）或 winuxcmd，并在找不到时报错而不是
    静默退化成 WSL 启动器。ISSUE-EXEC-ARGV-1 的「仍未覆盖」第 1 条已经点到这个缺口。
+
+**lead 的修法（已落地）**：采用修法建议的第 2 条，把「命中 WSL 启动器」从
+静默接受改成显式拒绝，`bugfix/capabilities/_exec.py` 的 `_resolve_local_shell()`：
+
+- 新增 `_is_wsl_launcher(path)`：`Path(path).resolve().name == "bash.exe"` 且其父目录
+  就是 `%SystemRoot%\System32`。判的是**最终路径**，所以 `PATH` 里绕一圈的别名也能识别。
+- 解析顺序改为 `BUGFIX_LOCAL_SHELL` → `shutil.which("bash")` → 三个 Git bash 常见路径
+  （`C:\Program Files\Git\bin\bash.exe` 等），每一步都跳过 WSL 启动器。
+- 全都不行就 `raise ExecError`，错误文案点名「会把 `$__bugfix_rc` 预展开成空串、
+  退出码 127 静默变 0」并给出 `BUGFIX_LOCAL_SHELL` 这个出口，**不再回退裸 `"bash"`**。
+  原来那句 `or "bash"` 正是本 ISSUE 的成因：裸名会被 `CreateProcess` 的搜索顺序
+  （app 目录 → 当前目录 → `System32` → Windows → PATH）钉在 `System32` 上。
+
+没走第 1 条（改 stdin）的原因：实测 WSL 启动器对 `exit $?`、`exit ${__bugfix_rc}`
+同样预展开，而 `input=script` 走 stdin 虽能保住退出码，但 `\r\n` 会污染命令名（`$'x\r'`），
+还得让所有调用方改传 LF 文本；脚本里真正的 `read` 又会和 stdin 抢管道（ISSUE-EXEC-ARGV-1
+的「考虑过但没采用」已记）。拒绝启动器只动一个函数，且能把「环境不对」变成开跑前就报错。
+
+**用例**（`tests/unit/test_exec_wrap.py`）：`test_wsl_launcher_is_recognised_and_rejected_as_local_shell`、
+`test_forced_wsl_launcher_fails_loudly`（`BUGFIX_LOCAL_SHELL` 指到启动器时必须抛）、
+`test_missing_bash_never_falls_back_to_bare_name`（`which` 与常见路径都空时必须抛）。
 
 **仍未覆盖**：
 
@@ -5861,9 +5953,25 @@ local shell 是 WSL 启动器时，WSL interop 层会**重新注入** Windows �
 **当前绕过方式**（写进 `bug_input`，不是平台修复）：`verify_suite` /
 `regression_suite` 前面加 `-E`。
 
-**修法建议**（未实施，触碰冻结文件）：`ShellRunner` 的 local 分支在 `env` 里显式
+**修法建议**（与 lead 实际做法一致，见下）：`ShellRunner` 的 local 分支在 `env` 里显式
 剔除 `PYTHONHOME` / `PYTHONPATH` / `PYTHONSTARTUP` / `UV_INTERNAL__*`，或整体改成
 「白名单环境 + 必要变量」。能力层跑的是**用户脚本**，不该继承平台自身的解释器环境。
+
+**lead 的修法（已落地）**：`bugfix/capabilities/_exec.py` 新增 `_sanitized_env()`，
+`ShellRunner.run()` 里 `full_env = dict(os.environ)` 换成 `full_env = _sanitized_env()`。
+剔除两类：按名精确的 `_ENV_STRIP_EXACT = ("PYTHONHOME", "PYTHONPATH", "PYTHONSTARTUP")`，
+和按前缀的 `_ENV_STRIP_PREFIXES = ("UV_INTERNAL__",)`（uv 自己的内部变量名不稳定，只能按前缀）。
+
+选「剔除黑名单」而不是「白名单环境」的原因：能力层跑的是**用户脚本**，用户脚本经常要用
+`PATH`、`HOME`、`LANG`、各种 `*_API_KEY`，白名单要么漏配要么逼用户自己补；而这里的问题
+只出在解释器变量上，黑名单能精确切掉且不影响既有脚本。
+
+**用例**：`test_child_env_drops_interpreter_variables`（构造一个带 `PYTHONHOME`/`UV_INTERNAL__X`
+的畸形环境，断言 `_sanitized_env()` 里没有）、`test_local_runner_does_not_inherit_pythonhome`
+（真起进程，把 `PYTHONHOME` 指到别处，断言子进程里读不到）。
+
+**副作用**：`env=` 显式传入的值仍然生效（在 sanitize 之后再 `update`），所以用户想传
+`PYTHONHOME` 依然可以——只是不再**默认**继承平台的。
 
 **仍未覆盖**：
 
@@ -5893,6 +6001,32 @@ local shell 是 WSL 启动器时，WSL interop 层会**重新注入** Windows �
 **修法建议**：加 `Runtime.reload_definitions()`（重扫目录 + `upsert` + 刷新
 `_defs`），并暴露成 `POST /api/definitions/reload` 与 MCP 工具；或在
 `_engine()` 里比对 `yaml_sha256` 与磁盘，不一致就重载。
+
+**lead 的修法（已落地）**：按建议第一条做，三处：
+
+- `bugfix/runtime.py` 新增 `reload_definitions() -> dict[str, Any]`：重扫
+  `definitions_dir` 的 `*.y*ml`（跳过 overlay），逐个 `load_workflow_def` +
+  `upsert_workflow_def`，**整体替换** `self._defs`（不是在旧缓存上合并——删掉的 YAML
+  必须跟着消失，否则「文件已删但还在跑」比不重载更难查），`_default_definition`
+  不在新集合时重置。单个文件坏掉只进 `errors`，不影响其余；一个可用定义都没有时
+  抛错并**保留旧缓存**（宁可继续用旧的，也不能把运行时清空）。返回值带
+  `added` / `changed` / `removed` / `errors` 四个差集，调用方能看出重载到底动了什么。
+- `bugfix/api/app.py` 新增 `POST /api/definitions/reload`，响应体附
+  `definitions_detail`（与 `GET /api/definitions` 同形）。
+- `bugfix/mcp/tools.py` 新增第 15 个工具 `bugfix_reload_definitions`（`server.py`
+  的注册表同步），Agent 不用切 HTTP 就能重载。
+
+没有做「`_engine()` 里比对 `yaml_sha256` 不一致就自动重载」：那会让「改定义」与
+「正在跑的 run」之间产生隐式耦合，同一个 run 的前后两个节点可能跑在不同版本的定义上，
+排查时完全看不出来。现在改成显式动作，重载时机由调用方决定，`def_version` 记的仍是
+建 run 时的事实。
+
+**用例**：`tests/unit/test_api.py::test_reload_definitions_picks_up_yaml_change`
+（改 YAML 的节点名 + order 后 POST，断言 `changed == ["test_flow"]` 且
+`GET /api/definitions` 返回新节点序）、
+`test_reload_definitions_reports_broken_yaml_without_losing_cache`（把 YAML 写坏，
+断言 400 且旧定义仍在）、`tests/unit/test_mcp.py` 的工具总数断言（14 → 15）与
+`bugfix_reload_definitions` 调用断言。
 
 **仍未覆盖**：上次验证过 `file sha256 == db sha256`（`7e007442...`），所以不是
 「没写库」，纯粹是内存缓存。另需注意：重载会改变已存在 run 的后续行为，
@@ -6078,10 +6212,28 @@ params.setdefault("__runner__", ShellRunner(target, default_timeout=default_time
 `test_build_uses_node_budget_when_timeout_not_given` 红
 （`assert [3600] == [7200]`）；恢复后 11 passed。
 
+**② 的口径不一致（lead 已落地：改成开跑前告警，不自动压窗口）。**
+`bugfix/capabilities/deploy.py` 新增 `budget_conflict(timeout, wait_sec, attempts, *, margin=1.2)`：
+`window = wait_sec × attempts`，只有 `window >= timeout / 1.2`（即窗口吃掉预算的 83% 以上）
+才返回 `{"reason": "RECONNECT_WINDOW_EXCEEDS_BUDGET", "timeout_sec", "reconnect_wait_sec",
+"reconnect_attempts", "reconnect_window_sec", "message"}`，否则返回 `{}`。
+接入三处：`run()` 开跑前 `ctx.log_warn`、`DEVICE_NOT_BACK` 的消息尾部、该分支的
+`details["budget_conflict"]`。
+
+只报不压，是因为「压窗口」等于替人决定「等多久算够」——设备重启时间随机型与镜像变，
+猜短了就是「明明会回来却判失败」，比「报错文案不精确」更难查。默认值 300×6 = 1800
+对 deploy 的 1800 会命中；调成 300×2 或 60×10 就不命中（用例 `test_budget_conflict_is_silent_when_window_fits`）。
+
+用例 5 例（`tests/unit/test_deploy_upgrade.py`）：`test_budget_conflict_is_silent_when_window_fits`、
+`test_budget_conflict_reports_window_and_budget`、`test_budget_conflict_sees_the_problem_before_waiting`、
+`test_budget_conflict_is_attached_to_device_not_back`、`test_no_budget_notes_when_the_window_fits`。
+变异（`budget_conflict` 开头直接 `return {}`）→ 3 红，恢复后 26 passed。
+
 **仍未覆盖。** ① `verify_fix` / `regression` 的 `__verify_runner__` 走的是同一条路，
 但本轮只给 build 加了"节点预算优先"的用例，`test.py` 的改动靠既有 71 例回归兜着；
-② `deploy` 的 `timeout_sec` 与 `reconnect_wait_sec × reconnect_attempts` 仍有口径不一致
-（见上文 4173 行那条待定项），本轮没动。
+② 已由上面的 `budget_conflict` 覆盖「发现并告警」，但**没有**替用户自动改参数
+（`definitions/bug_fix.yaml` 里 deploy 仍是 `timeout_sec: 1800` 配 `reconnect_wait_sec: 300`
+× `reconnect_attempts: 6`，每次真刷机都会打一条 warn，这是有意的：等产品定完再改默认值）。
 
 ## ISSUE-BUILD-TIMEOUT-RETRY-1：编译超时后自动重试，在脏现场再起一份编译
 
@@ -6483,4 +6635,13 @@ Type/Age」的输出仍会整段重复贴出。要再省，得引入「列级差
 
 ## 仍未处理（记录在案，未纳入本轮）
 
-无。本轮清单已全部收口。
+以下是本轮**确认未动**的项，原因写在各条正文里，不在这里重复：
+
+- `ISSUE-BUILD-LONG-TASK-1` 的根治方向 1/2/3（异步 build / 共享构建缓存 / 只编子树）：
+  需要产品定推进模型与构建体系，且前两条要动冻结层或 pica8 侧 `Makefile`。
+  可用的绕法（人工后台编 + `skip_node`）仍在，代价见该条正文。
+- `ISSUE-ORPHAN-EXEC-1` 的推荐项（`recover_interrupted` 记 pid/pgid 后 killpg）：
+  要动 `node_run` 表结构（无 pid 列、无迁移框架）与 `_exec.py` 的进程创建方式，
+  且「谁有资格杀谁」未定。已用前置占用检查（`WORKSPACE_BUSY`）堵住事故路径。
+- `ISSUE-ACTIVE-NODE-1` 里「是否按 run 冻结定义版本」这类产品决策：
+  `current_node_title` 已补到 HTTP API，剩下的只是策略选择。
