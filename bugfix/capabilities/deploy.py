@@ -398,6 +398,36 @@ def _resolve_timeout(params: dict[str, Any], default: int | None = None) -> int:
     return value if value > 0 else default
 
 
+def budget_conflict(
+    timeout: int, wait_sec: int, attempts: int, *, margin: float = 1.2
+) -> dict[str, Any]:
+    """探测窗口与节点超时是否相容；不相容时返回说明，相容返回 ``{}``。
+
+    只报警不改行为：把窗口压进预算等于替人决定「等多久算够」，设备重启时间随
+    镜像/型号变，猜错了就是「明明会回来却判失败」（ISSUE-BUILD-NODE-BUDGET-1 ②）。
+    """
+    window = max(0, int(wait_sec)) * max(0, int(attempts))
+    if window <= 0 or timeout <= 0:
+        return {}
+    if window < timeout / margin:
+        return {}
+    return {
+        "reason": "RECONNECT_WINDOW_EXCEEDS_BUDGET",
+        "timeout_sec": timeout,
+        "reconnect_wait_sec": int(wait_sec),
+        "reconnect_attempts": int(attempts),
+        "reconnect_window_sec": window,
+        "message": (
+            f"重连探测窗口 {int(wait_sec)}s × {int(attempts)} 次 = {window}s，"
+            f"已接近/超过节点超时 timeout_sec={timeout}s。"
+            "刷机命令返回后必然在探测阶段被节点超时打断，"
+            "落成 UPGRADE_FAILED / DEVICE_NOT_BACK，与真实原因不符"
+            "（ISSUE-BUILD-NODE-BUDGET-1）。请把 reconnect_wait_sec × "
+            "reconnect_attempts 压到 timeout_sec 的 80% 以内，或调大 timeout_sec"
+        ),
+    }
+
+
 def _first_source(params: dict[str, Any]) -> str | None:
     """从 build 节点的 artifacts 里取要部署的产物路径。
 
@@ -578,6 +608,13 @@ class DeployRunCapability(BaseCapability):
             )
 
         timeout = _resolve_timeout(params)
+        # ISSUE-BUILD-NODE-BUDGET-1 ②：探测窗口超过节点超时就在开头喊一声，
+        # 别等 30 分钟之后落一句「设备没回来」让人去查设备。
+        budget = budget_conflict(
+            timeout, _resolve_wait_sec(params), _resolve_attempts(params)
+        )
+        if budget:
+            ctx.log_warn(f"[deploy] {budget['message']}")
         workdir = params.get("workdir") or ctx.workdir
         try:
             runner = _resolve_runner(ctx, params, timeout)
@@ -784,11 +821,12 @@ class DeployRunCapability(BaseCapability):
 
             if not reconnected:
                 log_ev = self._save_log(ctx, logs, device, "not_reconnected", 0)
+                budget_note = f"；{budget['message']}" if budget else ""
                 return CapabilityResult.failure(
                     "DEVICE_NOT_BACK",
                     f"刷机后 {attempts} 次探测（每次间隔 {reconnect_wait_sec}s，"
                     f"累计 {int(reconnect_waited_sec)}s）都没等到 {device} 的 ssh 恢复。"
-                    "设备可能仍在启动、刷机失败，或需要用串口介入。",
+                    f"设备可能仍在启动、刷机失败，或需要用串口介入{budget_note}",
                     retryable=False,
                     status="device_not_back",
                     device=device,
@@ -796,6 +834,7 @@ class DeployRunCapability(BaseCapability):
                     reconnect_attempts_used=reconnect_attempts_used,
                     reconnect_wait_sec=reconnect_wait_sec,
                     reconnect_waited_sec=round(reconnect_waited_sec, 3),
+                    budget_conflict=budget or None,
                     log_artifact_id=log_ev.meta["rel_path"],
                     log_sha256=log_ev.meta["sha256"],
                     deploy_command=command,

@@ -27,6 +27,7 @@ from bugfix.capabilities.deploy import (
     DEFAULT_RECONNECT_WAIT_SEC,
     RECONNECT_PROBE_CMD,
     DeployRunCapability,
+    budget_conflict,
 )
 from bugfix.capabilities._exec import ExecResult
 from bugfix.contracts import CapabilityContext, EvidenceType
@@ -423,6 +424,104 @@ def test_invalid_reconnect_values_fall_back_to_defaults(tmp_path: Path) -> None:
     result = DeployRunCapability().run(_ctx(tmp_path), params)
     assert result.ok, result.error
     assert recorder.sleeps == [DEFAULT_RECONNECT_WAIT_SEC]
+
+
+# --------------------------------------------------------------------------
+# 探测窗口 vs 节点超时（ISSUE-BUILD-NODE-BUDGET-1 第②条）
+#
+# 两个参数各自独立取值时，「等到一半被节点超时砍掉」会被报成 DEVICE_NOT_BACK，
+# 于是人跑去查设备。这一节锁住「平台至少要把冲突指出来」。
+# --------------------------------------------------------------------------
+
+
+def test_budget_conflict_is_silent_when_window_fits() -> None:
+    """默认 300×6=1800s 与 1800s 预算就是冲突的 —— 这正是那条 ISSUE 说的场景。"""
+    assert budget_conflict(1800, 300, 2) == {}
+    assert budget_conflict(1800, 60, 10) == {}  # 600s < 1500s
+
+
+def test_budget_conflict_reports_window_and_budget() -> None:
+    conflict = budget_conflict(1800, 300, 6)
+    assert conflict["reason"] == "RECONNECT_WINDOW_EXCEEDS_BUDGET"
+    assert conflict["reconnect_window_sec"] == 1800
+    assert conflict["timeout_sec"] == 1800
+    assert "ISSUE-BUILD-NODE-BUDGET-1" in conflict["message"]
+    # 边界附近也要报：1500s 已经是 1800 的 83%
+    assert budget_conflict(1800, 300, 5)["reconnect_window_sec"] == 1500
+
+
+def test_budget_conflict_sees_the_problem_before_waiting(tmp_path: Path) -> None:
+    """冲突要在**开跑前**进日志，而不是等 30 分钟后落一句「设备没回来」。"""
+    messages: list[tuple[str, str]] = []
+    ctx = _ctx(tmp_path)
+    ctx.log = lambda level, message: messages.append((level, message))  # type: ignore[method-assign]
+
+    recorder = _Recorder(
+        {
+            "curl ": _exec("curl", code=0),
+            "setsid nohup": _exec(
+                "sudo upgrade", stdout="__bugfix_upgrade_started__\n", code=0
+            ),
+            "show version": VERSION_OK,
+        },
+        default=_exec("probe", stdout="__bugfix_ready__\n", code=0),
+    )
+    params = _base_params(recorder)
+    params["timeout_sec"] = 600
+    params["reconnect_wait_sec"] = 300
+    params["reconnect_attempts"] = 6  # 1800s 窗口 > 600s 预算
+    DeployRunCapability().run(ctx, params)
+
+    warned = [m for lvl, m in messages if lvl == "warn" and "探测窗口" in m]
+    assert warned, f"没有提前告警，实际日志={messages}"
+
+
+def test_budget_conflict_is_attached_to_device_not_back(tmp_path: Path) -> None:
+    """没等到设备回来时，失败详情要带上冲突说明，人不必自己去算。"""
+    down = _exec("probe", stderr="Connection refused", code=255)
+    recorder = _SequenceRunner(
+        {
+            "curl ": _exec("curl", code=0),
+            "setsid nohup": _exec("sudo upgrade", stderr="Connection reset", code=255),
+            "show version": VERSION_OK,
+        },
+        default=_exec("x", code=0),
+        probe_results=[down],
+    )
+    params = _base_params(recorder)
+    params["timeout_sec"] = 600
+    params["reconnect_wait_sec"] = 300
+    params["reconnect_attempts"] = 2
+    result = DeployRunCapability().run(_ctx(tmp_path), params)
+
+    assert not result.ok
+    assert result.error.code == "DEVICE_NOT_BACK"
+    details = result.error.details or {}
+    assert details["budget_conflict"]["reason"] == "RECONNECT_WINDOW_EXCEEDS_BUDGET"
+    assert "ISSUE-BUILD-NODE-BUDGET-1" in result.error.message
+
+
+def test_no_budget_notes_when_the_window_fits(tmp_path: Path) -> None:
+    """相容时不能到处挂提示：告警一旦成为噪音就再也没人看。"""
+    down = _exec("probe", stderr="Connection refused", code=255)
+    recorder = _SequenceRunner(
+        {
+            "curl ": _exec("curl", code=0),
+            "setsid nohup": _exec("sudo upgrade", stderr="Connection reset", code=255),
+            "show version": VERSION_OK,
+        },
+        default=_exec("x", code=0),
+        probe_results=[down],
+    )
+    params = _base_params(recorder)
+    params["timeout_sec"] = 1800
+    params["reconnect_wait_sec"] = 60
+    params["reconnect_attempts"] = 3
+    result = DeployRunCapability().run(_ctx(tmp_path), params)
+
+    assert not result.ok
+    assert (result.error.details or {}).get("budget_conflict") is None
+    assert "ISSUE-BUILD-NODE-BUDGET-1" not in result.error.message
 
 
 # --------------------------------------------------------------------------
