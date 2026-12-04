@@ -47,7 +47,12 @@ _EXIT_WORKDIR_MISSING = 97
 DEFAULT_TIMEOUT_SEC = 21600
 
 #: 这几种失败重试同一条件仍会失败，或会在脏现场并发再跑一次，只能人工处理。
-_NON_RETRYABLE_BUILD = ("BUILD_TIMEOUT", "BUILD_STALE_CACHE", "BUILD_DANGLING_MACROS")
+_NON_RETRYABLE_BUILD = (
+    "BUILD_TIMEOUT",
+    "BUILD_STALE_CACHE",
+    "BUILD_DANGLING_MACROS",
+    "WORKSPACE_BUSY",
+)
 
 # 产物收集脚本的输出行标记。脚本用 printf 在每行前打这个前缀，
 # 解析器只认带前缀的行——SSH 走 bash -lc（login shell），远端 /etc/profile
@@ -395,6 +400,12 @@ def _timeout_hint(seconds: int) -> str:
 _PROBE_TIMEOUT_SEC = 120
 
 
+def _combined_text(r: Any) -> str:
+    """stdout+stderr 的合并文本；``ExecResult.combined`` 是方法，测试替身是属性。"""
+    combined = getattr(r, "combined", "")
+    return (combined() if callable(combined) else str(combined or "")) or ""
+
+
 def _probe_orphan_build(
     runner: Any, workdir: Any, timeout: int = _PROBE_TIMEOUT_SEC
 ) -> dict[str, Any]:
@@ -419,7 +430,7 @@ def _probe_orphan_build(
     except Exception as exc:  # 目标机不可达/无 ps：观测不到就说观测不到
         return {"orphan_unknown": True, "orphan_error": str(exc)[:200]}
 
-    text = (r.combined() or "") if hasattr(r, "combined") else ""
+    text = _combined_text(r)
     if not getattr(r, "ok", True):
         return {"orphan_unknown": True, "orphan_error": (text or "ps 探测失败")[:200]}
 
@@ -432,6 +443,29 @@ def _probe_orphan_build(
         "orphan_processes": procs[:5],
         "orphan_unknown": False,
     }
+
+
+def _preflight_workspace(
+    runner: Any, workdir: Any, timeout: int = _PROBE_TIMEOUT_SEC
+) -> dict[str, Any]:
+    """起编译前确认同一棵树上没有另一份编译（ISSUE-ORPHAN-EXEC-1）。
+
+    容器内 args 只有 ``bash ./build.sh s5860``，判断不了是不是这个 worktree，
+    所以命中即拒绝，另留 ``preflight_busy=off`` 让人放行。
+    """
+    probe = _probe_orphan_build(runner, workdir, timeout)
+    if probe.get("orphan_running"):
+        return {
+            "workspace_busy": True,
+            "workspace_processes": probe.get("orphan_processes") or [],
+        }
+    if probe.get("orphan_unknown"):
+        # None 与「确认空闲」的 False 分开：看不到不等于没在跑，但也不该卡死编译。
+        return {
+            "workspace_busy": None,
+            "workspace_probe_error": probe.get("orphan_error") or "ps 探测失败",
+        }
+    return {"workspace_busy": False}
 
 
 def _timeout_hint(seconds: int, probe: dict[str, Any] | None = None) -> str:
@@ -596,6 +630,29 @@ class BuildRunCapability(BaseCapability):
                 "NO_TARGET", "没有可用执行目标（既无 __runner__ 也无 target）", retryable=False
             )
 
+        # 别人正在写的树上不能起编译（ISSUE-ORPHAN-EXEC-1），且必须排在清缓存之前。
+        busy: dict[str, Any] = {}
+        if str(params.get("preflight_busy") or "auto") != "off":
+            busy = _preflight_workspace(runner, workdir)
+            if busy.get("workspace_busy"):
+                sample = "；".join(busy.get("workspace_processes") or [])
+                return CapabilityResult.failure(
+                    "WORKSPACE_BUSY",
+                    f"构建目录 {workdir or '<default>'} 已有一份编译在跑"
+                    f"（{sample[:300] or '<未取到进程行>'}）。再起一份会变成两棵编译树"
+                    "写同一份 build/，第二个只会报「git clone 到非空目录」这类与真实"
+                    "原因无关的错（ISSUE-ORPHAN-EXEC-1）。等它跑完用 skip_node 跳过本"
+                    "节点，或确认那是别的 worktree 的编译后带 preflight_busy=off 重跑",
+                    retryable=False,
+                    workdir=str(workdir) if workdir else None,
+                    **busy,
+                )
+            if busy.get("workspace_busy") is None:
+                ctx.log_warn(
+                    "[build] 无法确认构建目录是否被占用"
+                    f"（{busy.get('workspace_probe_error')}），按未被占用继续"
+                )
+
         # 跨平台缓存：build/ 是共用的，换平台后残留的 .d 会让 make 去找
         # 上一份 sysroot（ISSUE-BUILD-STALE-CACHE-1）。必须在执行前处理，
         # 不能等到失败再补救——那时已经白跑了几十分钟。
@@ -683,6 +740,7 @@ class BuildRunCapability(BaseCapability):
             "stdout_tail": results[-1].tail(2000) if results else "",
             "workdir": str(workdir) if workdir else None,
             "command": commands,
+            **busy,
             **cache_info,
             **link_info,
         }

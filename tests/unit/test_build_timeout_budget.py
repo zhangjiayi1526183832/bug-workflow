@@ -149,6 +149,9 @@ def test_timeout_build_exposes_the_probe_result(tmp_path):
     from bugfix.contracts import CapabilityContext
 
     class _Runner:
+        def __init__(self):
+            self.ps_calls = 0
+
         def run(self, command, *, timeout=None, workdir=None, env=None):
             class _R:
                 pass
@@ -167,12 +170,16 @@ def test_timeout_build_exposes_the_probe_result(tmp_path):
                 r.tail = lambda n=3000: "[命令超时]"
                 return r
             if "ps -eo" in command:
+                # 第一次是起编译前的占用探测：此刻还没人编，得放行；
+                # 超时后的回探才看见孤儿——这条用例要走的正是这条完整路径。
+                self.ps_calls += 1
+                text = "" if self.ps_calls == 1 else _ORPHAN_PS
                 r.exit_code = 0
                 r.timed_out = False
-                r.stdout = _ORPHAN_PS
+                r.stdout = text
                 r.ok = True
-                r.combined = lambda: _ORPHAN_PS
-                r.tail = lambda n=3000: _ORPHAN_PS
+                r.combined = lambda: text
+                r.tail = lambda n=3000: text
                 return r
             r.exit_code = 0
             r.timed_out = False

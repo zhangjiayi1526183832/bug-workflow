@@ -257,7 +257,11 @@ def _make_fake_shell(state: dict[str, list], config: dict[str, Any]) -> type:
             if "show interface brief" in text:
                 return res(0, "SW1# show interface brief\nEth1  Designated  Forwarding\n")
 
-            # --- 3. build.run：先跑构建命令，再跑产物收集脚本
+            # --- 3. build.run：先看有没有别人在编，再跑构建命令，最后收集产物
+            # 占用探测（ISSUE-ORPHAN-EXEC-1）在起编译之前跑。假环境没有进程，
+            # 回空即「这棵树没人用」。
+            if "ps -eo" in text:
+                return res(0, "")
             if "compgen -G" in text:
                 return res(0, f"@@ART@@out.bin\t8\t{SHA_C}\t1700000000\n")
             if "make" in text:
