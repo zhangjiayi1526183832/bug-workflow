@@ -4111,7 +4111,7 @@ Software Image   : /data/PicOS-9.8.7-fixbug-18897-EC1-bdc7bfe9b1.bin
 
 这条路走的是平台自己的 `skip_node` 语义，不是偷偷改库，代价是 build 节点没有自动产物证据（`artifacts` 为空、门禁 `build_result` 被跳过）。
 
-**根治方向（需产品定，本轮不做）**
+**根治方向**（方向 1 已落地，见文末「lead 的修法」；2/3 仍需产品定）
 
 1. **异步 build**：`build.run` 提交即返回 `{task_id, log_path}`，引擎进入 `WAITING_FOR_EXTERNAL`，由轮询/回调推进。这是架构级改动，涉及 `contracts.py` 的节点状态机与 `engine` 的推进模型（冻结层）。
 2. **共享构建缓存**：让 worktree 复用主仓库的 `build/`，前提是把 `Makefile`/`.d` 里的绝对路径改成相对路径（`pica8` 侧的改动，按用户 m03224 的「只改业务代码」约束不可行）。
@@ -4139,9 +4139,50 @@ Software Image   : /data/PicOS-9.8.7-fixbug-18897-EC1-bdc7bfe9b1.bin
 - 根治方向 2（共享缓存）要改 pica8 侧 `Makefile` 的绝对路径，超出「只改业务代码」
   的约束；方向 3（只编子树）出不了可刷机镜像，`deploy` 无法验证。
 
-所以本轮维持「人工后台编 + `skip_node` + 从 `deploy` 继续」这条路，并把它的代价
-（build 无自动产物证据、门禁 `build_result` 被跳过）写在这里，等产品定了异步推进
-模型再动。
+**lead 的修法（已落地，2026-12-04）**
+
+根治方向 1 实现完了：`RunStatus` 新增 `WAITING_FOR_EXTERNAL`，能力节点可以声明
+`background: true`，引擎把 `cap.run` 丢进 daemon 线程，run 立刻让出推进租约返回。
+`definitions/bug_fix.yaml` 的 `build` 节点已声明 `background: true`。
+
+改到的位置：
+
+- `bugfix/contracts.py`：`RunStatus.WAITING_FOR_EXTERNAL`；`ALLOWED_RUN_TRANSITIONS`
+  加 `RUNNING → WAITING_FOR_EXTERNAL`，以及
+  `WAITING_FOR_EXTERNAL → {RUNNING, WAITING_FOR_HUMAN, FAILED, CANCELLED}`；`NodeDef.background`。
+- `bugfix/engine/loader.py`：解析 `background`，非 bool 报错，非 capability 节点报错。
+- `bugfix/engine/engine.py`：`_start_background` / `_background_worker` /
+  `_run_background_node`。`_execute` 的 capability 分支命中 `node.background` 时
+  直接返回 `WAITING_FOR_EXTERNAL` 的 `RunOutcome`。
+- `bugfix/runtime.py`：`_engine()` 注入 `_on_background_done`，后台节点跑完回调
+  `advance_run` 接回调度（拿不到租约时重试 30 次，避免与主线程释放租约的瞬间撞车）；
+  `pause_run` 对 `WAITING_FOR_EXTERNAL` 直接拒绝。
+- `bugfix/db/store.py`：`recover_interrupted()` 新增第 3 步，把重启后仍停在
+  `WAITING_FOR_EXTERNAL` 的 run 拉回 `RUNNING`，返回 `resumed_external`。
+- `bugfix/api/static/index.html`、`README.md`、`bugfix/mcp/tools.py`：状态名、着色、
+  脉动、暂停按钮、文档口径。
+
+三个设计取舍值得记下来：
+
+1. **不给 `WAITING_FOR_EXTERNAL → PAUSED`**。暂停后恢复会让同一个节点再起一份，
+   正好撞回 ISSUE-ORPHAN-EXEC-1（两份编译写同一棵 `build/`）。要停就 cancel。
+2. **先改状态再起线程**（`_start_background`）。反过来的话，线程极快跑完时会把
+   `RUNNING` 撞成 `WAITING_FOR_EXTERNAL → RUNNING` 打在 `RUNNING` 上，抛非法状态转移。
+3. **`recover_interrupted` 必须把 `WAITING_FOR_EXTERNAL` 拉回 `RUNNING`**。后台线程
+   随进程消失，而 `tick()` 只扫 `RUNNING`，不拉回来那个 run 就永远不动了。
+
+用例：`tests/unit/test_node_background.py`（12 例，含变异验证）、
+`tests/unit/test_external_status_ui.py`（4 例，锁前端接线）、
+`tests/integration/test_e2e.py` 的驱动循环新增 `WAITING_FOR_EXTERNAL` 分支。
+变异验证：删掉 `_execute` 里的 background 分支 → 用例全挂且会挂住（同步跑）；
+删掉 `recover_interrupted` 第 3 步 → `resumed_external` 断言红；
+放开 loader 的类型校验 → 非 capability 用例红；
+放开 `pause_run` 的拒绝 → 报的是「非法状态转移」而不是「后台执行」。
+
+**仍未覆盖**：后台节点是**进程内**线程，引擎进程一退就没了（重启后整段重跑，不做
+断点续编）；跨机器的长任务（`docker exec` 到编译机里的编译）仍在那个线程的调用栈里，
+只是不再占 MCP 调用。要真正做到「编完再回来看」，得把 `build.run` 换成提交+轮询的
+外部任务形态，那是方向 1 的后半段，没做。
 
 **已知相关记录**：`definitions/bug_fix.yaml` 的 `build` 节点 `timeout_sec: 3600` 是设计阶段定的，当时按「增量编译」估的；worktree 模型是后来加的，两者没有对齐过。
 
@@ -6637,9 +6678,9 @@ Type/Age」的输出仍会整段重复贴出。要再省，得引入「列级差
 
 以下是本轮**确认未动**的项，原因写在各条正文里，不在这里重复：
 
-- `ISSUE-BUILD-LONG-TASK-1` 的根治方向 1/2/3（异步 build / 共享构建缓存 / 只编子树）：
-  需要产品定推进模型与构建体系，且前两条要动冻结层或 pica8 侧 `Makefile`。
-  可用的绕法（人工后台编 + `skip_node`）仍在，代价见该条正文。
+- `ISSUE-BUILD-LONG-TASK-1` 的根治方向 2/3（共享构建缓存 / 只编子树）：
+  需要产品定构建体系，且方向 2 要改 pica8 侧 `Makefile` 的绝对路径。
+  方向 1（异步 build）已落地，见该条正文的「lead 的修法」。
 - `ISSUE-ORPHAN-EXEC-1` 的推荐项（`recover_interrupted` 记 pid/pgid 后 killpg）：
   要动 `node_run` 表结构（无 pid 列、无迁移框架）与 `_exec.py` 的进程创建方式，
   且「谁有资格杀谁」未定。已用前置占用检查（`WORKSPACE_BUSY`）堵住事故路径。
