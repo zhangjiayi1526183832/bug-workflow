@@ -32,6 +32,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Any
 
@@ -263,7 +264,10 @@ def _make_fake_shell(state: dict[str, list], config: dict[str, Any]) -> type:
             if "ps -eo" in text:
                 return res(0, "")
             if "compgen -G" in text:
-                return res(0, f"@@ART@@out.bin\t8\t{SHA_C}\t1700000000\n")
+                # mtime 取「刚刚」：产物比任务开始还旧会被判
+                # BUILD_ARTIFACT_STALE（旧镜像刷上去就是旧固件）。
+                fresh = str(int(time.time()))
+                return res(0, f"@@ART@@out.bin\t8\t{SHA_C}\t{fresh}\n")
             # 后台任务（bugfix/capabilities/_bgjob.py）：提交、回探、读日志。
             # 回探一律答「已完成 exit=0」——这里验的是引擎的状态流转，不是
             # 目标机上的真实时序（真时序在 test_build_background_job 里）。

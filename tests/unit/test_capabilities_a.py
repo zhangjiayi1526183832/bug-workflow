@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import shlex
 import shutil
+import time
 from pathlib import Path
 from typing import Any
 
@@ -470,7 +471,9 @@ def test_build_artifacts_parse_tab_separated_output(tmp_path: Path) -> None:
     """
     ctx = _ctx(tmp_path)
     # 解析器只认 @@ART@@ 前缀行（见 ISSUE-BUILD-MOTD-1），假输出也要带前缀。
-    line = "@@ART@@a.bin\t3\tabc123\t1700000000\n"
+    # mtime 取「现在」：比任务开始还旧的产物会被判 BUILD_ARTIFACT_STALE。
+    fresh = str(int(time.time()))
+    line = f"@@ART@@a.bin\t3\tabc123\t{fresh}\n"
     # 构建命令按精确文本匹配；产物收集脚本较长且不该被写死，用 default 兜底
     runner = FakeRunner(
         {"make -j8": _exec("make -j8", stdout="built ok\n")},
@@ -495,7 +498,7 @@ def test_build_artifacts_parse_tab_separated_output(tmp_path: Path) -> None:
             "artifact_id": "",
             "size": 3,
             "sha256": "abc123",
-            "mtime": "1700000000",
+            "mtime": fresh,
         }
     ]
     assert result.outputs["artifact_count"] == 1
@@ -520,7 +523,7 @@ def test_build_artifacts_ignores_login_banner_noise(tmp_path: Path) -> None:
         "IP address: \t192.0.2.16\n"
         "\n"
     )
-    real = "@@ART@@build/PicOS-x86h.bin\t327317797\t548f310a\t1795660993\n"
+    real = f"@@ART@@build/PicOS-x86h.bin\t327317797\t548f310a\t{int(time.time())}\n"
     runner = FakeRunner(
         {"make -j8": _exec("make -j8", stdout="built ok\n")},
         default=_exec("", stdout=motd + real),

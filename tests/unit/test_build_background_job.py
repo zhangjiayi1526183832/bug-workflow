@@ -48,6 +48,7 @@ class _Runner:
         probe_ok: bool = True,
         tail_stdout: str = "build ok\n",
         tail_ok: bool = True,
+        stop_stdout: str = _bgjob._TERMED_MARK + "\n",
         raise_on: str = "",
     ) -> None:
         self.commands: list[str] = []
@@ -57,6 +58,7 @@ class _Runner:
         self.probe_ok = probe_ok
         self.tail_stdout = tail_stdout
         self.tail_ok = tail_ok
+        self.stop_stdout = stop_stdout
         self.raise_on = raise_on
 
     def run(self, command, *, timeout=None, workdir=None, env=None, check_ssh=False):
@@ -65,6 +67,8 @@ class _Runner:
             raise RuntimeError("连接被重置")
         if "setsid nohup" in command:
             return _R(command, 0 if self.submit_ok else 1, self.submit_stdout, "" if self.submit_ok else "boom")
+        if "kill -TERM" in command:
+            return _R(command, 0, self.stop_stdout)
         if "__bugfix_job_done__" in command or "__bugfix_job_alive__" in command:
             return _R(command, 0 if self.probe_ok else 1, self.probe_stdout)
         if "tail -c" in command:
@@ -201,3 +205,46 @@ def test_read_log_tail_is_empty_when_it_fails_but_does_not_raise():
     assert _bgjob.read_log_tail(_Runner(tail_ok=False), "/x/b.log") == ""
     assert _bgjob.read_log_tail(_Runner(raise_on="tail -c"), "/x/b.log") == ""
     assert _bgjob.read_log_tail(_Runner(), "") == ""
+
+
+# ------------------------------------------------------------------ 终止
+
+
+def test_stop_job_kills_the_whole_process_group():
+    """只杀 bash 会留下 docker exec / make 继续写 build/。"""
+    runner = _Runner()
+    outcome = _bgjob.stop_job(runner, HANDLE)
+
+    assert outcome["stopped"] is True
+    assert outcome["state"] == "termed"
+    script = runner.commands[0]
+    assert 'kill -TERM -"$pid"' in script, "必须打进程组（-pid），不是单个 pid"
+    assert "kill -KILL" in script, "TERM 不走就要 KILL 兜底"
+
+
+def test_stop_job_escalates_to_kill_when_the_grace_period_expires():
+    runner = _Runner(stop_stdout=_bgjob._KILLED_MARK + "\n")
+    outcome = _bgjob.stop_job(runner, HANDLE, grace_sec=0)
+    assert outcome == {"stopped": True, "state": "killed", "message": "已停止后台任务（killed）"}
+
+
+def test_stop_job_says_already_when_the_task_finished_first():
+    """跑完了没必要再杀，也不能报成失败。"""
+    outcome = _bgjob.stop_job(_Runner(stop_stdout=_bgjob._ALREADY_MARK + "\n"), HANDLE)
+    assert outcome["stopped"] is False
+    assert outcome["state"] == "already"
+
+
+def test_stop_job_copes_with_a_missing_or_bogus_pid_file():
+    """pid 文件没写下来（提交后立刻崩）也要给个明确结论，不能卡住取消。"""
+    assert _bgjob.stop_job(_Runner(stop_stdout=_bgjob._NO_PID_MARK + "\n"), HANDLE)["state"] == "nopid"
+    assert _bgjob.stop_job(_Runner(), {"log_path": "l"})["state"] == "nopid"
+    unreadable = _bgjob.stop_job(_Runner(stop_stdout="just noise\n"), HANDLE)
+    assert unreadable["state"] == "unknown"
+    assert unreadable["stopped"] is False
+
+
+def test_stop_job_turns_a_dead_channel_into_a_readable_reason():
+    outcome = _bgjob.stop_job(_Runner(raise_on="kill -TERM"), HANDLE)
+    assert outcome["state"] == "unknown"
+    assert "连接被重置" in outcome["message"]

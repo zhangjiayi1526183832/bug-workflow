@@ -37,6 +37,10 @@ version: 1
 defaults:
   # 重试之间不真等：这里验的是「重试会重新提交」，不是退避策略。
   backoff_sec: [0, 0]
+  # 回探退避也关掉：这些用例要「每 tick 都真去问一次」，
+  # 退避本身单独在 tests/unit/test_external_poll_backoff.py 里验。
+  external_poll_initial_sec: 0
+  external_poll_max_sec: 0
 targets:
   local: {kind: local}
 nodes:
@@ -78,6 +82,7 @@ class _Slow:
     def __init__(self) -> None:
         self.submits = 0
         self.polls = 0
+        self.stops = 0
         self.pending = True
         #: collect 依次返回的结果；用完之后一律成功。
         self.results: list[CapabilityResult] = []
@@ -105,6 +110,11 @@ class _Slow:
             if self.results:
                 return self.results.pop(0)
             return self.result
+        if action == "stop":
+            self.stops += 1
+            return CapabilityResult(
+                ok=True, summary="已停止", outputs={"stopped": True, "state": "termed"}
+            )
         raise AssertionError(f"非后台路径不该被调用: action={action!r}")
 
 
@@ -322,3 +332,4 @@ def test_cancel_stops_the_job_from_resuming(runtime: Runtime, slow: _Slow):
     runtime.tick()
 
     assert runtime.get_run(run["id"])["status"] == "CANCELLED"
+    assert slow.stops == 1, "取消要真去停目标机上那份任务，不能只改状态"
