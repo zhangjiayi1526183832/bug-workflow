@@ -9,17 +9,22 @@
 
 from __future__ import annotations
 
+import os
 import shlex
+from pathlib import Path
 
 import pytest
 
+from bugfix.capabilities import _exec
 from bugfix.capabilities._exec import (
     LOGIN_SHELL_LOGIN,
     LOGIN_SHELL_NONE,
     LOGIN_SHELL_PLAIN,
     ExecError,
     ShellRunner,
+    _is_wsl_launcher,
     _resolve_local_shell,
+    _sanitized_env,
     _strip_marks,
     _wrap_with_marks,
 )
@@ -233,6 +238,88 @@ def test_local_runner_propagates_exit_code() -> None:
     result = runner.run('X=1; echo hi; exit 42', timeout=60)
     assert result.exit_code == 42
     assert "hi" in result.stdout
+
+
+# --------------------------------------------------------------------------
+# 锁住 ISSUE-EXEC-WSL-EXITCODE-1：127 不能再被静默抹成 0
+#
+# 上面几条证明「选对了 bash」时脚本是对的；这几条证明「选错了」时**不会**
+# 悄悄成功。两者缺一不可：本缺陷的危害正是失败被报成成功。
+# --------------------------------------------------------------------------
+
+
+def test_wsl_launcher_is_recognised_and_rejected_as_local_shell() -> None:
+    """System32 的 bash.exe 必须被认出来，且绝不能被选作本地 shell。"""
+    wsl = str(Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "bash.exe")
+    if not Path(wsl).is_file():
+        pytest.skip("这台机器没有 WSL 启动器")
+    assert _is_wsl_launcher(wsl) is True
+    # 解析结果不能是启动器
+    assert _is_wsl_launcher(_resolve_local_shell()) is False
+
+
+def test_forced_wsl_launcher_fails_loudly(monkeypatch: pytest.MonkeyPatch) -> None:
+    """显式指定 WSL 启动器时必须报错，而不是退回一个会把退出码抹平的模式。"""
+    wsl = str(Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "bash.exe")
+    if not Path(wsl).is_file():
+        pytest.skip("这台机器没有 WSL 启动器")
+    monkeypatch.setenv("BUGFIX_LOCAL_SHELL", wsl)
+    monkeypatch.setattr(_exec, "_LOCAL_SHELL", None)
+    with pytest.raises(ExecError) as exc:
+        _resolve_local_shell()
+    assert "ISSUE-EXEC-WSL-EXITCODE-1" in str(exc.value)
+
+
+def test_missing_bash_never_falls_back_to_bare_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    """一个 bash 都找不到时必须报错 —— 裸 ``"bash"`` 会命中 System32 的启动器。"""
+    monkeypatch.setattr(_exec, "_LOCAL_SHELL", None)
+    monkeypatch.setattr(_exec.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(_exec, "_COMMON_BASH_PATHS", ())
+    monkeypatch.delenv("BUGFIX_LOCAL_SHELL", raising=False)
+    with pytest.raises(ExecError) as exc:
+        _resolve_local_shell()
+    assert "退出码" in str(exc.value)
+
+
+def test_local_runner_reports_nonzero_exit_for_unknown_command() -> None:
+    """defect 的直接复现：命令不存在时退出码必须是 127，不能是 0。
+
+    run_37d58bbb9c544605 的 reproduce 节点 8 步全部 ``exit_code=0`` 而 stderr
+    是 ``run: command not found``，判据据此认为「执行过」，于是 8 步一步没到设备
+    却报了 8/8。
+    """
+    runner = ShellRunner(_local_target())
+    result = runner.run("nosuchcmd_bugfix_probe", timeout=60)
+    assert result.exit_code == 127, f"stderr={result.stderr!r}"
+    assert "command not found" in result.stderr or "not found" in result.stderr
+
+
+# --------------------------------------------------------------------------
+# 锁住 ISSUE-EXEC-PYTHONHOME-1：平台自己的解释器环境不能带进用户脚本
+# --------------------------------------------------------------------------
+
+
+def test_child_env_drops_interpreter_variables(monkeypatch: pytest.MonkeyPatch) -> None:
+    """父进程带进来的 PYTHONHOME 一族必须被子进程环境剔除。"""
+    monkeypatch.setenv("PYTHONHOME", r"C:\uv\python\cpython-3.12")
+    monkeypatch.setenv("PYTHONPATH", r"C:\uv\python\cpython-3.12\Lib")
+    monkeypatch.setenv("PYTHONSTARTUP", r"C:\startup.py")
+    monkeypatch.setenv("UV_INTERNAL__PYTHONHOME", r"C:\uv\python\cpython-3.12")
+    monkeypatch.setenv("BUGFIX_KEEP_ME", "yes")
+
+    env = _sanitized_env()
+    for gone in ("PYTHONHOME", "PYTHONPATH", "PYTHONSTARTUP", "UV_INTERNAL__PYTHONHOME"):
+        assert gone not in env, f"{gone} 不该被继承"
+    assert env["BUGFIX_KEEP_ME"] == "yes", "无关变量必须原样保留"
+
+
+def test_local_runner_does_not_inherit_pythonhome(monkeypatch: pytest.MonkeyPatch) -> None:
+    """真跑一次：脚本里读到的 ``$PYTHONHOME`` 必须是空。"""
+    monkeypatch.setenv("PYTHONHOME", r"C:\uv\python\cpython-3.12")
+    runner = ShellRunner(_local_target())
+    result = runner.run('echo "PH=[$PYTHONHOME]"', timeout=60)
+    assert result.exit_code == 0
+    assert "PH=[]" in result.stdout
 
 
 # --------------------------------------------------------------------------

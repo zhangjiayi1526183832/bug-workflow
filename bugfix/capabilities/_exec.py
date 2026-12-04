@@ -58,18 +58,86 @@ _TAIL_KEEP = 800_000
 _LOCAL_SHELL: str | None = None
 
 
-def _resolve_local_shell() -> str:
-    """解析本地 shell 的绝对路径，解析不到时回落 ``"bash"``。
+#: 已知的「真 bash」位置，``shutil.which`` 命中启动器时按序回退。
+_COMMON_BASH_PATHS = (
+    r"C:\Program Files\Git\bin\bash.exe",
+    r"C:\Program Files\Git\usr\bin\bash.exe",
+    r"C:\Program Files (x86)\Git\bin\bash.exe",
+)
 
-    注意：这里**不**判断命中的是不是 WSL 启动器。若 ``shutil.which("bash")``
-    本身就指向启动器，那么裸 ``"bash"`` 也会命中同一个文件（System32 在 PATH
-    前面），换回裸名只会让行为更难预测而不解决问题。真正的解法是让用户把
-    一个真正的 bash 放在 PATH 上（本机是 MSYS bash，命中正确）。
+
+def _is_wsl_launcher(path: str | None) -> bool:
+    """``path`` 是不是 WSL 启动器 ``%SystemRoot%\\System32\\bash.exe``。"""
+    if not path:
+        return False
+    try:
+        p = Path(path).resolve()
+    except OSError:
+        return False
+    if p.name.lower() != "bash.exe":
+        return False
+    root = os.environ.get("SystemRoot") or r"C:\Windows"
+    try:
+        return p.parent == (Path(root) / "System32").resolve()
+    except OSError:
+        return False
+
+
+def _resolve_local_shell() -> str:
+    """解析本地 shell 的绝对路径；找不到真 bash 就报错，不静默退化。
+
+    ``%SystemRoot%\\System32\\bash.exe`` 是 WSL 启动器：它按父进程环境预展开
+    ``$__bugfix_rc``，包装器里的 ``exit $__bugfix_rc`` 变成 ``exit ``，127 被抹成 0
+    （ISSUE-EXEC-WSL-EXITCODE-1）。宁可起不来，也不能报「成功了」。
+
+    顺序：``BUGFIX_LOCAL_SHELL`` → ``shutil.which("bash")`` → Git for Windows 常见位置。
     """
     global _LOCAL_SHELL
-    if _LOCAL_SHELL is None:
-        _LOCAL_SHELL = shutil.which("bash") or "bash"
-    return _LOCAL_SHELL
+    if _LOCAL_SHELL is not None:
+        return _LOCAL_SHELL
+
+    forced = os.environ.get("BUGFIX_LOCAL_SHELL")
+    if forced:
+        if _is_wsl_launcher(forced):
+            raise ExecError(
+                f"BUGFIX_LOCAL_SHELL={forced!r} 指向 WSL 启动器，它会把 "
+                "$__bugfix_rc 预展开成空串，退出码 127 静默变 0"
+                "（ISSUE-EXEC-WSL-EXITCODE-1）。请改成真 bash，例如 "
+                r"C:\Program Files\Git\bin\bash.exe"
+            )
+        _LOCAL_SHELL = forced
+        return _LOCAL_SHELL
+
+    for cand in (shutil.which("bash"), *_COMMON_BASH_PATHS):
+        if not cand or _is_wsl_launcher(cand):
+            continue
+        if Path(cand).is_file():
+            _LOCAL_SHELL = cand
+            return _LOCAL_SHELL
+
+    raise ExecError(
+        "找不到可用的 bash（PATH 上只有 WSL 启动器或什么都没有）。"
+        "装 Git for Windows，或用 BUGFIX_LOCAL_SHELL 指向真 bash 的绝对路径。"
+        "拒绝回退到裸 'bash'：那会命中 WSL 启动器并把非零退出码抹成 0"
+        "（ISSUE-EXEC-WSL-EXITCODE-1）"
+    )
+
+
+#: 子进程不该继承的解释器环境变量：MCP server 跑在 uv 的 3.12 里，继承下去的
+#: ``PYTHONHOME`` 会让用户的 3.15 加载 3.12 的 ``Lib/re`` 报 SRE module mismatch
+#: （ISSUE-EXEC-PYTHONHOME-1）。``env -u`` 对 WSL 无效，只能从 env 字典里剔。
+_ENV_STRIP_EXACT = ("PYTHONHOME", "PYTHONPATH", "PYTHONSTARTUP")
+_ENV_STRIP_PREFIXES = ("UV_INTERNAL__",)
+
+
+def _sanitized_env() -> dict[str, str]:
+    """父进程环境的副本，剔除会把子进程解释器带沟里的变量。"""
+    env = dict(os.environ)
+    for name in _ENV_STRIP_EXACT:
+        env.pop(name, None)
+    for name in [k for k in env if k.startswith(_ENV_STRIP_PREFIXES)]:
+        env.pop(name, None)
+    return env
 
 
 #: askpass 脚本回读密码时用的环境变量名。密码**只存在于子进程环境**里，
@@ -386,7 +454,7 @@ class ShellRunner:
             effective_cmd = command
         argv = self._wrap(effective_cmd, wd)
 
-        full_env = dict(os.environ)
+        full_env = _sanitized_env()
         if env:
             full_env.update({k: str(v) for k, v in env.items()})
         # 密码只在这里进子进程环境；不进 argv、不进 ExecResult
