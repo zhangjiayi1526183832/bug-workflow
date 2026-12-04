@@ -38,7 +38,12 @@ def _bullets(items: Any, empty: str) -> str:
 #: 「自测过程」整节最多多少行。一次修 bug 会在设备上敲几十条命令，
 #: 全贴上报告就是几百行，读者找不到「修好没修好」那几行。超出后保留头尾、
 #: 省略中间并注明去哪看全文，不静默丢。
-_MAX_TOTAL_LINES = 120
+#:
+#: 取 400 而不是更小的值：bug 22236 三轮 delete/rollback 的会话在去重之后
+#: 仍有 317 行，120 行会把中间两轮整段裁掉——而被裁掉的正是「每轮都能恢复」
+#: 这条结论的证据。这里只防病态输入（几百条命令），
+#: 不替脚本决定哪些轮次值得看。
+_MAX_TOTAL_LINES = 400
 
 
 def _render_steps(verify: dict[str, Any], regression: dict[str, Any]) -> str:
@@ -75,9 +80,28 @@ def _render_steps(verify: dict[str, Any], regression: dict[str, Any]) -> str:
 
     if sessions:
         # 先拼成 (设备, 行) 的扁平序列，再决定怎么裁。
+        #
+        # 同一条命令的输出完全相同时只留第一次：bug 22236 的 verify 脚本每轮都
+        # show running-config，8 次里 6 次一模一样（366 行），把整节配额吃光，
+        # 真正要看的三轮 delete/rollback 证据反被挤进「中间省略」。
+        # 用 (设备, 整段文本) 判重——只比命令名不够，同一条 show 前后输出是会变的。
         flat: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
         for item in sessions:
-            for text_line in item["text"].split("\n"):
+            text_lines = item["text"].split("\n")
+            key = (item["device"], item["text"])
+            if key in seen:
+                # 保留命令本身（读者要知道这时候敲了什么），回显换成一行说明。
+                flat.append((item["device"], text_lines[0]))
+                flat.append(
+                    (
+                        item["device"],
+                        f"（与上面同一条命令的输出相同，省略 {len(text_lines) - 1} 行）",
+                    )
+                )
+                continue
+            seen.add(key)
+            for text_line in text_lines:
                 flat.append((item["device"], text_line))
 
         # 整节有总行数上限：一次修 bug 会在设备上敲几十条命令，全贴上就是几百行，

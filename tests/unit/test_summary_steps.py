@@ -306,25 +306,30 @@ def test_says_no_test_output_when_nothing_ran() -> None:
 
 
 def test_budget_caps_the_block_and_says_where_to_look() -> None:
-    """整节行数封顶，超出后注明去哪看全文（不静默丢）。"""
-    huge = "\n".join(f"line {i}" for i in range(200))
+    """整节行数封顶，超出后注明去哪看全文（不静默丢）。
+
+    预算从 120 提到 400：bug 22236 三轮 delete/rollback 的会话去重后仍有
+    317 行，120 行会把中间两轮整段裁掉，而「每轮都能恢复」恰恰靠它们证明。
+    这里只防病态输入，所以用例要给到远超 400 行才触发封顶。
+    """
+    huge = "\n".join(f"line {i}" for i in range(900))
     out = _render_steps(
         {"verdict": "pass", "steps": [{"kind": "session", "device": "dut4", "text": huge}]}, {}
     )
     assert "中间省略" in out
     assert "test.log" in out
     # 封顶后总行数不会失控（围栏 + 上限 + 说明）
-    assert out.count("\n") < 130
+    assert out.count("\n") < 410
 
 
 def test_budget_keeps_both_the_head_and_the_tail() -> None:
     """裁的时候不能只留开头——结尾才是「改完什么样」。
 
-    现场：一次修 bug 在设备上敲几十条命令，超了 120 行上限后旧实现直接截断，
+    现场：一次修 bug 在设备上敲几十条命令，超了行数上限后旧实现直接截断，
     报告最后停在半截的 ``show mlag domain 1`` 表头，「修好没修好」那一行恰好被
     吃掉。开头（改之前）和结尾（改之后）都必须留。
     """
-    lines = [f"step {i}" for i in range(200)]
+    lines = [f"step {i}" for i in range(900)]
     lines[0] = "BEFORE: error-discard False"
     lines[-1] = "AFTER: error-discard True(MLAG)"
     out = _render_steps(
@@ -333,6 +338,33 @@ def test_budget_keeps_both_the_head_and_the_tail() -> None:
     )
     assert "BEFORE: error-discard False" in out
     assert "AFTER: error-discard True(MLAG)" in out
+
+
+def test_identical_session_output_is_shown_once() -> None:
+    """同一条命令输出完全相同时只贴一次，省下的行留给会变的那些。
+
+    现场（bug 22236）：verify 脚本每轮都 ``show running-config``，8 次里 6 次
+    一字不差，366 行重复把整节配额吃光，真正要看的三轮 delete/rollback 反而被
+    挤进「中间省略」。判重必须按整段文本，不能只按命令名——同一条 show 前后
+    输出是会变的，按命令名判重会把真实变化也丢掉。
+    """
+    same = "admin@dut3> show running-config\n    interface {\n        vlan {}\n    }"
+    changed = "admin@dut3> show running-config\n    interface {\n        vlan {\n            members 200\n        }\n    }"
+    out = _render_steps(
+        {
+            "verdict": "pass",
+            "steps": [
+                {"kind": "session", "device": "dut3", "text": same},
+                {"kind": "session", "device": "dut3", "text": same},
+                {"kind": "session", "device": "dut3", "text": changed},
+            ],
+        },
+        {},
+    )
+    assert out.count("show running-config") == 3  # 三次命令本身都在
+    assert "与上面同一条命令的输出相同" in out
+    # 变化过的那次必须原样贴出来
+    assert "members 200" in out
 
 
 def test_merges_both_suites_into_the_same_block() -> None:
