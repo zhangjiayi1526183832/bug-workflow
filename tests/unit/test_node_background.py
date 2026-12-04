@@ -7,16 +7,16 @@
 等到一半就被断掉（ISSUE-BUILD-LONG-TASK-1）。
 
 后台节点的语义是「让出推进权」而不是「换个线程慢慢跑」，所以每条断言都
-盯着**状态**：run 必须立刻变成 ``WAITING_FOR_EXTERNAL``、调度器不能再扫到它
-（否则同一节点会被重复起）、跑完必须自己把 run 拉回 ``RUNNING`` 接着往下走。
+盯着**状态**：run 必须立刻变成 ``WAITING_FOR_EXTERNAL``、调度器不能再提交
+第二份、回探到结束必须自己把 run 拉回 ``RUNNING`` 接着往下走。
 
-还有一种必须钉住的失败模式：进程重启后后台线程没了，如果 run 还停在
-``WAITING_FOR_EXTERNAL``，``tick()`` 只扫 ``RUNNING``，那个 run 就永远不动了。
+任务本身跑在目标机的 shell 里，平台只留句柄（日志/退出码/pid 路径）。因此
+还有两条必须钉住的失败模式：①句柄丢了就没有任何东西会回来救那个 run，
+只能拉回重跑；②句柄还在就**不能**判死，否则白丢一份已经在跑的编译。
 """
 
 from __future__ import annotations
 
-import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -35,7 +35,7 @@ BANNER_YAML = """
 id: bg_demo
 version: 1
 defaults:
-  # 重试之间不真等：这里验的是「重试发生在同一个后台线程里」，不是退避策略。
+  # 重试之间不真等：这里验的是「重试会重新提交」，不是退避策略。
   backoff_sec: [0, 0]
 targets:
   local: {kind: local}
@@ -54,6 +54,14 @@ nodes:
 order: [before, slow, after]
 """
 
+HANDLE = {
+    "log_path": "$HOME/bugfix-logs/build.log",
+    "exit_path": "$HOME/bugfix-logs/build.exit",
+    "pid_path": "$HOME/bugfix-logs/build.pid",
+    "workdir": "/repo/work",
+    "commands": ["bash ./build.sh s5860"],
+}
+
 
 class _Echo:
     name = "t.bg_echo"
@@ -63,25 +71,41 @@ class _Echo:
 
 
 class _Slow:
-    """可控长任务：卡在 ``gate`` 上，由用例决定什么时候结束、以什么结果结束。"""
+    """可控长任务：submit 记一次提交，collect 按 ``pending`` 决定还在跑还是给结果。"""
 
     name = "t.bg_slow"
 
     def __init__(self) -> None:
-        self.gate = threading.Event()
-        self.started = threading.Event()
-        self.calls = 0
-        #: 依次返回的结果；用完之后一律成功。
+        self.submits = 0
+        self.polls = 0
+        self.pending = True
+        #: collect 依次返回的结果；用完之后一律成功。
         self.results: list[CapabilityResult] = []
-        self.result = CapabilityResult(ok=True, summary="slow", outputs={"done": True})
+        self.result = CapabilityResult(
+            ok=True, summary="slow", outputs={"status": "success"}, exit_code=0
+        )
 
     def run(self, ctx: Any, params: dict[str, Any]) -> CapabilityResult:
-        self.calls += 1
-        self.started.set()
-        assert self.gate.wait(10), "用例没有放行后台任务"
-        if self.results:
-            return self.results.pop(0)
-        return self.result
+        action = params.get("action")
+        if action == "submit":
+            self.submits += 1
+            self.pending = True
+            return CapabilityResult(
+                ok=True,
+                summary="已提交后台",
+                outputs={"status": "submitted", "handle": dict(HANDLE)},
+            )
+        if action == "collect":
+            self.polls += 1
+            assert params.get("handle"), "回探必须带上句柄，否则不知道去看哪份日志"
+            if self.pending:
+                return CapabilityResult(
+                    ok=True, summary="还在跑", outputs={"status": "pending"}
+                )
+            if self.results:
+                return self.results.pop(0)
+            return self.result
+        raise AssertionError(f"非后台路径不该被调用: action={action!r}")
 
 
 def _wait_for(predicate, *, timeout: float = 5.0) -> bool:
@@ -99,7 +123,6 @@ def slow() -> _Slow:
     registry.register(cap)
     registry.register(_Echo())
     yield cap
-    cap.gate.set()
 
 
 @pytest.fixture()
@@ -157,36 +180,31 @@ def test_start_returns_immediately_with_waiting_for_external(runtime: Runtime, s
 
     assert outcome.status == RunStatus.WAITING_FOR_EXTERNAL.value
     assert outcome.waiting_task_id, "要给出 node_run id，调用方才知道等的是哪一步"
-    # 关键：start_run **没有**等慢任务跑完就返回了
-    assert slow.gate.is_set() is False
+    assert slow.submits == 1
+    assert slow.polls == 0, "提交那一下不该顺手回探一次"
+
+    row = runtime.store.get_node_run(outcome.waiting_task_id)
+    assert row["status"] == NodeStatus.RUNNING.value
+    assert row["external"]["exit_path"] == HANDLE["exit_path"], "句柄必须落库，否则重启后续不上"
 
 
-def test_the_node_run_is_running_while_the_thread_works(runtime: Runtime, slow: _Slow):
+def test_tick_polls_but_never_submits_a_second_copy(runtime: Runtime, slow: _Slow):
+    """还在跑就只回探：重复提交等于两份编译写同一棵树（ISSUE-ORPHAN-EXEC-1）。"""
     run = runtime.create_run({}, def_id="bg_demo")
     runtime.start_run(run["id"])
-    assert slow.started.wait(5), "后台线程必须真的跑起来"
-
-    rows = runtime.get_run(run["id"])["node_runs"]
-    slow_rows = [r for r in rows if r["node_key"] == "slow"]
-    assert [r["status"] for r in slow_rows] == ["RUNNING"]
-
-
-def test_tick_does_not_start_a_second_copy(runtime: Runtime, slow: _Slow):
-    """``tick()`` 只扫 RUNNING；停在 WAITING_FOR_EXTERNAL 的 run 不该被再推一次。"""
-    run = runtime.create_run({}, def_id="bg_demo")
-    runtime.start_run(run["id"])
-    assert slow.started.wait(5)
 
     for _ in range(3):
         runtime.tick()
-    assert slow.calls == 1, "同一节点被重复起了几次，等于两份编译写同一棵树"
+
+    assert slow.submits == 1, "同一节点被重复提交了几次"
+    assert slow.polls == 3, "每轮 tick 都该去看一眼"
+    assert runtime.get_run(run["id"])["status"] == RunStatus.WAITING_FOR_EXTERNAL.value
 
 
 def test_pause_is_refused_while_the_node_is_in_flight(runtime: Runtime, slow: _Slow):
-    """暂停后恢复会让同一个节点再起一份，正好撞回 ISSUE-ORPHAN-EXEC-1。"""
+    """暂停后恢复会把同一节点再提交一份，正好撞回 ISSUE-ORPHAN-EXEC-1。"""
     run = runtime.create_run({}, def_id="bg_demo")
     runtime.start_run(run["id"])
-    assert slow.started.wait(5)
 
     with pytest.raises(Exception, match="后台执行"):
         runtime.pause_run(run["id"], reason="试一下")
@@ -195,61 +213,92 @@ def test_pause_is_refused_while_the_node_is_in_flight(runtime: Runtime, slow: _S
 # ------------------------------------------------------------------ 收尾
 
 
-def test_finishing_the_node_resumes_the_run(runtime: Runtime, slow: _Slow):
+def test_finishing_the_job_resumes_the_run(runtime: Runtime, slow: _Slow):
     run = runtime.create_run({}, def_id="bg_demo")
     runtime.start_run(run["id"])
-    assert slow.started.wait(5)
 
-    slow.gate.set()
-    assert _wait_for(
-        lambda: runtime.get_run(run["id"])["status"] == RunStatus.WAITING_FOR_REVIEW.value
-    ), runtime.get_run(run["id"])["status"]
+    slow.pending = False
+    runtime.tick()
 
     view = runtime.get_run(run["id"])
+    assert view["status"] == RunStatus.WAITING_FOR_REVIEW.value, view["status"]
     assert view["node_runs"][-1]["node_key"] == "after"
     assert view["node_runs"][-1]["status"] == NodeStatus.SUCCEEDED.value
+    assert slow.submits == 1
 
 
 def test_a_failed_background_node_parks_the_run_for_a_human(runtime: Runtime, slow: _Slow):
-    slow.result = CapabilityResult.failure("BUILD_FAILED", "编不过", retryable=False)
+    slow.results = [CapabilityResult.failure("BUILD_FAILED", "编不过", retryable=False)]
     run = runtime.create_run({}, def_id="bg_demo")
     runtime.start_run(run["id"])
-    assert slow.started.wait(5)
 
-    slow.gate.set()
-    assert _wait_for(
-        lambda: runtime.get_run(run["id"])["status"] == RunStatus.WAITING_FOR_HUMAN.value
-    ), runtime.get_run(run["id"])["status"]
+    slow.pending = False
+    runtime.tick()
 
+    assert runtime.get_run(run["id"])["status"] == RunStatus.WAITING_FOR_HUMAN.value
     actions = runtime.pending_human(run["id"])
     assert [a["action"] for a in actions] == ["node_failed"]
 
 
-def test_a_retryable_failure_opens_a_new_attempt_in_the_same_thread(
-    runtime: Runtime, slow: _Slow
-):
-    """重试必须真的再跑一次，而不是把 run 停在那儿等人。"""
+def test_a_retryable_failure_resubmits_a_new_attempt(runtime: Runtime, slow: _Slow):
+    """可重试的失败必须重新提交一份，而不是把 run 停在那儿等人。"""
     slow.results = [CapabilityResult.failure("FLAKY", "偶发", retryable=True)]
     run = runtime.create_run({}, def_id="bg_demo")
     runtime.start_run(run["id"])
-    assert slow.started.wait(5)
 
-    slow.gate.set()
-    assert _wait_for(lambda: slow.calls >= 2), f"只跑了 {slow.calls} 次"
+    slow.pending = False
+    runtime.tick()
+    assert slow.submits == 2, "可重试失败要再提交一次"
+
+    slow.pending = False
+    runtime.tick()
 
     rows = [r for r in runtime.get_run(run["id"])["node_runs"] if r["node_key"] == "slow"]
     assert [r["attempt"] for r in rows] == [0, 1]
     assert [r["status"] for r in rows] == ["FAILED", "SUCCEEDED"]
-    assert _wait_for(
-        lambda: runtime.get_run(run["id"])["status"] == RunStatus.WAITING_FOR_REVIEW.value
-    ), runtime.get_run(run["id"])["status"]
+    assert runtime.get_run(run["id"])["status"] == RunStatus.WAITING_FOR_REVIEW.value
+
+
+def test_a_probe_error_is_not_a_task_failure(runtime: Runtime, slow: _Slow, monkeypatch):
+    """回探连不上目标机时继续等：判失败会白丢一份还在跑的编译。"""
+
+    original = slow.run
+
+    def boom(*a, **k):
+        if (a[1] if len(a) > 1 else k.get("params") or {}).get("action") == "collect":
+            raise RuntimeError("ssh 断开")
+        return original(*a, **k)
+
+    monkeypatch.setattr(slow, "run", boom)
+    run = runtime.create_run({}, def_id="bg_demo")
+    runtime.start_run(run["id"])
+
+    runtime.tick()
+
+    assert runtime.get_run(run["id"])["status"] == RunStatus.WAITING_FOR_EXTERNAL.value
+    assert runtime.store.get_node_run(
+        runtime.get_run(run["id"])["node_runs"][-1]["id"]
+    )["status"] == NodeStatus.RUNNING.value
 
 
 # ------------------------------------------------------------------ 崩溃恢复
 
 
-def test_restart_turns_a_stranded_external_run_back_to_running(runtime: Runtime):
-    """进程重启后没有任何线程会回来改状态，必须由恢复逻辑自己拉回 RUNNING。"""
+def test_restart_keeps_a_job_with_a_handle_waiting(runtime: Runtime, slow: _Slow):
+    """句柄还在：任务在目标机上照样跑，拉回 RUNNING 重跑等于再编一遍。"""
+    run = runtime.create_run({}, def_id="bg_demo")
+    outcome = runtime.start_run(run["id"])
+
+    stats = runtime.store.recover_interrupted()
+
+    assert stats["resumed_external"] == 0
+    assert stats["failed_nodes"] == 0, "带句柄的节点不能判死"
+    assert runtime.store.get_run(run["id"])["status"] == RunStatus.WAITING_FOR_EXTERNAL.value
+    assert runtime.store.get_node_run(outcome.waiting_task_id)["status"] == NodeStatus.RUNNING.value
+
+
+def test_restart_rescues_a_run_whose_handle_was_lost(runtime: Runtime):
+    """没有句柄：没有任何线程会回来改它，留在原地就永远不动了。"""
     run = runtime.create_run({}, def_id="bg_demo")
     runtime.store.set_run_status(run["id"], RunStatus.RUNNING)
     nr = runtime.store.create_node_run(run["id"], "slow")
@@ -261,19 +310,15 @@ def test_restart_turns_a_stranded_external_run_back_to_running(runtime: Runtime)
     assert stats["resumed_external"] == 1
     assert runtime.store.get_run(run["id"])["status"] == RunStatus.RUNNING.value
     assert runtime.store.get_node_run(nr["id"])["status"] == NodeStatus.FAILED.value
-    events = runtime.store.list_events(run["id"])[0]
-    assert any("后台节点随进程重启丢失" in str(e.get("payload")) for e in events)
 
 
-def test_cancel_while_the_node_runs_stops_it_from_resuming(runtime: Runtime, slow: _Slow):
-    """取消后 run 是终态，后台线程收尾时不能再把它拉回 RUNNING。"""
+def test_cancel_stops_the_job_from_resuming(runtime: Runtime, slow: _Slow):
+    """取消后 run 是终态，回探不能再把它拉起来。"""
     run = runtime.create_run({}, def_id="bg_demo")
     runtime.start_run(run["id"])
-    assert slow.started.wait(5)
 
     runtime.cancel_run(run["id"], reason="不修了")
-    slow.gate.set()
+    slow.pending = False
+    runtime.tick()
 
-    assert _wait_for(lambda: runtime.store.get_run(run["id"])["status"] == "CANCELLED")
-    time.sleep(0.3)
-    assert runtime.store.get_run(run["id"])["status"] == "CANCELLED"
+    assert runtime.get_run(run["id"])["status"] == "CANCELLED"
