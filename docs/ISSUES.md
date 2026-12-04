@@ -6412,6 +6412,19 @@ c32f06c（渲染真实会话）                      2026-12-03 18:42:07
 **变异验证。** 把 `"stale": mtime > _LOADED_AT,` 改成 `"stale": False,` →
 `test_newer_code_on_disk_is_stale` 红；恢复后 5 passed。
 
+**真机验证（这一步抓出了缓存缺陷）。** 起一份控制台 `python -m bugfix --host 127.0.0.1 --port 8099`，
+确认启动日志里有 `HEAD=<sha> 进程启动=… 代码mtime=…`。随后对着同一个进程做：
+往 `bugfix/codestamp.py` 追加一行 → 等 7 秒 → `curl /api/health`。
+
+第一版这里是 **`stale=False`**：`code_stamp()` 把结果缓存在函数属性上且无 TTL，
+页面每 5 秒轮询看到的永远是启动那一刻的结论，「改完代码该重启」永远不会亮 ——
+功能等于没做。改成模块级 `_CACHE` + `_CACHE_TTL=5.0`（`_git_head` 单独 60s，它要 fork
+子进程）后，同一步骤变成 `BEFORE stale=False / AFTER stale=True`，`code_stale_reason`
+的文案是「进程加载的代码早于磁盘上的代码（进程 12:34:58，磁盘最新 12:36:01）」。
+用例 `test_status_turns_stale_without_restarting` 守这条；把 TTL 判断去掉（改回无过期
+缓存）→ 该用例红（`assert True is False`）。**单元测试全绿也不能替代这一跑**：
+旧实现的 5 条用例都是 `recompute=True` 或新建进程，恰好绕过了缓存。
+
 **仍未覆盖。** 自动重载（上面第 3 候选）没做：引擎同步跑在控制台进程里，reload 要
 处理「正在跑的 run 不能被打断」，代价大于收益。当前策略是**暴露 + 由人决定时机**。
 

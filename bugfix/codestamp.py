@@ -48,6 +48,18 @@ PACKAGE_ROOT = Path(__file__).resolve().parent
 #: 本模块 import 的时刻 —— 之后不再变化，用来和磁盘 mtime 比。
 _LOADED_AT = time.time()
 
+#: 缓存。**必须带 TTL**：控制台每 5 秒轮询一次 `/api/health`，缓存一旦永久驻留，
+#: 页面上「代码已更新未重启」就永远不会亮 —— 而人要看的恰恰是「改完代码之后」。
+#: 实测踩过：把 `code_stamp()` 缓存成无 TTL，改完 .py 再查仍是 stale=False。
+_CACHE: dict[str, Any] | None = None
+_CACHE_AT = 0.0
+_CACHE_TTL = 5.0
+
+#: git head 单独用更长的 TTL：它要起子进程，5 秒一次对每 5 秒轮询的页面太贵。
+_HEAD: str | None = None
+_HEAD_AT = 0.0
+_HEAD_TTL = 60.0
+
 
 def _iter_py(root: Path):
     """遍历包内 ``.py``，跳过 ``__pycache__``。"""
@@ -70,7 +82,16 @@ def _code_mtime(root: Path) -> float:
 
 
 def _git_head() -> str:
-    """仓库 HEAD 短 sha；不是 git 仓库或没有 git 时返回空串（不编造）。"""
+    """仓库 HEAD 短 sha；不是 git 仓库或没有 git 时返回空串（不编造）。
+
+    带 60s 缓存：控制台每 5 秒轮询，每轮都 fork 一个 ``git`` 太浪费；
+    HEAD 变化本来也不需要秒级可见（真正要秒级的是 mtime 那个比对）。
+    """
+    global _HEAD, _HEAD_AT
+    now = time.time()
+    if _HEAD is not None and now - _HEAD_AT < _HEAD_TTL:
+        return _HEAD
+    head = ""
     try:
         proc = subprocess.run(
             ["git", "-C", str(PACKAGE_ROOT.parent), "rev-parse", "--short", "HEAD"],
@@ -78,11 +99,12 @@ def _git_head() -> str:
             text=True,
             timeout=3,
         )
+        if proc.returncode == 0:
+            head = (proc.stdout or "").strip()
     except (OSError, subprocess.SubprocessError):
-        return ""
-    if proc.returncode != 0:
-        return ""
-    return (proc.stdout or "").strip()
+        head = ""
+    _HEAD, _HEAD_AT = head, now
+    return head
 
 
 def _iso(ts: float) -> str:
@@ -94,12 +116,16 @@ def _iso(ts: float) -> str:
 def code_stamp(*, recompute: bool = False) -> dict[str, Any]:
     """进程启动时刻的代码 vs 磁盘上的代码。
 
-    ``recompute=True`` 时重新扫一遍磁盘 mtime（进程运行中被改文件时用得上），
+    ``recompute=True`` 时绕过 TTL 重新扫一遍磁盘 mtime（进程运行中被改文件时用得上），
     但 ``loaded_at`` 永远是本模块 import 的时刻，不随之变化。
+
+    默认路径也**只缓存 5 秒**：控制台的版本戳必须能在「刚改完代码」时立刻变红，
+    否则这个功能就只是在复述启动那一刻，等于没做。
     """
-    cache = getattr(code_stamp, "_cache", None)
-    if cache is not None and not recompute:
-        return dict(cache)
+    global _CACHE, _CACHE_AT
+    now = time.time()
+    if _CACHE is not None and not recompute and now - _CACHE_AT < _CACHE_TTL:
+        return dict(_CACHE)
 
     mtime = _code_mtime(PACKAGE_ROOT)
     stamp: dict[str, Any] = {
@@ -111,7 +137,7 @@ def code_stamp(*, recompute: bool = False) -> dict[str, Any]:
         "package_root": str(PACKAGE_ROOT),
         "stale": mtime > _LOADED_AT,
     }
-    code_stamp._cache = stamp  # type: ignore[attr-defined]
+    _CACHE, _CACHE_AT = stamp, now
     return dict(stamp)
 
 

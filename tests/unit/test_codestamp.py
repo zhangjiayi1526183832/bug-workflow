@@ -39,8 +39,11 @@ def pkg(tmp_path: Path, monkeypatch):
 
 
 def _reset_cache() -> None:
-    if hasattr(codestamp.code_stamp, "_cache"):
-        delattr(codestamp.code_stamp, "_cache")
+    """清掉模块级缓存（TTL 缓存 + git head 缓存）。"""
+    codestamp._CACHE = None
+    codestamp._CACHE_AT = 0.0
+    codestamp._HEAD = None
+    codestamp._HEAD_AT = 0.0
 
 
 def _age(path: Path, seconds: float) -> None:
@@ -113,3 +116,25 @@ def test_health_exposes_code_stamp(tmp_path: Path):
     assert set(body["code"]) >= {"loaded_at", "code_mtime", "git_head", "stale"}
     assert isinstance(body["code"]["stale"], bool)
     assert "code_stale_reason" in body
+
+
+def test_status_turns_stale_without_restarting(pkg: Path, monkeypatch):
+    """改完代码，同一个进程里 5 秒内就要变红。
+
+    这条是实测踩出来的：第一版把 ``code_stamp()`` 缓存成无 TTL（挂在函数属性上），
+    改完 .py 再查 `/api/health` 仍是 ``stale=False`` —— 版本戳于是只复述启动那一刻，
+    等于没做。事故的整个要点就是「改完代码之后要知道该重启」，缓存必须过期。
+    """
+    monkeypatch.setattr(codestamp, "_LOADED_AT", time.time() - 7200)
+    _age(pkg / "a.py", 10000)
+    _age(pkg / "sub" / "b.py", 10000)
+    _reset_cache()
+
+    assert codestamp.code_stamp()["stale"] is False   # 第一次：缓存写进去
+
+    (pkg / "a.py").write_text("x = 2\n", encoding="utf-8")  # 改了代码，进程没重启
+    monkeypatch.setattr(codestamp, "_CACHE_AT", time.time() - 999)  # 模拟 TTL 到期
+
+    stamp = codestamp.code_stamp()
+    assert stamp["stale"] is True, "缓存没过期，改完代码仍显示干净"
+    assert "重启服务" in codestamp.stale_reason(stamp)
