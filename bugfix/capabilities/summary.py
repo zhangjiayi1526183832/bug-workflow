@@ -10,6 +10,7 @@ skill 只有 SKILL.md 没有脚本，所以这里把它的五段模板与字段�
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Any
 
@@ -44,6 +45,10 @@ def _bullets(items: Any, empty: str) -> str:
 #: 这条结论的证据。这里只防病态输入（几百条命令），
 #: 不替脚本决定哪些轮次值得看。
 _MAX_TOTAL_LINES = 400
+
+#: 会话里「提示符 + 命令」那一行（``admin@dut3> show version``）。去重时靠它把
+#: 一段会话里敲过的所有命令都留下，而只丢掉回显。
+_RE_PROMPT_LINE = re.compile(r"^admin@\S+\s*[>#]\s*\S")
 
 
 def _render_steps(verify: dict[str, Any], regression: dict[str, Any]) -> str:
@@ -91,12 +96,16 @@ def _render_steps(verify: dict[str, Any], regression: dict[str, Any]) -> str:
             text_lines = item["text"].split("\n")
             key = (item["device"], item["text"])
             if key in seen:
-                # 保留命令本身（读者要知道这时候敲了什么），回显换成一行说明。
-                flat.append((item["device"], text_lines[0]))
+                # 保留**命令本身**，回显换成一行说明。一段会话可能敲了好几条命令
+                # （configure → delete mlag → commit → exit），只留第一行会把真正
+                # 的动作丢掉——bug 22236 第二轮起就只剩 `configure`，
+                # 「这轮到底删了什么、回滚了没」在报告里看不见。
+                cmds = [ln for ln in text_lines if _RE_PROMPT_LINE.match(ln)]
+                flat.extend((item["device"], c) for c in (cmds or text_lines[:1]))
                 flat.append(
                     (
                         item["device"],
-                        f"（与上面同一条命令的输出相同，省略 {len(text_lines) - 1} 行）",
+                        f"（与上面同一条命令的输出相同，省略 {len(text_lines) - len(cmds)} 行）",
                     )
                 )
                 continue

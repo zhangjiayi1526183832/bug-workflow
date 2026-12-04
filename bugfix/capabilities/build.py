@@ -392,6 +392,86 @@ def _timeout_hint(seconds: int) -> str:
     )
 
 
+_PROBE_TIMEOUT_SEC = 120
+
+
+def _probe_orphan_build(
+    runner: Any, workdir: Any, timeout: int = _PROBE_TIMEOUT_SEC
+) -> dict[str, Any]:
+    """超时后回探一次：远端还有没有在写这棵树的编译进程。
+
+    ``ISSUE-BUILD-TIMEOUT-RETRY-1`` 的残留缺口：本地超时只断了发起端，
+    ``docker exec`` 里的 ``build.sh`` 会变成 PPID=0 的孤儿继续编译。人看到红灯
+    第一反应是 retry，于是两棵编译树写同一份 ``build/``；或者反过来，编译其实
+    早就死了，人还在傻等。两种都靠人工 ``ps`` 才发现，太晚。
+
+    这里只做**观测**，不杀进程：拿到事实交给提示文案，并且（超时时）让
+    引擎知道产物可能稍后才出现。探测失败返回 ``unknown``，绝不假装「没在跑」。
+    """
+    pattern = "build.sh"
+    cmd = (
+        f"cd {workdir or '.'} 2>/dev/null; "
+        f"ps -eo pid,ppid,etime,args 2>/dev/null | grep -F '{pattern}' "
+        f"| grep -v grep || true"
+    )
+    try:
+        r = runner.run(cmd, timeout=timeout, workdir=str(workdir) if workdir else None)
+    except Exception as exc:  # 目标机不可达/无 ps：观测不到就说观测不到
+        return {"orphan_unknown": True, "orphan_error": str(exc)[:200]}
+
+    text = (r.combined() or "") if hasattr(r, "combined") else ""
+    if not getattr(r, "ok", True):
+        return {"orphan_unknown": True, "orphan_error": (text or "ps 探测失败")[:200]}
+
+    procs = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    # grep -F 'build.sh' 也会匹配到探测命令自身（ps 里能看到 shell 的 -c 字符串），
+    # 用 ps 自己的 args 前缀粗筛：要求行里有 build.sh 且带脚本执行特征。
+    procs = [p for p in procs if "build.sh" in p and "grep" not in p]
+    return {
+        "orphan_running": bool(procs),
+        "orphan_processes": procs[:5],
+        "orphan_unknown": False,
+    }
+
+
+def _timeout_hint(seconds: int, probe: dict[str, Any] | None = None) -> str:
+    """超时后的处置建议。
+
+    本地超时只杀了发起命令的那一端，编译器常常还在远端写同一棵 ``build/`` 树。
+    此时自动重试等于两份编译并发（ISSUE-BUILD-TIMEOUT-RETRY-1），所以文案必须
+    把「别 retry」和「等它产包后用 skip_node 跳过」直接写出来 —— 实测人工第一反应
+    就是点重试，然后撞上 `configure: error: could not determine ...`。
+
+    给了 ``probe`` 时不再让人自己去 ``ps``：直接把回探结果写进提示，
+    「还在跑」与「已经没了」给出相反的动作建议。
+    """
+    hours = seconds / 3600
+    base = (
+        f"；已跑满 {seconds}s（约 {hours:.1f} 小时）。超时只终止了本地执行通道，"
+        "远端可能仍有编译在写同一份 build/"
+    )
+    pr = probe or {}
+    if pr.get("orphan_running"):
+        sample = "；".join(pr.get("orphan_processes") or [])[:300]
+        return (
+            base + f"。回探结果：**仍在跑**（{sample}）。"
+            "不要 retry（会变成两棵编译树写同一份 build/，见 ISSUE-BUILD-TIMEOUT-RETRY-1），"
+            "等它自己产出镜像，然后用 skip_node 跳过本节点、从 deploy 继续"
+        )
+    if pr and not pr.get("orphan_unknown"):
+        return (
+            base + "。回探结果：**已无编译进程**，说明确实中断了；"
+            "清理干净（残留的 .o/.lo 与 configure 状态）后可人工 retry"
+        )
+    return (
+        base
+        + "。先确认残留编译进程（如 docker exec … ps -ef | grep build.sh）："
+        "若**还在跑**，不要去 retry（会变成两棵编译树写同一份 build/，"
+        "见 ISSUE-BUILD-TIMEOUT-RETRY-1），等它自己产出镜像，然后用 skip_node "
+        "跳过本节点、从 deploy 继续；若已不在跑，清理干净后再人工 retry"
+    )
+
+
 def _resolve_timeout(params: dict[str, Any], default: int | None = None) -> int:
     """timeout 必须显式给到每条外部命令（TEAM_SPEC §3 规则 6）。
 
@@ -612,8 +692,12 @@ class BuildRunCapability(BaseCapability):
             code = "BUILD_TIMEOUT" if status == "timeout" else "BUILD_FAILED"
             tail = results[-1].tail(3000) if results else "<无输出>"
             hint = ""
+            probe: dict[str, Any] = {}
             if status == "timeout":
-                hint = _timeout_hint(timeout)
+                # 超时是唯一会留下孤儿编译的场景：回探一次，把「还在跑/已经没了」
+                # 写进提示与产物，人工不必再自己 ps（ISSUE-BUILD-TIMEOUT-RETRY-1）。
+                probe = _probe_orphan_build(runner, workdir)
+                hint = _timeout_hint(timeout, probe)
             elif _looks_like_stale_cache(tail):
                 # 这一条几乎总是「换了平台但 build/ 里还是上一个平台的产物」。
                 # 不自动重试（重试同一条件还会失败），要人确认后带
@@ -643,6 +727,7 @@ class BuildRunCapability(BaseCapability):
                 f"（exit={build_exit}）：{tail}{hint}",
                 retryable=(code not in _NON_RETRYABLE_BUILD),
                 **outputs,
+                **probe,
             )
 
         summary = f"构建成功（{len(results)} 步，{duration_sec}s，{len(artifacts)} 个产物）"

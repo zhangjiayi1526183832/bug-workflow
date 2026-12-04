@@ -6113,9 +6113,15 @@ params.setdefault("__runner__", ShellRunner(target, default_timeout=default_time
 **变异验证。** 把 `BUILD_TIMEOUT` 从 `_NON_RETRYABLE_BUILD` 里删掉 →
 `test_build_timeout_is_not_retryable` 红（`assert True is False`）；恢复后 11 passed。
 
-**仍未覆盖。** ① 只把"自动重试"关掉了，**没有**自动清理远端孤儿进程，
-超时后仍然要人工确认；② 与本文件 `ISSUE-BUILD-LONG-TASK-1`（三层时间预算互不相容）
-是互补关系而非替代：那条讲"预算总量不够"，这条讲"超时后别在脏现场再来一遍"。
+**仍未覆盖。** ① ~~只把"自动重试"关掉了，**没有**自动清理远端孤儿进程，超时后仍然要人工确认~~
+→ 已补：超时后 `_probe_orphan_build()` 回探一次 `ps -eo pid,ppid,etime,args | grep build.sh`，
+把「仍在跑 / 已无编译进程 / 观测不到」三态写进 `error.details`（`orphan_running`、
+`orphan_processes`、`orphan_unknown`）与提示文案，人不用再自己去 `ps`。仍然只观测、不杀进程
+（杀错会毁掉正在产出的镜像）。用例 `test_probe_detects_the_orphan_build_script`、
+`test_probe_does_not_claim_absence_when_it_cannot_see`、`test_hint_says_wait_when_the_orphan_is_alive`
+等 8 条；变异（把 `orphan_running` 写死 `False`）→ 2 条红。② 与本文件
+`ISSUE-BUILD-LONG-TASK-1`（三层时间预算互不相容）是互补关系而非替代：那条讲"预算总量不够"，
+这条讲"超时后别在脏现场再来一遍"。
 
 ## ISSUE-SUBMIT-IDEMPOTENT-1：提交响应丢失后重发，只能收到 STALE_CLAIM
 
@@ -6387,20 +6393,27 @@ c32f06c（渲染真实会话）                      2026-12-03 18:42:07
 「代码没这么写」还是「进程没重启」。这次是靠 `git log` 时间 + `Get-Process StartTime`
 交叉比对才定位的。
 
-**修法（建议，未实施）。** 三个候选，按代价排序：
+**修法（已实施）。** `bugfix/codestamp.py` 提供「进程加载时刻 vs 磁盘代码 mtime」：
 
-1. **启动时打印代码版本**：进程起来时把 `git rev-parse HEAD`（或 `bugfix.__version__`
-   + 各 `.py` 的 mtime 最大值）写进一条日志，产物与报告里也带上。至少事后能对时间线。
-2. **报告页兜底提示**：Web 控制台在页脚显示「本进程启动于 X，代码当前 HEAD 为 Y」，
-   不一致时标红。成本低，且正好覆盖这次踩的坑。
-3. **开发模式自动重载**：`--reload` 用 `watchdog` 监听 `bugfix/` 变化重启 worker。
-   代价最大（要考虑正在跑的 run 不能被打断），只在开发环境开。
+1. `code_stamp()` 返回 `loaded_at`（本模块 import 时刻，≈进程启动）、`code_mtime`
+   （`bugfix/` 下所有 `.py` 的最大 mtime）、`git_head`、`stale`；`stale` 只在
+   `code_mtime > loaded_at` 时为真，不依赖 git（部署目录可能不是仓库）。
+2. 进程启动时 `__main__.py` 打一行 `代码版本：HEAD=… 进程启动=… 代码mtime=…`，
+   stale 时追加 `log.warning`，把「重启服务后重跑才能拿到新逻辑」写清楚。
+3. `/api/health` 增加 `code`（结构化）与 `code_stale_reason`；Web 控制台头部按它渲染
+   一个胶囊：正常只显示 HEAD，stale 时标红写「⚠ 代码已更新未重启」并把两个时间放进
+   hover —— 正好覆盖这次踩的坑，也不去打断正在跑的 run（自动 reload 的代价问题还在）。
 
-**为什么不直接重启了事。** 重启会中断正在跑的 run（引擎是同步跑在 Web 控制台进程里
-的），这次 bug22236 就是重启后才发现的——用户当时还有别的 run 在排队。
+**用例。** `tests/unit/test_codestamp.py`：`test_newer_code_on_disk_is_stale` 把
+`_LOADED_AT` 挪到 2 小时前、再改一个 `.py`，断言 `stale is True` 且理由含「重启服务」；
+`test_fresh_code_is_not_stale` 守反面、`test_pycache_does_not_count` 防止编一次字节码
+就永久标红；`test_health_exposes_code_stamp` 断言 HTTP 层真的吐出 `code.stale`。
 
-**仍未覆盖。** 这条只是登记，没有改代码。用户当前要的是「自测过程进工作流」，本次
-改动（ISSUE-REPORT-STEPS-2）在重启后才生效；重启动作由用户决定时机。
+**变异验证。** 把 `"stale": mtime > _LOADED_AT,` 改成 `"stale": False,` →
+`test_newer_code_on_disk_is_stale` 红；恢复后 5 passed。
+
+**仍未覆盖。** 自动重载（上面第 3 候选）没做：引擎同步跑在控制台进程里，reload 要
+处理「正在跑的 run 不能被打断」，代价大于收益。当前策略是**暴露 + 由人决定时机**。
 
 ## ISSUE-REPORT-STEPS-3：重复的 `show running-config` 吃光自测过程配额，裁掉的正是证据
 

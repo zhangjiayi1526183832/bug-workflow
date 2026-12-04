@@ -17,6 +17,7 @@ from pathlib import Path
 import uvicorn
 
 from .api.app import build_runtime, create_app
+from .codestamp import format_stamp, stale_reason
 from .envfile import env_float, env_int, env_str, load_env_files
 from .mcp.server import DEFAULT_MOUNT_PATH
 from .webconsole import console_url, describe_existing, port_open
@@ -144,6 +145,12 @@ def main(argv: list[str] | None = None) -> int:
         args.host,
         args.port,
     )
+    # 打印代码版本：改了 .py 没重启时，事后至少能从日志上把时间线对上
+    # （ISSUE-SERVICE-STALE-CODE-1）。stale 会以 WARNING 单独再提醒一次。
+    log.info("%s", format_stamp())
+    _stale_reason = stale_reason()
+    if _stale_reason:
+        log.warning("代码已更新但进程未重启：%s", _stale_reason)
 
     # 端口已被自己的旧实例占住时，直接说清楚去哪看，别让 uvicorn 抛一屏 OSError。
     if port_open(args.host, args.port):

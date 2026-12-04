@@ -367,6 +367,42 @@ def test_identical_session_output_is_shown_once() -> None:
     assert "members 200" in out
 
 
+def test_dedup_keeps_every_command_not_just_the_first_line() -> None:
+    """去重时一段会话敲过的每条命令都要留下，不能只留第一行。
+
+    现场（bug 22236）：每轮的动作是一段多命令会话
+    ``configure → delete protocols mlag → commit → exit``。旧实现命中重复只贴
+    ``text.split()[0]``，于是第二轮起报告里只剩一个 ``configure``，
+    「这轮删了什么、回滚了没有」全看不见——结论「三轮都能恢复」也就无从核对。
+    """
+    round1 = (
+        "admin@dut3> configure\n"
+        "Entering configuration mode.\n"
+        "admin@dut3# delete protocols mlag\n"
+        "OK\n"
+        "admin@dut3# commit\n"
+        "Commit OK.\n"
+        "admin@dut3# exit\n"
+        "admin@dut3>"
+    )
+    out = _render_steps(
+        {
+            "verdict": "pass",
+            "steps": [
+                {"kind": "session", "device": "dut3", "text": round1},
+                {"kind": "session", "device": "dut3", "text": round1},
+            ],
+        },
+        {},
+    )
+    # 两条命令在两轮里都要能看见
+    assert out.count("delete protocols mlag") == 2
+    assert out.count("commit") >= 2
+    # 回显只贴一次，第二次给省略说明
+    assert out.count("Commit OK.") == 1
+    assert "与上面同一条命令的输出相同" in out
+
+
 def test_merges_both_suites_into_the_same_block() -> None:
     """verify 与 regression 的会话按顺序接进同一个块。"""
     out = _render_steps(

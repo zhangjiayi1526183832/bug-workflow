@@ -33,6 +33,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from ..contracts import RunStatus
+from ..codestamp import code_stamp, stale_reason
 from ..engine.redact import redact_params
 from ..envfile import env_float, env_str, load_env_files, unknown_env_keys
 from ..db.store import InvalidTransition, StoreError
@@ -449,6 +450,10 @@ def create_app(
             "db_path": str(runtime.db_path),
             "artifact_root": str(runtime.artifact_root),
             "scheduler_interval": app.state.scheduler_interval,
+            # 进程加载的代码 vs 磁盘上的代码。stale=True 表示改了 .py 没重启，
+            # 此时产生的报告是旧逻辑写的（ISSUE-SERVICE-STALE-CODE-1）。
+            "code": code_stamp(),
+            "code_stale_reason": stale_reason(),
         }
 
     # ---------------------------------------------------------------- 运行列表/创建

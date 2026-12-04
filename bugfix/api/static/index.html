@@ -161,6 +161,15 @@
   .dot.on { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); }
   .dot.off { background: var(--err); box-shadow: 0 0 0 3px var(--err-soft); }
 
+  /* 代码版本戳：进程加载的 .py 早于磁盘时标红，提示「改了代码没重启」。
+     ISSUE-SERVICE-STALE-CODE-1：那次跑了一整轮才从产物反推出来。 */
+  .code-stamp {
+    font-size: 12px; color: var(--text-dim); white-space: nowrap;
+    padding: 3px 9px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--panel-2);
+  }
+  .code-stamp.stale { color: var(--err); border-color: var(--err); background: var(--err-soft); }
+
   /* ---------- 主体：左列表 + 右详情 ---------- */
   main { flex: 1 1 auto; display: flex; min-height: 0; }
   aside {
@@ -567,6 +576,7 @@
     <button class="btn danger" id="btn-cancel" disabled>取消</button>
   </div>
   <span class="spacer"></span>
+  <span class="code-stamp" id="code-stamp" hidden></span>
   <span class="conn"><span class="dot" id="conn-dot"></span><span id="conn-text">连接中…</span></span>
 </header>
 
@@ -662,6 +672,27 @@ function setConn(ok, msg) {
   $("conn-text").textContent = msg;
 }
 
+/* 代码版本戳。stale 表示「磁盘上的 .py 比进程加载的新」——改了代码没重启，
+   这时跑出来的报告是旧逻辑写的（ISSUE-SERVICE-STALE-CODE-1）。
+   正常情况只显示 HEAD；不一致时标红并把两个时间都摆出来。 */
+function renderCodeStamp(code) {
+  const node = $("code-stamp");
+  if (!code || !code.loaded_at) { node.hidden = true; return; }
+  node.hidden = false;
+  const head = code.git_head || "non-git";
+  if (code.stale) {
+    node.className = "code-stamp stale";
+    node.textContent = "⚠ 代码已更新未重启 · " + head;
+    node.title = "进程加载于 " + fmtTime(code.loaded_at) +
+                 "，磁盘代码最新 " + fmtTime(code.code_mtime) +
+                 "。当前跑的是旧逻辑，重启服务后重跑才能生效。";
+  } else {
+    node.className = "code-stamp";
+    node.textContent = head;
+    node.title = "进程启动 " + fmtTime(code.loaded_at) + "，代码未变更";
+  }
+}
+
 function fmtTime(s) {
   if (!s) return "-";
   // 后端存 UTC "YYYY-MM-DDTHH:MM:SSZ"，转本地显示
@@ -724,10 +755,21 @@ function bugSummary(run) {
 
 /* ---------------------------------------------------------------- 列表 */
 
+/* 代码版本戳单独取 /api/health：它不属于 run 列表，混进列表接口会让
+   「列表变了才重绘」那条比较逻辑平白多一个字段。失败时静默保留上一次的值——
+   连不上服务的时候 conn 指示灯已经说明了问题，不必再叠一条红。 */
+async function refreshCodeStamp() {
+  try {
+    const h = await api("/api/health");
+    renderCodeStamp(h.code);
+  } catch (e) { /* 交给 setConn 报 */ }
+}
+
 async function refreshRuns() {
   const data = await api("/api/runs?limit=50");
   S.runs = data.runs || [];
   $("run-count").textContent = String(S.runs.length);
+  await refreshCodeStamp();
 
   const list = $("run-list");
   list.textContent = "";
