@@ -423,7 +423,28 @@ class Runtime:
 
     def _engine(self, def_id: str | None = None) -> Engine:
         wf = self.get_definition(def_id)
-        return Engine(self.store, wf, self.artifact_root)
+        eng = Engine(self.store, wf, self.artifact_root)
+        # 后台节点跑完时引擎线程里没有任何推进权（WAITING_FOR_EXTERNAL 已让出），
+        # 回调到 Runtime 才能重新拿锁、拿租约，然后接着往下推。
+        eng._on_background_done = self._advance_after_background
+        return eng
+
+    def _advance_after_background(self, run_id: str) -> None:
+        """后台节点把 run 拉回 RUNNING 后调它，接回调度。
+
+        这里可能和原来的推进调用撞车：``_start_background`` 返回后主线程才
+        释放推进租约，后台线程跑得快就会拿不到租约。拿不到不算失败（``tick``
+        会兜住），但等一两秒能省掉最多一轮调度延迟。
+        """
+        for attempt in range(30):
+            try:
+                outcome = self.advance_run(run_id)
+            except Exception as exc:  # 推进失败已由 advance_run 内部记录
+                log.warning("run %s 后台节点完成后推进失败: %s", run_id, exc)
+                return
+            if "被跳过" not in (outcome.reason or ""):
+                return
+            time.sleep(0.2 if attempt < 10 else 1.0)
 
     def create_run(
         self, bug_input: dict[str, Any], *, def_id: str | None = None
@@ -591,7 +612,12 @@ class Runtime:
 
     def pause_run(self, run_id: str, reason: str = "") -> dict[str, Any]:
         with self._lock(run_id):
-            self._require(run_id)
+            run = self._require(run_id)
+            if run.get("status") == RunStatus.WAITING_FOR_EXTERNAL.value:
+                raise RuntimeError_(
+                    f"run {run_id} 有节点在后台执行（{run.get('current_node') or '?'}），"
+                    "此时暂停会让恢复时又起一份同样的任务；等它结束或直接 cancel_run"
+                )
             self.store.set_run_status(
                 run_id, RunStatus.PAUSED, event_payload={"reason": reason}
             )

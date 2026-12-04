@@ -1106,10 +1106,10 @@ class Store:
     def recover_interrupted(self) -> dict[str, int]:
         """引擎启动时的崩溃恢复。
 
-        返回 {"failed_nodes": n, "requeued_agents": n}
+        返回 {"failed_nodes": n, "requeued_agents": n, "resumed_external": n}
         """
         now = utcnow()
-        failed = requeued = 0
+        failed = requeued = resumed = 0
         with self.tx() as cur:
             # 1. RUNNING（非 Agent）且无心跳的节点 → FAILED(interrupted)
             cur.execute(
@@ -1145,11 +1145,40 @@ class Store:
                 )
                 requeued += 1
 
-            # 3. 清理过期设备锁
+            # 3. 后台节点（WAITING_FOR_EXTERNAL）扛不过重启：线程已随进程消失，
+            #    节点在第 1 步已被标 INTERRUPTED，这里把 run 拉回 RUNNING 让它重跑。
+            #    **不能**留在 WAITING_FOR_EXTERNAL：没有任何线程会回来改它，
+            #    而 tick() 只扫 RUNNING，那个 run 就永远不动了。
+            cur.execute(
+                "SELECT id FROM workflow_run WHERE status = ?",
+                (RunStatus.WAITING_FOR_EXTERNAL.value,),
+            )
+            for row in cur.fetchall():
+                cur.execute(
+                    "UPDATE workflow_run SET status = ? WHERE id = ?",
+                    (RunStatus.RUNNING.value, row["id"]),
+                )
+                self._append_event(
+                    cur,
+                    row["id"],
+                    "run.status_changed",
+                    {
+                        "from": RunStatus.WAITING_FOR_EXTERNAL.value,
+                        "to": RunStatus.RUNNING.value,
+                        "reason": "后台节点随进程重启丢失，重新从头执行该节点",
+                    },
+                )
+                resumed += 1
+
+            # 4. 清理过期设备锁
             cur.execute("DELETE FROM device_lock WHERE expires_at <= ?", (now,))
-            # 4. 清理过期推进租约（上一个进程崩了留下的）
+            # 5. 清理过期推进租约（上一个进程崩了留下的）
             cur.execute("DELETE FROM run_lock WHERE expires_at <= ?", (now,))
-        return {"failed_nodes": failed, "requeued_agents": requeued}
+        return {
+            "failed_nodes": failed,
+            "requeued_agents": requeued,
+            "resumed_external": resumed,
+        }
 
 
 __all__ = [

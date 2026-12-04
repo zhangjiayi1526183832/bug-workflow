@@ -400,9 +400,10 @@ def bugfix_pause_run(runtime: RuntimeLike, run_id: str, reason: str = "") -> dic
     """暂停运行实例。
 
     **限制**：Runtime 的状态机只允许 ``RUNNING → PAUSED``（见 ``contracts.py``
-    的 ``ALLOWED_RUN_TRANSITIONS``）。而引擎是同步跑到「需要外部事件」才返回，
-    所以从 MCP 侧看到的 run 通常已经是 ``WAITING_FOR_AGENT`` —— 这时暂停会返回
-    ``STATE_CONFLICT``。这是 Runtime 的能力缺口，已记入 ``docs/ISSUES.md``。
+    的 ``ALLOWED_RUN_TRANSITIONS``）。引擎跑到「需要外部事件」才返回，所以从
+    MCP 侧看到的 run 通常已经是 ``WAITING_FOR_AGENT`` 或 ``WAITING_FOR_EXTERNAL``
+    —— 这时暂停会返回 ``STATE_CONFLICT``。后者（后台节点在跑）是硬拒绝：恢复后
+    会再起一份同样的长任务。
 
     Returns:
         ``{run_id, status, current_node, reason}``
@@ -418,8 +419,9 @@ def bugfix_pause_run(runtime: RuntimeLike, run_id: str, reason: str = "") -> dic
 def bugfix_resume_run(runtime: RuntimeLike, run_id: str, reason: str = "") -> dict[str, Any]:
     """恢复运行实例（PAUSED / WAITING_FOR_HUMAN → 继续推进）。
 
-    对 ``WAITING_FOR_AGENT`` 的 run 调用不会报错，但也不会推进——引擎在等
-    Harness 领任务（``resume`` 会带 reason 说明这一点）。
+    对 ``WAITING_FOR_AGENT`` / ``WAITING_FOR_EXTERNAL`` 的 run 调用不会报错，
+    但也不会推进——前者在等 Harness 领任务，后者在等后台节点跑完，各自会带
+    reason 说明。
     """
     _require_run(runtime, run_id)
     try:
@@ -447,8 +449,8 @@ def bugfix_list_runs(
 
     Args:
         status: 可选的状态过滤（``PENDING`` / ``RUNNING`` / ``PAUSED`` /
-            ``WAITING_FOR_AGENT`` / ``WAITING_FOR_HUMAN`` / ``WAITING_FOR_REVIEW`` /
-            ``FAILED`` / ``CANCELLED``）。
+            ``WAITING_FOR_AGENT`` / ``WAITING_FOR_EXTERNAL`` / ``WAITING_FOR_HUMAN`` /
+            ``WAITING_FOR_REVIEW`` / ``FAILED`` / ``CANCELLED``）。
         limit: 最多返回条数（默认 20）。
 
     Returns:

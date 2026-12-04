@@ -7,12 +7,14 @@
     advance(run) 循环执行「下一步」，直到：
       - 全部节点走完  → 终态 WAITING_FOR_REVIEW
       - 遇到 agent 节点 → 置 WAITING_FOR_AGENT 并返回（等 Harness 拉取）
+      - 遇到 background 能力节点 → 起后台线程，置 WAITING_FOR_EXTERNAL 并返回
       - 遇到需要人工的失败 → 置 WAITING_FOR_HUMAN 并返回
       - 失败且无重试 → FAILED
 
-能力节点在本进程内同步执行（能力自身带子进程超时）。
-这让 V1 的行为完全可预测，代价是单 run 的能力执行会占用调度线程；
-后续可换成线程池而不改状态机（能力层已是纯函数式契约）。
+能力节点默认在本进程内同步执行（能力自身带子进程超时），行为可预测。
+声明 ``background: true`` 的节点改到 daemon 线程执行，run 转
+``WAITING_FOR_EXTERNAL`` 让出推进租约——否则一次 MCP 调用要等满整段编译
+（ISSUE-BUILD-LONG-TASK-1）。
 """
 
 from __future__ import annotations
@@ -39,7 +41,7 @@ from ..contracts import (
     WorkflowDef,
     make_idempotency_key,
 )
-from ..db.store import Store, StoreError, utcnow
+from ..db.store import InvalidTransition, Store, StoreError, utcnow
 from . import gates as gate_mod
 from .expr import ExprError, evaluate, interpolate
 from .redact import redact_params, redacted_keys
@@ -257,6 +259,10 @@ class Engine:
         self.artifact_root = Path(artifact_root)
         self.artifact_root.mkdir(parents=True, exist_ok=True)
         self._sleep = sleep_fn
+        #: 后台节点线程（daemon）。留着引用只为 join 时不悬空，不参与调度。
+        self._bg_threads: list[threading.Thread] = []
+        #: 后台节点跑完后的回调（由 Runtime 注入，用来重新拿推进租约接着推）。
+        self._on_background_done: Any = None
         self._defaults = {
             "node_timeout_sec": 1800,
             "max_attempts": 2,
@@ -284,6 +290,10 @@ class Engine:
             self.store.set_run_status(run_id, RunStatus.RUNNING)
         elif st == RunStatus.WAITING_FOR_AGENT:
             return RunOutcome(run_id, st.value, reason="该 run 在等待 Agent，无法直接恢复")
+        elif st == RunStatus.WAITING_FOR_EXTERNAL:
+            return RunOutcome(
+                run_id, st.value, reason="该 run 的节点在后台执行，无法直接恢复"
+            )
         return self.advance(run_id)
 
     # ------------------------------------------------------------ 主循环
@@ -516,6 +526,11 @@ class Engine:
                 node_key=node.key,
                 iteration=iteration,
             )
+        if node.background:
+            return self._start_background(
+                run_id, node, nr, iteration, attempt, max_attempts
+            )
+
         try:
             result = self._run_capability(run, node, nr, iteration, attempt)
         except RegistryError as e:
@@ -566,6 +581,182 @@ class Engine:
             run_id, node, iteration, attempt, max_attempts,
             result.summary, retryable=retryable, node_run_id=nr["id"],
         )
+
+    def _start_background(
+        self,
+        run_id: str,
+        node: NodeDef,
+        nr: dict[str, Any],
+        iteration: int,
+        attempt: int,
+        max_attempts: int,
+    ) -> RunOutcome:
+        """把已 start 的节点交给 daemon 线程，run 立刻让出推进租约。"""
+        t = threading.Thread(
+            target=self._background_worker,
+            args=(run_id, node, nr, iteration, attempt, max_attempts),
+            name=f"node-bg-{node.key}",
+            daemon=True,
+        )
+        self._bg_threads = [x for x in self._bg_threads if x.is_alive()]
+        self._bg_threads.append(t)
+        # 先改状态再起线程：线程极快跑完时会立刻把状态改回 RUNNING，
+        # 反过来就成了「WAITING_FOR_EXTERNAL → RUNNING」打在 RUNNING 上。
+        self.store.set_run_status(
+            run_id,
+            RunStatus.WAITING_FOR_EXTERNAL,
+            event_payload={"node_key": node.key, "task_id": nr["id"]},
+        )
+        t.start()
+        return RunOutcome(
+            run_id,
+            RunStatus.WAITING_FOR_EXTERNAL.value,
+            node.key,
+            f"节点 {node.key} 在后台执行，run 已让出推进权",
+            waiting_task_id=nr["id"],
+        )
+
+    def _background_worker(
+        self,
+        run_id: str,
+        node: NodeDef,
+        nr: dict[str, Any],
+        iteration: int,
+        attempt: int,
+        max_attempts: int,
+    ) -> None:
+        """后台节点的收尾：跑完把 run 拉回 RUNNING 并交回调度。"""
+        try:
+            outcome = self._run_background_node(
+                run_id, node, nr, iteration, attempt, max_attempts
+            )
+        except Exception as e:  # 兜底：任何异常都不能让 run 永远停在 WAITING_FOR_EXTERNAL
+            tb = traceback.format_exc()
+            log_msg = f"后台节点 {node.key} 崩溃: {type(e).__name__}: {e}"
+            try:
+                self.store.finish_node(
+                    nr["id"],
+                    NodeStatus.FAILED,
+                    error={
+                        "code": "BACKGROUND_CRASH",
+                        "message": log_msg,
+                        "retryable": False,
+                        "traceback": tb[-2000:],
+                    },
+                )
+                self.store.set_run_status(
+                    run_id,
+                    RunStatus.WAITING_FOR_HUMAN,
+                    current_node=node.key,
+                    event_payload={"node_key": node.key},
+                )
+                self.store.add_human_action(
+                    run_id,
+                    nr["id"],
+                    "node_failed",
+                    log_msg,
+                    {"code": "BACKGROUND_CRASH", "node_key": node.key},
+                )
+            except Exception:
+                pass
+            return
+
+        if outcome is not None:
+            # 门禁不过 / 重试耗尽：状态已由 _on_failure / _check_attached_gate 落好
+            return
+
+        try:
+            self.store.set_run_status(
+                run_id, RunStatus.RUNNING, event_payload={"node_key": node.key}
+            )
+        except InvalidTransition:
+            # 期间被人工 cancel 了：状态已经是终态，不该再往回拉
+            return
+        if self._on_background_done is not None:
+            self._on_background_done(run_id)
+
+    def _run_background_node(
+        self,
+        run_id: str,
+        node: NodeDef,
+        nr: dict[str, Any],
+        iteration: int,
+        attempt: int,
+        max_attempts: int,
+    ) -> RunOutcome | None:
+        """与主循环里的 capability 分支同语义，只是重试在后台线程内自己走。"""
+        while True:
+            try:
+                result = self._run_capability(
+                    self._require_run(run_id), node, nr, iteration, attempt
+                )
+            except RegistryError as e:
+                self.store.finish_node(
+                    nr["id"],
+                    NodeStatus.FAILED,
+                    error={
+                        "code": "CAPABILITY_MISSING",
+                        "message": str(e),
+                        "retryable": False,
+                    },
+                )
+                return self._on_failure(
+                    run_id, node, iteration, attempt, max_attempts, str(e),
+                    retryable=False, node_run_id=nr["id"],
+                )
+            except Exception as e:
+                tb = traceback.format_exc()
+                self.store.finish_node(
+                    nr["id"],
+                    NodeStatus.FAILED,
+                    error={
+                        "code": "CAPABILITY_CRASH",
+                        "message": f"{type(e).__name__}: {e}",
+                        "retryable": True,
+                        "traceback": tb[-2000:],
+                    },
+                )
+                return self._on_failure(
+                    run_id, node, iteration, attempt, max_attempts,
+                    f"能力崩溃: {e}", retryable=True, node_run_id=nr["id"],
+                )
+
+            result = self._persist_evidence(run_id, nr["id"], result)
+
+            if result.ok and (result.exit_code in (None, 0)):
+                if node.gate:
+                    gated = self._check_attached_gate(
+                        self._require_run(run_id), node, nr, result, iteration
+                    )
+                    if gated is not None:
+                        return gated
+                self.store.finish_node(nr["id"], NodeStatus.SUCCEEDED, result=result)
+                self._merge_output(run_id, node, result, iteration)
+                self._apply_input_from(run_id, node, result.outputs)
+                self._advance_pc(run_id, node)
+                return None
+
+            retryable = bool(result.error and result.error.retryable)
+            self.store.finish_node(nr["id"], NodeStatus.FAILED, result=result)
+            outcome = self._on_failure(
+                run_id, node, iteration, attempt, max_attempts,
+                result.summary, retryable=retryable, node_run_id=nr["id"],
+            )
+            if outcome is not None:
+                return outcome
+
+            # _on_failure 返回 None 表示「还能再试一次」，这里补上主循环里
+            # _execute 做的那一步：开新的 attempt 行并 start。
+            attempt += 1
+            run = self._require_run(run_id)
+            nr = self.store.create_node_run(
+                run_id,
+                node.key,
+                iteration,
+                attempt,
+                redact_params(self._interpolated_params(run, node)),
+            )
+            self.store.start_node(nr["id"])
 
     def _run_capability(
         self,

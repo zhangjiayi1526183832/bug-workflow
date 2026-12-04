@@ -78,6 +78,14 @@ def _parse_node(key: str, raw: dict[str, Any]) -> NodeDef:
     if title is not None and not isinstance(title, str):
         raise DefinitionError(f"节点 {key!r} 的 title 必须是字符串（给人看的中文名）")
 
+    background = raw.get("background")
+    if background is not None and not isinstance(background, bool):
+        raise DefinitionError(f"节点 {key!r} 的 background 必须是 true/false")
+    if background and ntype != "capability":
+        raise DefinitionError(
+            f"节点 {key!r} 写了 background，但 type={ntype!r}；只有 capability 节点能后台跑"
+        )
+
     return NodeDef(
         key=key,
         type=ntype,  # type: ignore[arg-type]
@@ -92,6 +100,7 @@ def _parse_node(key: str, raw: dict[str, Any]) -> NodeDef:
         timeout_sec=raw.get("timeout_sec"),
         max_attempts=raw.get("max_attempts"),
         on_exhausted=on_ex,
+        background=bool(background),
         instructions=str(raw.get("instructions") or ""),
         input_from=input_from.strip() if isinstance(input_from, str) else None,
         title=str(title).strip() if isinstance(title, str) else "",

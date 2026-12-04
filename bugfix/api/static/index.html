@@ -276,6 +276,7 @@
   .st-WAITING_AGENT { color: var(--info); }
   .st-PAUSED { color: var(--warn); }
   .st-WAITING_FOR_AGENT { color: var(--info); }
+  .st-WAITING_FOR_EXTERNAL { color: var(--info); }
   .st-WAITING_FOR_HUMAN { color: var(--warn); }
   .st-WAITING_FOR_REVIEW { color: var(--ok); }
   .st-FAILED { color: var(--err); }
@@ -727,6 +728,7 @@ const RUN_STATUS_ZH = {
   RUNNING: "运行中",
   PAUSED: "已暂停",
   WAITING_FOR_AGENT: "等 Agent",
+  WAITING_FOR_EXTERNAL: "后台执行中",
   WAITING_FOR_HUMAN: "等人工",
   WAITING_FOR_REVIEW: "待复核",
   FAILED: "失败",
@@ -737,7 +739,8 @@ function badge(status) {
   const st = status || "PENDING";
   const b = el("span", "badge st-" + st, RUN_STATUS_ZH[st] || st);
   b.title = st;
-  if (st === "RUNNING" || st === "WAITING_FOR_AGENT") b.classList.add("pulse");
+  if (st === "RUNNING" || st === "WAITING_FOR_AGENT" || st === "WAITING_FOR_EXTERNAL")
+    b.classList.add("pulse");
   return b;
 }
 
@@ -1221,6 +1224,7 @@ function updateButtons() {
   const run = S.detail;
   const st = run ? run.status : null;
   $("btn-start").disabled = !run || st !== "PENDING";
+  // WAITING_FOR_EXTERNAL 不给暂停：恢复时会再起一份同样的长任务。
   $("btn-pause").disabled = !run || !(st === "RUNNING" || st === "WAITING_FOR_AGENT");
   $("btn-resume").disabled = !run || !(st === "PAUSED" || st === "WAITING_FOR_HUMAN");
   $("btn-cancel").disabled = !run ||

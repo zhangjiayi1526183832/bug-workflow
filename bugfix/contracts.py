@@ -24,6 +24,8 @@ class RunStatus(str, enum.Enum):
     RUNNING = "RUNNING"
     PAUSED = "PAUSED"
     WAITING_FOR_AGENT = "WAITING_FOR_AGENT"
+    #: 节点在本进程后台线程里跑（``NodeDef.background``），run 不占推进租约。
+    WAITING_FOR_EXTERNAL = "WAITING_FOR_EXTERNAL"
     WAITING_FOR_HUMAN = "WAITING_FOR_HUMAN"
     WAITING_FOR_REVIEW = "WAITING_FOR_REVIEW"
     FAILED = "FAILED"
@@ -42,6 +44,7 @@ ALLOWED_RUN_TRANSITIONS: dict[RunStatus, frozenset[RunStatus]] = {
         {
             RunStatus.PAUSED,
             RunStatus.WAITING_FOR_AGENT,
+            RunStatus.WAITING_FOR_EXTERNAL,
             RunStatus.WAITING_FOR_HUMAN,
             RunStatus.WAITING_FOR_REVIEW,
             RunStatus.FAILED,
@@ -53,6 +56,17 @@ ALLOWED_RUN_TRANSITIONS: dict[RunStatus, frozenset[RunStatus]] = {
     ),
     RunStatus.WAITING_FOR_AGENT: frozenset(
         {RunStatus.RUNNING, RunStatus.FAILED, RunStatus.CANCELLED}
+    ),
+    # 后台节点跑完由它自己把 run 拉回 RUNNING；**不给 PAUSED**：
+    # 暂停后恢复会让同一个节点再起一份，正好撞回 ISSUE-ORPHAN-EXEC-1。
+    # 失败/门禁不通过时后台线程要能把 run 推到 WAITING_FOR_HUMAN 或 FAILED。
+    RunStatus.WAITING_FOR_EXTERNAL: frozenset(
+        {
+            RunStatus.RUNNING,
+            RunStatus.WAITING_FOR_HUMAN,
+            RunStatus.FAILED,
+            RunStatus.CANCELLED,
+        }
     ),
     RunStatus.WAITING_FOR_HUMAN: frozenset(
         {RunStatus.RUNNING, RunStatus.FAILED, RunStatus.CANCELLED}
@@ -333,6 +347,11 @@ class NodeDef:
     timeout_sec: int | None = None
     max_attempts: int | None = None
     on_exhausted: str | None = None
+    #: capability 节点丢到后台线程跑，run 转 ``WAITING_FOR_EXTERNAL`` 让出推进权。
+    #:
+    #: 为「编译要 2~5 小时、MCP 单次调用只有 30 分钟」而加（ISSUE-BUILD-LONG-TASK-1）：
+    #: 同步跑的话引擎会把整条链（build→deploy→verify）压在一次工具调用里。
+    background: bool = False
     #: agent 节点的提示词
     instructions: str = ""
     #: 成功后把 ``outputs`` 里的哪个键写回 ``run["bug_input"]``（见 ISSUE-INTAKE-DEAD-1）。
