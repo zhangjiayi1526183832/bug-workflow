@@ -41,7 +41,7 @@ from ..contracts import (
     WorkflowDef,
     make_idempotency_key,
 )
-from ..db.store import InvalidTransition, Store, StoreError, utcnow
+from ..db.store import InvalidTransition, Store, StoreError, future, utcnow
 from . import gates as gate_mod
 from .expr import ExprError, evaluate, interpolate
 from .redact import redact_params, redacted_keys
@@ -266,6 +266,13 @@ class Engine:
             "on_exhausted": "pause_for_human",
             "agent_lease_sec": 1800,
             "device_lock_ttl_sec": 1800,
+            # 回探节奏：从 5s 起步翻倍到 300s 封顶。编 3 小时原先每 5 秒问一次
+            # 目标机，共 ~2000 次 ssh；退避后只 ~40 次。
+            "external_poll_initial_sec": 5,
+            "external_poll_max_sec": 300,
+            # 连续探测失败（连不上目标机）到这个次数就停人工。原先是无限等，
+            # 目标机彻底失联时 run 永远停在 WAITING_FOR_EXTERNAL 且无人知晓。
+            "external_poll_max_errors": 12,
         }
         self._defaults.update(wf.defaults)
 
@@ -645,6 +652,10 @@ class Engine:
                 "iteration": iteration,
                 "attempt": attempt,
                 "max_attempts": max_attempts,
+                "poll_count": 0,
+                "external_errors": 0,
+                # 首探立刻做：刚提交完就干等 5 秒没有意义。
+                "next_poll_at": "",
             },
         )
         self.store.set_run_status(
@@ -661,7 +672,12 @@ class Engine:
         )
 
     def poll_external(self, run_id: str) -> RunOutcome:
-        """回探后台节点：还在跑就原样返回，跑完了收尾并继续推进。"""
+        """回探后台节点：还在跑就原样返回，跑完了收尾并继续推进。
+
+        节奏由句柄里的 ``next_poll_at`` 控制（见 ``_schedule_next_poll``）：
+        调度心跳每 5 秒一轮，但真正去问目标机的间隔从 5s 翻倍到 300s，
+        免得一份三小时的编译被问上两千次。
+        """
         run = self._require_run(run_id)
         rows = [
             r for r in self.store.list_external_node_runs() if r["run_id"] == run_id
@@ -678,6 +694,16 @@ class Engine:
         external = nr.get("external") or {}
         node = self.wf.node(str(nr["node_key"]))
 
+        if not self._poll_due(external):
+            # 没到点：什么都不做，但也别让调用方以为 run 动了。
+            return RunOutcome(
+                run_id,
+                RunStatus.WAITING_FOR_EXTERNAL.value,
+                node.key,
+                f"下次回探在 {external.get('next_poll_at')}",
+                waiting_task_id=nr["id"],
+            )
+
         run = self._require_run(run_id)
         try:
             result = self._run_capability(
@@ -689,30 +715,16 @@ class Engine:
                 extra_params={"action": "collect", "handle": external},
             )
         except Exception as e:
-            # 回探本身失败（连不上目标机等）：**不是**任务失败，继续等。
-            # 这里判失败会把一份可能还在跑的两小时编译丢掉。
-            self.store.append_event(
-                run_id,
-                "node.log",
-                {"log": f"[warn] 回探后台节点 {node.key} 失败: {type(e).__name__}: {e}"},
-                node_key=node.key,
-                iteration=int(nr["iteration"]),
-            )
-            return RunOutcome(
-                run_id,
-                RunStatus.WAITING_FOR_EXTERNAL.value,
-                node.key,
-                f"回探失败，稍后重试: {e}",
-                waiting_task_id=nr["id"],
-            )
+            return self._on_poll_error(run_id, node, nr, external, e)
 
         if (result.outputs or {}).get("status") == "pending":
-            return RunOutcome(
+            return self._reschedule(
                 run_id,
-                RunStatus.WAITING_FOR_EXTERNAL.value,
-                node.key,
-                result.summary,
-                waiting_task_id=nr["id"],
+                node,
+                nr,
+                external,
+                probe_state=str((result.outputs or {}).get("probe_state") or ""),
+                summary=result.summary,
             )
 
         result = self._persist_evidence(run_id, nr["id"], result)
@@ -774,6 +786,178 @@ class Engine:
             node.key,
             "已重新提交后台任务",
             waiting_task_id=fresh["id"],
+        )
+
+    def stop_external(self, run_id: str) -> list[dict[str, Any]]:
+        """终止这个 run 名下所有在目标机上跑的后台任务。
+
+        ``cancel_run`` 只改库状态时，编译进程会继续往 ``build/`` 里写，下一轮
+        再撞 ISSUE-ORPHAN-EXEC-1。这里是尽力清理：停不掉也返回原因，不抛异常。
+        """
+        stopped: list[dict[str, Any]] = []
+        run = self._require_run(run_id)
+        for nr in self.store.list_external_node_runs():
+            if nr["run_id"] != run_id:
+                continue
+            external = nr.get("external") or {}
+            node = self.wf.node(str(nr["node_key"]))
+            try:
+                result = self._run_capability(
+                    run,
+                    node,
+                    nr,
+                    int(nr["iteration"]),
+                    int(nr["attempt"]),
+                    extra_params={"action": "stop", "handle": external},
+                )
+                stopped.append(
+                    {
+                        "node_key": node.key,
+                        "stopped": bool((result.outputs or {}).get("stopped")),
+                        "message": result.summary,
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001 - 清理失败不能挡住取消
+                stopped.append(
+                    {
+                        "node_key": node.key,
+                        "stopped": False,
+                        "message": f"停止失败: {type(exc).__name__}: {exc}",
+                    }
+                )
+            self.store.set_node_external(nr["id"], None)
+            self.store.append_event(
+                run_id,
+                "node.log",
+                {"log": f"[warn] 已尝试终止后台任务 {node.key}: {stopped[-1]['message']}"},
+                node_key=node.key,
+                iteration=int(nr["iteration"]),
+            )
+        return stopped
+
+    def _poll_due(self, external: dict[str, Any]) -> bool:
+        """句柄里的 ``next_poll_at`` 还没到就不必去问目标机。"""
+        due = str(external.get("next_poll_at") or "")
+        if not due:
+            return True
+        return utcnow() >= due
+
+    def _poll_sec(self, key: str, default: int) -> int:
+        """读回探间隔配置。**不能**写成 ``x or default``：0 是合法值（关掉退避）。"""
+        raw = self._defaults.get(key)
+        try:
+            return max(0, int(raw))
+        except (TypeError, ValueError):
+            return default
+
+    def _next_poll(self, external: dict[str, Any], *, probe_state: str = "") -> dict[str, Any]:
+        """算出下一次回探时间与下一次间隔。
+
+        间隔按次数翻倍：5、10、20…封顶 300 秒。一份三小时的编译因此只被问
+        几十次而不是几千次。``unknown``（连不上）要单独计数，连续失联到上限
+        就停人工——否则目标机彻底坏了，run 会永远停在 WAITING_FOR_EXTERNAL。
+        """
+        count = int(external.get("poll_count") or 0) + 1
+        initial = self._poll_sec("external_poll_initial_sec", 5)
+        ceiling = self._poll_sec("external_poll_max_sec", 300)
+        interval = min(ceiling, initial * (2 ** min(count - 1, 12)))
+        errors = int(external.get("external_errors") or 0)
+        if probe_state == "unknown":
+            errors += 1
+        else:
+            errors = 0
+        return {
+            **external,
+            "poll_count": count,
+            "poll_interval_sec": interval,
+            "external_errors": errors,
+            "next_poll_at": future(interval),
+        }
+
+    def _reschedule(
+        self,
+        run_id: str,
+        node: NodeDef,
+        nr: dict[str, Any],
+        external: dict[str, Any],
+        *,
+        probe_state: str,
+        summary: str,
+    ) -> RunOutcome:
+        self.store.set_node_external(nr["id"], self._next_poll(external, probe_state=probe_state))
+        return RunOutcome(
+            run_id,
+            RunStatus.WAITING_FOR_EXTERNAL.value,
+            node.key,
+            summary,
+            waiting_task_id=nr["id"],
+        )
+
+    def _on_poll_error(
+        self,
+        run_id: str,
+        node: NodeDef,
+        nr: dict[str, Any],
+        external: dict[str, Any],
+        exc: BaseException,
+    ) -> RunOutcome:
+        """回探本身失败：默认继续等，连续失联到上限才停人工。
+
+        单次连不上**不是**任务失败——判失败会把一份可能还在跑的两小时编译
+        丢掉。但无限等也不行：目标机彻底失联时没人知道 run 卡在哪。
+        """
+        nxt = self._next_poll(external, probe_state="unknown")
+        errors = int(nxt["external_errors"])
+        limit = int(self._defaults.get("external_poll_max_errors") or 12)
+        message = f"回探后台节点 {node.key} 失败: {type(exc).__name__}: {exc}"
+        self.store.append_event(
+            run_id,
+            "node.log",
+            {"log": f"[warn] {message}（连续 {errors}/{limit} 次）"},
+            node_key=node.key,
+            iteration=int(nr["iteration"]),
+        )
+        if errors < limit:
+            self.store.set_node_external(nr["id"], nxt)
+            return RunOutcome(
+                run_id,
+                RunStatus.WAITING_FOR_EXTERNAL.value,
+                node.key,
+                f"{message}；稍后重试（{errors}/{limit}）",
+                waiting_task_id=nr["id"],
+            )
+
+        detail = {
+            "code": "EXTERNAL_POLL_LOST",
+            "node_key": node.key,
+            "errors": errors,
+            "last_error": f"{type(exc).__name__}: {exc}",
+            "log_path": external.get("log_path"),
+        }
+        self.store.finish_node(
+            nr["id"], NodeStatus.FAILED, error={**detail, "retryable": False}
+        )
+        self.store.set_node_external(nr["id"], None)
+        self.store.set_run_status(
+            run_id,
+            RunStatus.WAITING_FOR_HUMAN,
+            current_node=node.key,
+            event_payload=detail,
+        )
+        self.store.add_human_action(
+            run_id,
+            nr["id"],
+            "node_failed",
+            f"连续 {errors} 次回探 {node.key} 都连不上目标机。任务可能还在跑，"
+            f"日志 {external.get('log_path')}；确认目标机恢复后可用 retry_node 重试",
+            detail,
+        )
+        return RunOutcome(
+            run_id,
+            RunStatus.WAITING_FOR_HUMAN.value,
+            node.key,
+            f"连续 {errors} 次回探失败，已转人工",
+            waiting_task_id=nr["id"],
         )
 
     def _run_capability(

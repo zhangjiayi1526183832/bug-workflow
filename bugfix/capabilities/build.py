@@ -562,6 +562,39 @@ def _utcnow() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _stale_artifacts(
+    artifacts: list[dict[str, Any]], started_at: Any
+) -> list[dict[str, Any]]:
+    """挑出「比本次任务开始还旧」的产物。
+
+    编译报 exit 0 不代表产物是这次生成的：``build/`` 里可能留着上一轮的镜像，
+    make 认为无事可做就直接成功。门禁只看退出码与日志，这种陈旧产物会一路
+    流到部署，最后刷上去的是上一版固件。
+    """
+    text = str(started_at or "")
+    if not text:
+        return []
+    try:
+        begin = datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=timezone.utc
+        )
+    except ValueError:
+        return []
+    # 留 60 秒余量：目标机与平台时钟常有几秒差，卡太死会误报。
+    limit = begin.timestamp() - 60
+    stale: list[dict[str, Any]] = []
+    for entry in artifacts:
+        raw = str(entry.get("mtime") or "").strip()
+        if not raw:
+            continue
+        try:
+            if float(raw) < limit:
+                stale.append(entry)
+        except ValueError:
+            continue
+    return stale
+
+
 def _elapsed_sec(started_at: Any) -> float:
     """从 ISO 时间戳算到现在的秒数；算不出就返回 0（不编造耗时）。"""
     text = str(started_at or "")
@@ -618,6 +651,8 @@ class BuildRunCapability(BaseCapability):
             return self._submit(ctx, params)
         if action == "collect":
             return self._collect(ctx, params)
+        if action == "stop":
+            return self._stop(ctx, params)
         return self._run_sync(ctx, params)
 
     # ------------------------------------------------------------ 后台两步
@@ -721,6 +756,7 @@ class BuildRunCapability(BaseCapability):
         workdir = handle.get("workdir")
         timeout = int(handle.get("timeout_sec") or _resolve_timeout(params))
         globs = handle.get("artifact_globs") or []
+        started_at = handle.get("started_at")
         try:
             runner = _resolve_runner(ctx, params, timeout)
         except _NoTarget:
@@ -735,7 +771,7 @@ class BuildRunCapability(BaseCapability):
             return CapabilityResult(
                 ok=True,
                 summary=f"编译仍在后台执行（{state}）",
-                outputs={"status": "pending", "handle": handle},
+                outputs={"status": "pending", "probe_state": state, "handle": handle},
             )
 
         log_text = _bgjob.read_log_tail(runner, str(handle.get("log_path") or ""))
@@ -759,6 +795,7 @@ class BuildRunCapability(BaseCapability):
         artifacts = self._collect_artifacts(
             ctx, runner, workdir, _as_glob_list(globs), timeout=min(timeout, 300)
         )
+        stale = _stale_artifacts(artifacts, started_at)
         step = {
             "command": " ".join(handle.get("commands") or []),
             "exit_code": exit_code,
@@ -773,6 +810,7 @@ class BuildRunCapability(BaseCapability):
             "log_sha256": log_ev.meta["sha256"],
             "artifacts": artifacts,
             "artifact_count": len(artifacts),
+            "stale_artifacts": stale,
             "duration_sec": _elapsed_sec(handle.get("started_at")),
             "steps": [step],
             "stdout_tail": (log_text or "")[-2000:],
@@ -780,6 +818,17 @@ class BuildRunCapability(BaseCapability):
             "command": handle.get("commands") or [],
             "log_path": handle.get("log_path"),
         }
+
+        if stale:
+            names = "、".join(str(a.get("name") or a.get("path")) for a in stale[:5])
+            return CapabilityResult.failure(
+                "BUILD_ARTIFACT_STALE",
+                f"编译报成功，但 {len(stale)} 个产物比本次任务开始还旧（{names}）。"
+                "make 判定无事可做，这些是上一轮遗留的文件；刷上去就是旧固件。"
+                "确认 build/ 干净后带 platform_cache=always 重跑，或先清掉旧产物",
+                retryable=False,
+                **outputs,
+            )
 
         if status == "success":
             return CapabilityResult(
@@ -819,6 +868,34 @@ class BuildRunCapability(BaseCapability):
             f"构建失败（exit={exit_code}）：{tail}{hint}",
             retryable=(code not in _NON_RETRYABLE_BUILD),
             **outputs,
+        )
+
+    def _stop(
+        self, ctx: CapabilityContext, params: dict[str, Any]
+    ) -> CapabilityResult:
+        """终止提交出去的后台编译（``cancel_run`` 用）。
+
+        只改库状态不杀进程，等于让一份两小时的编译继续占用 ``build/``，
+        下一轮再撞 ISSUE-ORPHAN-EXEC-1。
+        """
+        handle = params.get("handle") or {}
+        if not isinstance(handle, dict) or not handle.get("pid_path"):
+            return CapabilityResult.failure(
+                "BG_HANDLE_MISSING", "stop 需要 submit 返回的 handle", retryable=False
+            )
+        try:
+            runner = _resolve_runner(ctx, params, int(handle.get("timeout_sec") or 90))
+        except _NoTarget:
+            return CapabilityResult.failure(
+                "NO_TARGET", "没有可用执行目标", retryable=False
+            )
+        outcome = _bgjob.stop_job(runner, handle)
+        ctx.log_info(f"[build] {outcome['message']}")
+        # 停不掉不算编译失败：run 已经被取消了，这里只负责尽力清理现场。
+        return CapabilityResult(
+            ok=True,
+            summary=outcome["message"],
+            outputs={"status": "stopped", "stopped": outcome["stopped"], **outcome},
         )
 
     def _preflight(
@@ -917,6 +994,8 @@ class BuildRunCapability(BaseCapability):
 
         results: list[ExecResult] = []
         status = "success"
+        # 给产物时效校验用：比这更旧的文件不是本次编出来的。
+        run_started_at = _utcnow()
         # 构建的真实退出码。成功时是 0，不能留 None：
         # 门禁的 accept_when 会写 ``nodes.build.output.exit_code == 0``，
         # 若成功回 None 这条条件恒为假，门禁永远过不去。
@@ -973,6 +1052,7 @@ class BuildRunCapability(BaseCapability):
             ctx, runner, workdir, _as_glob_list(params.get("artifact_globs")),
             timeout=min(timeout, 300),
         )
+        stale = _stale_artifacts(artifacts, run_started_at)
 
         outputs: dict[str, Any] = {
             "status": status,
@@ -981,6 +1061,7 @@ class BuildRunCapability(BaseCapability):
             "log_sha256": log_ev.meta["sha256"],
             "artifacts": artifacts,
             "artifact_count": len(artifacts),
+            "stale_artifacts": stale,
             "duration_sec": duration_sec,
             "steps": [self._step(r) for r in results],
             "stdout_tail": results[-1].tail(2000) if results else "",
@@ -990,6 +1071,17 @@ class BuildRunCapability(BaseCapability):
             **cache_info,
             **link_info,
         }
+
+        if status == "success" and stale:
+            names = "、".join(str(a.get("name") or a.get("path")) for a in stale[:5])
+            return CapabilityResult.failure(
+                "BUILD_ARTIFACT_STALE",
+                f"编译报成功，但 {len(stale)} 个产物比本次任务开始还旧（{names}）。"
+                "make 判定无事可做，这些是上一轮遗留的文件；刷上去就是旧固件。"
+                "确认 build/ 干净后带 platform_cache=always 重跑，或先清掉旧产物",
+                retryable=False,
+                **outputs,
+            )
 
         if status != "success":
             # §1.10：编译失败可重试（环境抖动居多）。

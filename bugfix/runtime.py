@@ -616,10 +616,19 @@ class Runtime:
 
     def cancel_run(self, run_id: str, reason: str = "") -> dict[str, Any]:
         with self._lock(run_id):
-            self._require(run_id)
+            run = self._require(run_id)
+            stopped: list[dict[str, Any]] = []
+            if run.get("status") == RunStatus.WAITING_FOR_EXTERNAL.value:
+                # 只改状态不杀进程，等于让一份两小时的编译继续占着 build/。
+                try:
+                    stopped = self._engine(run["def_id"]).stop_external(run_id)
+                except Exception as exc:  # noqa: BLE001 - 清理失败不能挡住取消
+                    log.warning("终止 run %s 的后台任务失败: %s", run_id, exc)
             self.store.release_run_devices(run_id)
             self.store.set_run_status(
-                run_id, RunStatus.CANCELLED, event_payload={"reason": reason}
+                run_id,
+                RunStatus.CANCELLED,
+                event_payload={"reason": reason, "stopped_external": stopped},
             )
             return self.store.get_run(run_id)  # type: ignore[return-value]
 

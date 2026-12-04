@@ -33,6 +33,7 @@ __all__ = [
     "start_job",
     "probe_job",
     "read_log_tail",
+    "stop_job",
 ]
 
 #: 提交成功的回显标记。平台据此确认这条命令确实被 shell 接下了。
@@ -154,6 +155,72 @@ def probe_job(runner: Any, handle: dict[str, Any], *, timeout: int = 60) -> dict
     if _GONE_MARK in text:
         return {"state": "gone"}
     return {"state": "unknown"}
+
+
+#: 停止命令的回显标记。
+_NO_PID_MARK = "__bugfix_job_nopid__"
+_ALREADY_MARK = "__bugfix_job_already__"
+_TERMED_MARK = "__bugfix_job_termed__"
+_KILLED_MARK = "__bugfix_job_killed__"
+
+
+def stop_job(
+    runner: Any,
+    handle: dict[str, Any],
+    *,
+    grace_sec: int = 10,
+    timeout: int = 90,
+) -> dict[str, Any]:
+    """终止后台任务的**进程组**，返回 ``{"stopped": bool, "state": str, "message": str}``。
+
+    任务是用 ``setsid`` 起的，``$$`` 记下来的就是会话首进程，所以
+    ``kill -TERM -<pid>`` 打的是整组。只杀 bash 会留下 ``docker exec`` / ``make``
+    这些子进程继续往 ``build/`` 里写，下一轮又踩着他们说「目录非空」
+    （ISSUE-ORPHAN-EXEC-1 / ISSUE-BUILD-LONG-TASK-1）。
+
+    ``stopped=False`` 不代表失败：任务本来就跑完了（``already``）也没必要再杀。
+    """
+    pid_path = str(handle.get("pid_path") or "")
+    if not pid_path:
+        return {"stopped": False, "state": "nopid", "message": "句柄里没有 pid 文件路径"}
+
+    q = shlex.quote(pid_path)
+    grace = max(0, int(grace_sec))
+    script = (
+        f'if [ -f {q} ]; then pid=$(cat {q} 2>/dev/null); else pid=""; fi\n'
+        'case "$pid" in\n'
+        f'  ""|*[!0-9]*) echo {_NO_PID_MARK}; exit 0 ;;\n'
+        "esac\n"
+        f'if [ "$pid" -le 1 ]; then echo {_NO_PID_MARK}; exit 0; fi\n'
+        f'if ! kill -0 "$pid" 2>/dev/null; then echo {_ALREADY_MARK}; exit 0; fi\n'
+        'kill -TERM -"$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null\n'
+        "n=0\n"
+        f'while [ "$n" -lt {grace} ]; do\n'
+        "  sleep 1\n"
+        f'  if ! kill -0 "$pid" 2>/dev/null; then echo {_TERMED_MARK}; exit 0; fi\n'
+        "  n=$((n+1))\n"
+        "done\n"
+        'kill -KILL -"$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null\n'
+        f"echo {_KILLED_MARK}\n"
+    )
+    try:
+        result = runner.run(script, timeout=timeout)
+    except Exception as exc:  # noqa: BLE001 - 连不上要变成可读原因，不能吞
+        return {"stopped": False, "state": "unknown", "message": f"停止后台任务时执行通道报错：{exc}"}
+
+    text = result.stdout or ""
+    if _TERMED_MARK in text or _KILLED_MARK in text:
+        state = "termed" if _TERMED_MARK in text else "killed"
+        return {"stopped": True, "state": state, "message": f"已停止后台任务（{state}）"}
+    if _ALREADY_MARK in text:
+        return {"stopped": False, "state": "already", "message": "后台任务已经不在运行"}
+    if _NO_PID_MARK in text:
+        return {"stopped": False, "state": "nopid", "message": f"pid 文件缺失或内容非法：{pid_path}"}
+    return {
+        "stopped": False,
+        "state": "unknown",
+        "message": f"停止结果不可读：{text[-300:] or result.tail(300)}",
+    }
 
 
 def read_log_tail(runner: Any, log_path: str, *, limit: int = 200_000) -> str:

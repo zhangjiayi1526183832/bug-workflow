@@ -433,7 +433,11 @@ def bugfix_resume_run(runtime: RuntimeLike, run_id: str, reason: str = "") -> di
 
 
 def bugfix_cancel_run(runtime: RuntimeLike, run_id: str, reason: str = "") -> dict[str, Any]:
-    """取消运行实例（释放设备锁，进入终态 CANCELLED，不可再恢复）。"""
+    """取消运行实例（释放设备锁，进入终态 CANCELLED，不可再恢复）。
+
+    若该 run 正有节点在目标机上后台执行（``WAITING_FOR_EXTERNAL``），会先尽力
+    终止那个任务：只改库状态的话，一份两小时的编译会继续占着 ``build/``。
+    """
     _require_run(runtime, run_id)
     try:
         run = runtime.cancel_run(run_id, reason=reason)
