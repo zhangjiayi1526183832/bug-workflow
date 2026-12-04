@@ -242,7 +242,9 @@ bugfix_claim_agent_task("my-worker")
 bugfix_submit_agent_result(task_id, claim_token, result)
   → {accepted: true, next: {...}}      再领下一个（plan_fix → apply_fix）
   → 三个 agent 节点都交完后，平台自己跑 build → deploy → verify → regression → summary → handoff
-  → 走到 build 时返回 status=WAITING_FOR_EXTERNAL：编译在后台线程里跑，这次调用立刻返回
+  → 走到 build 时返回 status=WAITING_FOR_EXTERNAL：编译已提交到编译机后台，这次调用立刻返回
+  → 之后每次 bugfix_advance_run / 调度心跳都会回探一次，编完了自动往下走；
+    进程重启也没关系，任务还在编译机上跑，句柄存在 node_run.external_json 里
     隔几分钟 bugfix_get_run(run_id) 看一次，回到 RUNNING 就说明编完了
 bugfix_get_run(run_id)                  → WAITING_FOR_REVIEW
 bugfix_list_artifacts(run_id)           → 报告、补丁、构建产物、拓扑快照
@@ -454,7 +456,7 @@ bugfix_list_runs()                     # 忘了 run_id 时先列出来
 | `PENDING` | `null`，还没开始 |
 | `RUNNING` | **刚执行完**的那个节点（正在跑的是它的下一个） |
 | `WAITING_FOR_AGENT` | **正在等 Agent 处理**的那个节点，也就是你要领的任务 |
-| `WAITING_FOR_EXTERNAL` | **正在后台线程里跑**的那个节点（目前只有 `build`）；`current_node` 仍指它的前一个 |
+| `WAITING_FOR_EXTERNAL` | **在目标机后台跑**的那个节点（目前只有 `build`）；任务与平台进程解耦，重启后按句柄回探接着等 |
 | `WAITING_FOR_HUMAN` | **卡住**的那个节点（门禁失败 / 等人判断） |
 | `WAITING_FOR_REVIEW` | 最后执行完的节点 |
 | `FAILED` | 失败的节点 |

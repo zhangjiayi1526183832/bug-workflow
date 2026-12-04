@@ -4139,50 +4139,73 @@ Software Image   : /data/PicOS-9.8.7-fixbug-18897-EC1-bdc7bfe9b1.bin
 - 根治方向 2（共享缓存）要改 pica8 侧 `Makefile` 的绝对路径，超出「只改业务代码」
   的约束；方向 3（只编子树）出不了可刷机镜像，`deploy` 无法验证。
 
-**lead 的修法（已落地，2026-12-04）**
+**lead 的修法（已落地，2026-12-04，两段）**
 
-根治方向 1 实现完了：`RunStatus` 新增 `WAITING_FOR_EXTERNAL`，能力节点可以声明
-`background: true`，引擎把 `cap.run` 丢进 daemon 线程，run 立刻让出推进租约返回。
+根治方向 1 分两段做完。第一段只让出推进权，第二段才真正做到「任务活着、平台可重启」。
+
+**第一段：能力节点可以声明 `background: true`，run 让出推进租约。**
+`RunStatus` 新增 `WAITING_FOR_EXTERNAL`，`ALLOWED_RUN_TRANSITIONS` 加
+`RUNNING → WAITING_FOR_EXTERNAL` 与
+`WAITING_FOR_EXTERNAL → {RUNNING, WAITING_FOR_HUMAN, FAILED, CANCELLED}`；`NodeDef.background`；
+`bugfix/engine/loader.py` 解析并校验（非 bool 报错、非 capability 节点报错）。
 `definitions/bug_fix.yaml` 的 `build` 节点已声明 `background: true`。
 
-改到的位置：
+**第二段：任务搬到目标机的 shell 里，句柄落库，靠回探续跑。**
+第一段的实现是进程内 daemon 线程，解决了「一次 MCP 调用等满 2~5 小时」，
+但没解决「进程重启要从头再编」——线程随进程消失。第二段把「跑」交给目标机：
 
-- `bugfix/contracts.py`：`RunStatus.WAITING_FOR_EXTERNAL`；`ALLOWED_RUN_TRANSITIONS`
-  加 `RUNNING → WAITING_FOR_EXTERNAL`，以及
-  `WAITING_FOR_EXTERNAL → {RUNNING, WAITING_FOR_HUMAN, FAILED, CANCELLED}`；`NodeDef.background`。
-- `bugfix/engine/loader.py`：解析 `background`，非 bool 报错，非 capability 节点报错。
-- `bugfix/engine/engine.py`：`_start_background` / `_background_worker` /
-  `_run_background_node`。`_execute` 的 capability 分支命中 `node.background` 时
-  直接返回 `WAITING_FOR_EXTERNAL` 的 `RunOutcome`。
-- `bugfix/runtime.py`：`_engine()` 注入 `_on_background_done`，后台节点跑完回调
-  `advance_run` 接回调度（拿不到租约时重试 30 次，避免与主线程释放租约的瞬间撞车）；
-  `pause_run` 对 `WAITING_FOR_EXTERNAL` 直接拒绝。
-- `bugfix/db/store.py`：`recover_interrupted()` 新增第 3 步，把重启后仍停在
-  `WAITING_FOR_EXTERNAL` 的 run 拉回 `RUNNING`，返回 `resumed_external`。
-- `bugfix/api/static/index.html`、`README.md`、`bugfix/mcp/tools.py`：状态名、着色、
-  脉动、暂停按钮、文档口径。
+- `bugfix/capabilities/_bgjob.py`：`start_job` 用
+  `setsid nohup bash -c <script> </dev/null ><log> 2>&1 & echo __bugfix_job_started__`
+  提交（与 `deploy._detach_upgrade` 同源，`</dev/null` 与 `setsid` 的理由相同），
+  脚本里先落 pid、每条命令失败即落退出码并退出、全成功落 0；`probe_job` 回探
+  `done / running / gone / unknown` 四态；`read_log_tail` 读日志尾巴。
+- `bugfix/capabilities/build.py`：`build.run` 按 `action` 分派——`submit` 走
+  `_submit`（预检 → 清缓存 → 建远端目录 → 提交 → 返回句柄），`collect` 走
+  `_collect`（回探；`pending` 原样返回，结束则按同步路径的语义收尾），
+  不传 `action` 仍是原来的同步实现 `_run_sync`（向后兼容）。
+- `bugfix/db/schema.sql` 与 `store.py`：`node_run.external_json` 存句柄，
+  `SCHEMA_VERSION` 1 → 2 并加了 `_migrate`（`CREATE TABLE IF NOT EXISTS` 不给
+  老表补列，必须显式 `ALTER TABLE`）；`set_node_external` / `list_external_node_runs`。
+- `bugfix/engine/engine.py`：`_start_external`（提交 + 落句柄 + 置
+  `WAITING_FOR_EXTERNAL`）、`poll_external`（回探 → 收尾 → 继续推进；可重试失败
+  会开新 attempt 并**重新提交**）。
+- `bugfix/runtime.py`：`tick()` 增加一条 `WAITING_FOR_EXTERNAL` 扫描，
+  `poll_external_run` 走与 `advance_run` 相同的锁与租约。
+- `bugfix/db/store.py` 的 `recover_interrupted()`：**带句柄的 `RUNNING` 节点不判死**
+  （任务在目标机上还在跑，判 FAILED 等于白丢 2~5 小时）；只有不带句柄的
+  `WAITING_FOR_EXTERNAL` run 才拉回 `RUNNING` 重跑。
 
 三个设计取舍值得记下来：
 
-1. **不给 `WAITING_FOR_EXTERNAL → PAUSED`**。暂停后恢复会让同一个节点再起一份，
-   正好撞回 ISSUE-ORPHAN-EXEC-1（两份编译写同一棵 `build/`）。要停就 cancel。
-2. **先改状态再起线程**（`_start_background`）。反过来的话，线程极快跑完时会把
-   `RUNNING` 撞成 `WAITING_FOR_EXTERNAL → RUNNING` 打在 `RUNNING` 上，抛非法状态转移。
-3. **`recover_interrupted` 必须把 `WAITING_FOR_EXTERNAL` 拉回 `RUNNING`**。后台线程
-   随进程消失，而 `tick()` 只扫 `RUNNING`，不拉回来那个 run 就永远不动了。
+1. **不给 `WAITING_FOR_EXTERNAL → PAUSED`**。暂停后恢复会重新提交同一节点，
+   正好撞回 `ISSUE-ORPHAN-EXEC-1`（两份编译写同一棵 `build/`）。要停就 cancel。
+2. **回探失败不是任务失败**。`probe_job` 把「连不上」报成 `unknown` 而不是
+   `gone`，`poll_external` 遇到异常也只记一条 warn 日志继续等——判失败会把一份
+   还在跑的两小时编译丢掉。
+3. **`gone` 单独成一个结论**。进程没了又没写退出码（被 SIGKILL / 机器重启掐掉）
+   是**不可知**，既不能算成功也不能算普通失败，所以落 `BUILD_LOST` 并要求人工
+   确认现场，而不是自动重试。
 
-用例：`tests/unit/test_node_background.py`（12 例，含变异验证）、
-`tests/unit/test_external_status_ui.py`（4 例，锁前端接线）、
-`tests/integration/test_e2e.py` 的驱动循环新增 `WAITING_FOR_EXTERNAL` 分支。
-变异验证：删掉 `_execute` 里的 background 分支 → 用例全挂且会挂住（同步跑）；
-删掉 `recover_interrupted` 第 3 步 → `resumed_external` 断言红；
-放开 loader 的类型校验 → 非 capability 用例红；
-放开 `pause_run` 的拒绝 → 报的是「非法状态转移」而不是「后台执行」。
+用例：`tests/unit/test_node_background.py`（14 例，提交/回探/重试/恢复/取消）、
+`tests/unit/test_build_background_job.py`（13 例，`_bgjob` 的路径、脚本、四态回探、
+读日志失败不丢退出码）、`tests/unit/test_external_status_ui.py`（4 例，锁前端接线）、
+`tests/integration/test_e2e.py` 的驱动循环用 `poll_external_run` 收结果。
 
-**仍未覆盖**：后台节点是**进程内**线程，引擎进程一退就没了（重启后整段重跑，不做
-断点续编）；跨机器的长任务（`docker exec` 到编译机里的编译）仍在那个线程的调用栈里，
-只是不再占 MCP 调用。要真正做到「编完再回来看」，得把 `build.run` 换成提交+轮询的
-外部任务形态，那是方向 1 的后半段，没做。
+变异验证：去掉 `_execute` 的 background 分支 → 用例挂住（同步跑慢任务）；
+把 `probe_job` 的 `unknown` 并成 `gone` → `test_probe_says_unknown_instead_of_gone`
+与 `test_a_probe_error_is_not_a_task_failure` 双红；
+`recover_interrupted` 不区分有无句柄 → 「带句柄不判死」与「无句柄要救回」两条同时红；
+`_collect` 的 `pending` 直接当失败 → 重试用例红。
+
+**仍未覆盖**：①回探节奏就是 `tick()` 的心跳（默认 5 秒），没有退避——一个跑 5
+小时的编译会被回探约 3600 次，每次一条 `kill -0`，代价可接受但没实测过；
+②`cancel_run` 只改库状态，**不会**去目标机杀那个后台进程，任务会继续跑到完
+（与「提交给目标机」这个选择本身一致：平台够不着它，但也就杀不掉它）；
+③跨机器的长任务仍要求控制机到编译机的 ssh 通路在整段时间里可用，断了回探会
+一直 `unknown`（表现为原地等，不会误判）；
+④第二段的 `build.run` 只有在节点声明 `background: true` 时才走 submit/collect，
+写在同一节点上的 `gate`（`build_result`）是在 `collect` 之后才评的，中间隔着
+最长数小时——门禁本身没问题，但「门禁判定时用的还是不是当初那份产物」没有校验。
 
 **已知相关记录**：`definitions/bug_fix.yaml` 的 `build` 节点 `timeout_sec: 3600` 是设计阶段定的，当时按「增量编译」估的；worktree 模型是后来加的，两者没有对齐过。
 
@@ -6680,7 +6703,8 @@ Type/Age」的输出仍会整段重复贴出。要再省，得引入「列级差
 
 - `ISSUE-BUILD-LONG-TASK-1` 的根治方向 2/3（共享构建缓存 / 只编子树）：
   需要产品定构建体系，且方向 2 要改 pica8 侧 `Makefile` 的绝对路径。
-  方向 1（异步 build）已落地，见该条正文的「lead 的修法」。
+  方向 1（异步 build）两段都已落地——后台执行为第一段，提交/回探让任务
+  跨进程活着为第二段，见该条正文的「lead 的修法」。
 - `ISSUE-ORPHAN-EXEC-1` 的推荐项（`recover_interrupted` 记 pid/pgid 后 killpg）：
   要动 `node_run` 表结构（无 pid 列、无迁移框架）与 `_exec.py` 的进程创建方式，
   且「谁有资格杀谁」未定。已用前置占用检查（`WORKSPACE_BUSY`）堵住事故路径。
