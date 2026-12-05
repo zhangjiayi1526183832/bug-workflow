@@ -153,3 +153,75 @@ def test_attempt_follows_the_maximum_not_a_sparse_count(env, cap: _Probe) -> Non
     eng.advance(run_id)
 
     assert _attempts(store, run_id) == [0, 1, 2, 3]
+
+
+# --------------------------------------------------------------------------
+# when 跳过也要走同一套编号（ISSUE-SKIP-ATTEMPT-1）
+#
+# 事故：run_f6586baa92cc4747。人工把 ``current_node`` 退回 ``analyze`` 后重跑，
+# 引擎再次进入 ``reproduce``（``needs_repro=false``，``when`` 恒假）。跳过分支
+# 自己 ``create_node_run(run_id, nxt, iteration)``，attempt 用默认 0，与上一次
+# 留下的 SKIPPED att0 撞 UNIQUE，run 直接 FAILED（``advance_failed``，
+# "后台推进连续失败 3 次"）。「跳过」是重入路径上最容易被忽略的一条：
+# ``_execute`` 的 max+1 只保护了真正执行的节点。
+# --------------------------------------------------------------------------
+
+WHEN_YAML = """
+id: when_skip_reentry
+version: 1
+order: [work, guard]
+targets:
+  local: {kind: local}
+nodes:
+  work:
+    type: capability
+    capability: t.attempt
+  guard:
+    type: noop
+    when: inputs.need_guard == true
+"""
+
+
+@pytest.fixture()
+def when_env(tmp_path: Path):
+    stores: list[Store] = []
+
+    def _build() -> tuple[Store, Engine, str]:
+        store = Store(tmp_path / "db.sqlite3")
+        store.init_schema()
+        stores.append(store)
+        wf = load_workflow_def_text(WHEN_YAML, source="<test>")
+        eng = Engine(store, wf, tmp_path / "artifacts", sleep_fn=lambda s: None)
+        run = store.create_run(wf.id, wf.version, {"bug_id": "B-1", "need_guard": False})
+        store.set_run_status(run["id"], RunStatus.RUNNING)
+        return store, eng, run["id"]
+
+    yield _build
+    for s in stores:
+        s.close()
+
+
+def test_when_skip_reentry_does_not_reuse_attempt_zero(
+    when_env, cap: _Probe
+) -> None:
+    """同一个 when 为假的节点被重入两次，第二次必须用 attempt=1。
+
+    旧实现固定建 att0：第一次跳过写 att0/SKIPPED，回退重跑时又建 att0，
+    撞 UNIQUE(run_id, node_key, iteration, attempt)，整条 run 变 FAILED。
+    """
+    store, eng, run_id = when_env()
+    eng.advance(run_id)  # work att0 + guard 跳过 att0
+
+    guard_rows = store.find_node_run(run_id, "guard", 0)
+    assert [int(r["attempt"]) for r in guard_rows] == [0]
+    assert guard_rows[0]["status"] == NodeStatus.SKIPPED.value
+
+    # 人工打回：指针退回起点，run 从 WAITING_FOR_REVIEW 重新转 RUNNING
+    store.set_run_status(run_id, RunStatus.RUNNING)
+    eng._set_current(run_id, None)
+
+    eng.advance(run_id)  # 旧实现：UNIQUE constraint failed: node_run.*
+    runs = store.find_node_run(run_id, "guard", 0)
+    assert [int(r["attempt"]) for r in runs] == [0, 1]
+    assert all(r["status"] == NodeStatus.SKIPPED.value for r in runs)
+    assert len(cap.calls) == 2

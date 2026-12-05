@@ -325,7 +325,10 @@ class Engine:
             if node.when:
                 try:
                     if not evaluate(node.when, scope):
-                        nr = self.store.create_node_run(run_id, nxt, self._iteration(run, node))
+                        nr = self.store.create_node_run(
+                            run_id, nxt, self._iteration(run, node),
+                            self._next_attempt(run_id, nxt, self._iteration(run, node)),
+                        )
                         self.store.mark_node_skipped(
                             nr["id"], f"when 条件为假: {node.when}", source="when"
                         )
@@ -398,6 +401,18 @@ class Engine:
                 return
 
         self._set_current(run_id, node.key)
+
+    def _next_attempt(self, run_id: str, node_key: str, iteration: int) -> int:
+        """下一次 attempt 取「已有记录的最大 attempt + 1」，**不是**数出来的条数。
+
+        必须用 max+1，不能用「非 SUCCEEDED 的记录条数」：编号会稀疏
+        （并发 attempt、人工 retry 把 FAILED 置 SKIPPED），条数会落在已占用的号上，
+        撞 UNIQUE(run_id, node_key, iteration, attempt)。见 ISSUE-RETRY-ATTEMPT-1。
+        按 when 跳过节点时也必须走这里：否则重入同一个 when 为假的节点，
+        固定建 attempt=0 会与上一条 SKIPPED 撞号（ISSUE-SKIP-ATTEMPT-1）。
+        """
+        records = self.store.find_node_run(run_id, node_key, iteration)
+        return max((int(r["attempt"]) for r in records), default=-1) + 1
 
     def _set_current(self, run_id: str, key: str | None) -> None:
         """直接设置「已执行完的节点」指针。"""
@@ -478,13 +493,7 @@ class Engine:
         run_id = run["id"]
         iteration = self._iteration(run, node)
 
-        # 下一次 attempt 取「已有记录的最大 attempt + 1」，**不是**数出来的条数。
-        #
-        # 必须用 max+1，不能用「非 SUCCEEDED 的记录条数」：编号会稀疏
-        # （并发 attempt、人工 retry 把 FAILED 置 SKIPPED），条数会落在已占用的号上，
-        # 撞 UNIQUE(run_id, node_key, iteration, attempt)。见 ISSUE-RETRY-ATTEMPT-1。
-        records = self.store.find_node_run(run_id, node.key, iteration)
-        attempt = max((int(r["attempt"]) for r in records), default=-1) + 1
+        attempt = self._next_attempt(run_id, node.key, iteration)
         max_attempts = int(
             node.max_attempts
             if node.max_attempts is not None

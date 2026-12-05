@@ -6728,6 +6728,40 @@ regress nr_839575722417450f  steps 22  sessions 16  lines 179
 Type/Age」的输出仍会整段重复贴出。要再省，得引入「列级差异高亮」或按命令
 白名单只留头部 N 行——但那会削弱「原文可核」这条底线，本轮不做。
 
+## ISSUE-SKIP-ATTEMPT-1 when 跳过的节点重入时撞 UNIQUE，整条 run 变 FAILED
+
+- **现象**：run `run_f6586baa92cc4747`（bug 21899）人工把 `current_node` 退回 `analyze` 重跑后，run 立刻变成 `FAILED`，`GET /api/runs/{id}` 的 `error` 是：
+
+  ```
+  ADVANCE_FAILED: 后台推进连续失败 3 次，已停止重试：
+  IntegrityError: UNIQUE constraint failed:
+  node_run.run_id, node_run.node_key, node_run.iteration, node_run.attempt
+  ```
+
+  与 ISSUE-RETRY-ATTEMPT-1 的不同点：这次不是 `_execute` 的编号算法错，而是**跳过分支根本没走那套算法**。
+- **根因**：`bugfix/engine/engine.py` 的 `advance()` 里，`when` 为假的分支自己建记录：
+
+  ```python
+  nr = self.store.create_node_run(run_id, nxt, self._iteration(run, node))
+  ```
+
+  `create_node_run` 的 `attempt` 默认值是 `0`（`bugfix/db/store.py:411`），于是每次重入该节点都写 `attempt=0`。第一次跳过留下 `att0/SKIPPED`，打回重跑再跳过时再写 `att0` —— 撞 `UNIQUE(run_id, node_key, iteration, attempt)`。
+
+  `_execute()` 里已经改成 `max(已有 attempt)+1`（ISSUE-RETRY-ATTEMPT-1），但那个分支只覆盖「真正执行的节点」；`when` 跳过、`noop` 之外的跳过路径都在 `advance()` 里，看不到那行修复。事故里 `reproduce`（`needs_repro=false`）与 `build_params`（`build_command` 已直填）的 `when` 恒假，是唯一会重复跳过的节点，因此只要「打回重跑」就必踩。
+- **修法**：把编号抽成 `Engine._next_attempt(run_id, node_key, iteration)`，`_execute()` 与 `when` 跳过分支共用；跳过分支改成
+
+  ```python
+  nr = self.store.create_node_run(
+      run_id, nxt, self._iteration(run, node),
+      self._next_attempt(run_id, nxt, self._iteration(run, node)),
+  )
+  ```
+
+  不用 `except IntegrityError` 兜：编号错了就该按编号错来修，兜住只会把「卡死失败」换成「静默跳过」。
+- **用例**：`tests/unit/test_retry_attempt.py::test_when_skip_reentry_does_not_reuse_attempt_zero` —— 跑一遍（`work` att0 + `guard` 跳过 att0），把 run 转回 `RUNNING`、指针退到起点，再跑一遍；断言 `guard` 的 attempt 是 `[0, 1]` 且两条都是 `SKIPPED`。
+- **变异验证**：把跳过分支改回 `create_node_run(run_id, nxt, iteration)` → 该用例红（`sqlite3.IntegrityError: UNIQUE constraint failed`，`bugfix/db/store.py:417`）；恢复后 5 passed。全量 1174 passed。
+- **已知未覆盖**：只验证了 `when` 跳过这一条路径。人工 `skip_node`（`_resume_after`）与 `noop` 节点重入仍靠调用方传 `attempt`，没有专门的重复跳过用例；若未来再加「同一节点可多次跳过」的路径，需要同样接 `_next_attempt`。
+
 ## 仍未处理（记录在案，未纳入本轮）
 
 以下是本轮**确认未动**的项，原因写在各条正文里，不在这里重复：
