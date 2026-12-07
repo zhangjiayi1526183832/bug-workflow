@@ -7073,6 +7073,75 @@ run_id 只有在「去掉这些字符后完全相同」时才会撞同一个分�
 命令。若将来要做套件别名，应该做成 schema 里一个显式的人写映射，而不是写死
 在代码里的默认值。
 
+## ISSUE-WORKTREE-REUSE-1：同一个 bug 每开一次 run 就新建一棵 worktree，7.6G 编译缓存全丢
+
+| 项 | 内容 |
+| --- | --- |
+| 位置 | `bugfix/capabilities/git.py:436-447`（`workspace_key` 与 `wt_name`）、`definitions/bug_fix.yaml` 的 `prepare_repo` |
+| 严重度 | 中高（不报错，但每一轮「分析↔复现」循环都要重编 3~4 小时） |
+| 发现者 | 用户 |
+| 状态 | **已修复**（`workspace_key` 入参 + 复用时的脏状态上报） |
+
+**现象**：同一张 bug 单要跑几遍（分析→复现→改码→验证，中途还可能人工 retry
+或整个 run 重开），每遍都得到一棵全新的 worktree。而 pica8 的 `build/` 目录是
+7.6G 的增量编译缓存（`docs/V2_ARCH_ISOLATION_PLAN.md` §5.1、
+`ISSUE-BUILD-LONG-TASK-1`），新树等于把这份缓存清零，每轮从头再编 3~4 小时。
+
+**根因**：worktree 名与分支名都取自 `run_id`：
+
+```python
+wt_name = f"bugfix-{_branch_safe(run_id)}"
+workspace = posixpath.join(repo, str(root).strip("/"), wt_name)
+branch = f"bugfix-{_branch_safe(run_id)}"
+```
+
+`run_id` 每次 `create_run` 都是新值，所以「同源检测」（`merge-base --is-ancestor
+<base_commit> HEAD`，失败报 `WORKSPACE_BASE_MISMATCH`）与「复用分支」（`reused`）
+这两套机制**都在，但永远命中不到**——它们等的是一个稳定的名字。
+
+**为什么不在平台里自己拼 bug 号**：`run` 作用域里没有 `bug_id`（它在 `inputs`
+里），而「这是第几遍」也没有现成的 run 级计数器（`iteration`/`attempt` 挂在
+`node_run` 上）。平台自己猜编号，最坏的结果是两次 run 悄悄撞进同一棵树、还都
+以为自己在干净的基线上跑。所以编号交给调用方显式给。
+
+**修法**：新增可选入参 `workspace_key`（`schemas/bug_fix_input.json`、
+`bugfix/capabilities/intake.py` 的 `_OPTIONAL_STRINGS`、
+`definitions/bug_fix.yaml` 的 `prepare_repo` 三处同步）：
+
+```python
+workspace_key = str(params.get("workspace_key") or "").strip()
+key = _branch_safe(workspace_key or run_id)
+```
+
+约定值形如 `21422-v1`（bug 号 + 该 bug 的第几个版本）。不传则退回 `run_id`，
+行为与修复前完全一致。分支名仍走 `_branch_safe`（只留字母数字与 `-_`），
+不能带 `/`，原因见 `ISSUE-GIT-BRANCH-1`。
+
+**配套：复用时的脏树要报出来**。复用意味着上一轮的未提交改动还在树里——
+这正是复用想要的效果（保住缓存与已改代码），但下游 `collect_diff` 会把这些
+改动一并算进本轮的 diff，补丁里就混进了别人的修改而没人察觉。所以复用后多跑
+一次 `git status --porcelain`，把 `workspace_dirty` 放进 outputs 并写进 summary：
+
+```python
+workspace_dirty = False
+if reused:
+    wst = _git_in(runner, workspace, "status --porcelain=v1", timeout=timeout)
+    if wst.ok:
+        workspace_dirty = bool([ln for ln in wst.stdout.splitlines() if ln.strip()])
+```
+
+**用例**：`tests/unit/test_capabilities_a.py` 三条——
+`test_git_prepare_workspace_uses_workspace_key`（目录/分支都取 key）、
+`test_git_prepare_workspace_reuse_is_stable_across_run_ids`（换 run_id 同 key
+→ `reused=True` 且不发 `worktree add`）、
+`test_git_prepare_workspace_reports_reused_dirty_tree`（脏树 → `workspace_dirty=True`）。
+变异验证：把 `key = _branch_safe(workspace_key or run_id)` 改回
+`_branch_safe(run_id)`，三条全红。
+
+**仍未覆盖**：一个 key 被两个不同 bug 复用时平台不会察觉（号码是人给的约定，
+平台没有 bug 号可比对）。要防这个得先让 `bug_id` 进 run 作用域，属于输入模型
+的改动，不在本轮。
+
 ## 仍未处理（记录在案，未纳入本轮）
 
 以下是本轮**确认未动**的项，原因写在各条正文里，不在这里重复：
