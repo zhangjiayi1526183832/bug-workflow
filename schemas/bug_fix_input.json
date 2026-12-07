@@ -175,6 +175,19 @@
       ],
       "description": "编译缓存策略，控制 build/ 里跨平台共用的子目录（sdk/arm/linux/…）何时清理。auto（默认）= 构建命令或产物 glob 变化时清理——同一个 worktree 换平台编译会踩到上一个平台留下的 .d 依赖（里面写着 sysroot 绝对路径），不清就会在编了几十分钟后报找不到头文件；always = 无条件清理，人确认缓存脏了时用；never = 从不清，共享缓存且确认同平台复用时用。不填等同 auto。"
     }
+,
+    "preflight_busy": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        "auto",
+        "off",
+        null
+      ],
+      "description": "起编译前是否检查这棵 worktree 上已有别的编译在跑。auto（默认）= 用 `ps -eo pid,ppid,etime,args` 看有没有 `build.sh`，看见就报 WORKSPACE_BUSY 且不自动重试——两个 attempt 并发写同一个 `build/`，报出来的错却是 `git clone` 到非空目录，离真实原因隔了整整一个节点；off = 跳过探测，确认占用者是别人的编译且不打算等时用。探测不到（ps 失败/目标不可达）只告警放行，不会把编译永久卡死。不填等同 auto。"
+    }
   },
   "additionalProperties": true
 }

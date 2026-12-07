@@ -224,6 +224,7 @@ BUGFIX_DEVICE_CREDENTIALS=dut1=pw-a,dut2=pw-a,dut3=pw-b,dut4=pw-b
 | `unverified` | 结论层面的未验证项，逐条写进报告第 9 节。有别于字段缺失：这里写的是「验证到了什么程度、哪些结论仍不成立」，例如实验室拓扑复现不出该缺陷、根因仅静态收敛未上机取证。不填则报告第 9 节只列字段缺失项。 |
 | `device_host` | 设备管理 IP 或主机名（ssh/tftp 目标）。仅在没有 topology 可查时手填；提供了 topology + device 时以资产库解析结果为准。 |
 | `platform_cache` | 编译缓存策略，控制 build/ 里跨平台共用的子目录（sdk/arm/linux/…）何时清理。auto（默认）= 构建命令或产物 glob 变化时清理——同一个 worktree 换平台编译会踩到上一个平台留下的 .d 依赖（里面写着 sysroot 绝对路径），不清就会在编了几十分钟后报找不到头文件；always = 无条件清理，人确认缓存脏了时用；never = 从不清，共享缓存且确认同平台复用时用。不填等同 auto。 |
+| `preflight_busy` | 起编译前是否检查这棵 worktree 上已有别的编译在跑。auto（默认）= 用 `ps -eo pid,ppid,etime,args` 看有没有 `build.sh`，看见就报 WORKSPACE_BUSY 且不自动重试——两个 attempt 并发写同一个 `build/`，报出来的错却是 `git clone` 到非空目录，离真实原因隔了整整一个节点；off = 跳过探测，确认占用者是别人的编译且不打算等时用。探测不到（ps 失败/目标不可达）只告警放行，不会把编译永久卡死。不填等同 auto。 |
 
 ### 2.5 一个能跑通的 `bug_input`
 

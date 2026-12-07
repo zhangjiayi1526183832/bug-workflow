@@ -290,6 +290,10 @@ nodes:
       # sysroot（ISSUE-BUILD-STALE-CACHE-1）。auto = 命令变了才清；
       # always = 无条件清（人确认缓存脏了）；never = 共用缓存复用。
       platform_cache: "{{ inputs.platform_cache | default('auto') }}"
+      # 编译前探测「本工作区是否已有编译在跑」用的是宿主机全局 ps，同机他人
+      # 别的 worktree 的编译也会命中（ISSUE-BUILD-WORKSPACE-BUSY-1）。auto =
+      # 照常探测并在命中时拒绝；off = 只告警放行，由人确认那是别人的编译。
+      preflight_busy: "{{ inputs.preflight_busy | default('auto') }}"
 
   # 9. 部署。失败不自动重试（设计 §1.10：部署 0 次重试）
   deploy:
