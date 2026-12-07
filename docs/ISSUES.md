@@ -5342,10 +5342,104 @@ MCP 进程（早于 15:03 的提交），已经无法复现，按「症状已消
 **变异验证。** `_active_node_key` 改成直接 `return run.get("current_node")` →
 3 红（三个行为断言全中）；恢复后 37 passed。
 
-**仍未覆盖。** `_active_node_key` 的 ① 分支（有 RUNNING 节点）只有单测覆盖，
-没有在真跑中的 run 上验过 —— 真跑时列表页刷新的时机窗口太窄，抓不到稳定的中间态。
-另外 `current_node_title` 仍然没有补到 HTTP API：现在界面不依赖它了，但别的
-调用方（脚本、导出）读到 `null` 依旧会困惑，是否统一补上待定。
+**仍未覆盖。** ~~`_active_node_key` 的 ① 分支（有 RUNNING 节点）只有单测覆盖，
+没有在真跑中的 run 上验过~~ —— **2026-12-07 复测发现这不是「覆盖不足」，是这条
+分支在 HTTP 列表上从来没被执行过**，见下一条补记。`current_node_title` 已随本次
+改动补到列表与详情（同一个键、同一个来源）。
+
+**补记（2026-12-07）：修法只落在函数上，没接上数据，列表依旧显示上一步。**
+
+上面写的「列表视图拿不到 node_runs，走的就是这条」当时被当成已知边界接受了，
+但实际后果比注释描述的严重：**所有非 WAITING_FOR_AGENT 的 run，`active_node`
+恒为空串**。
+
+- 证据：`bugfix/db/store.py:385-402` 的 `list_runs` 只 `SELECT * FROM
+  workflow_run`，行里没有 `node_runs` 键；`bugfix/api/app.py:508-524` 的
+  `GET /api/runs` 把这样的行直接喂给 `_brief_run`，`_active_node_key` 第一句
+  `rows = run.get("node_runs") or []` 因此恒为空。
+- 实测（2026-12-07 18:19，`/api/runs` 与 `/api/runs/<id>` 同时抓）：列表返回的
+  5 条 run 的 `active_node` **全是 `''`**，而同一时刻
+  `GET /api/runs/run_602dc642ee064dcb` 的 `active_node` 是 `'prepare_repo'`
+  （该 run 的 `analyze` 行确实处于 `WAITING_AGENT`）。同一个键、同一份数据，
+  两条路径给出不同答案，说明差别只在「有没有把 `node_runs` 挂上去」。
+- 最小复现（不用起服务，直接对比两个数据源喂进去的结果）：
+
+  ```python
+  run = rt.create_run({"bug_id": "1"}, def_id="d")          # 定义 a → b
+  rt.store.set_run_status(run["id"], RunStatus.RUNNING, current_node="a")
+  nr = rt.store.create_node_run(run["id"], "b")
+  rt.store.start_node(nr["id"])
+  # 把 b 置成 WAITING_AGENT（引擎的等待态），run 仍是 RUNNING
+  ...
+  _active_node_key(rt, rt.get_run(run["id"]))        # → 'b'      ← 详情路径
+  _active_node_key(rt, rt.store.list_runs()[0])      # → ''       ← 列表路径
+  ```
+
+  输出：
+
+  ```
+  run status RUNNING
+  detail  active_node = 'b'
+  list    active_node = ''
+  brief keys has node_runs? False
+  ```
+
+- 因此「agent 在干活、列表写着我上一步」的现象**从未被修掉**，只是它出现在
+  RUNNING 状态而不是当初发现的 WAITING_FOR_AGENT 状态。
+- 修法：`GET /api/runs` 对**非终态** run 补一次
+  `runtime.store.list_node_runs(run["id"])`（终态 run 的 `active_node` 恒为空，
+  白查一次库不值当），`_brief_run` 算完 `active_node` / `skip_kind` 之后再把
+  `node_runs` 摘掉 —— 列表每行带整份节点行会让 50 条 run 的响应多出几百 KB，
+  而列表只用 `active_node` 一个字段。
+- 用例：`tests/unit/test_run_elapsed.py::test_list_marks_the_node_that_is_running`
+  （RUNNING 的 `cleanup` 必须胜出，同时 `current_node` 仍是 `prepare`）、
+  `test_list_does_not_ship_node_rows`（算完摘掉，但详情照旧带明细）、
+  `test_terminal_run_is_not_annotated_with_an_old_running_node`（终态 run 不被
+  陈旧的 RUNNING 行「复活」）。
+
+---
+
+## ISSUE-RUN-ELAPSED-1：界面没有 run 级耗时，节点耗时之和与真实耗时差一个数量级
+
+**现象。** run `run_f6586baa92cc4747`（bug 21899）在 Web 上每个节点加起来不到
+5 小时，而 `创建 2026-12-05 15:20` → `结束` 跨了 **8.4 小时**；反过来
+`run_6bc25c4ba14d4ff8` 一直挂在那里「等 Agent」，界面上完全看不出它已经挂了
+6 天。用户的原话是「为什么 agent 跑很久但网页耗时很少」。
+
+**根因（两条，都在展示层）。**
+
+1. `renderDetail()` 只列 `创建 / 开始 / 结束` 三个时间点，**没有算差值**；
+   一个 run 跨了多久要人自己减。列表页同理，只有 `创建时间` 一个时间戳。
+2. 节点 `duration_ms` 的语义是「这个节点自己的执行时间」。run 停在
+   `WAITING_FOR_AGENT` / `WAITING_FOR_HUMAN` 的空档**不属于任何节点**，而这段
+   恰恰是最长的。两个数都摆出来、差额自解释，比单独把某一边做大更可信。
+
+**修法。**
+
+- `bugfix/api/app.py` 新增 `_elapsed_ms(run, now=None)`：`started_at` 为空返
+  `None`；`ended_at` 为空就记到此刻（进行中的 run 才有「已用」）；时间列解析
+  失败返 `None`，不让一条脏数据打挂整个列表。列表与详情都补 `elapsed_ms`。
+- `bugfix/api/static/index.html`：
+  - 列表行第三行在 run 未结束时追加 `已用 <时长>`（原来只有创建时间）；
+  - 详情头部 `结束` 之后追加 `耗时 / 已用`；
+  - 流程条右上追加 `节点合计 <时长>`，与头部的墙钟并排，差额即「停下来等人」。
+
+**用例（7 例）。** `tests/unit/test_run_elapsed.py` 的
+`test_elapsed_is_none_before_the_run_starts`、
+`test_elapsed_measures_wall_clock_between_start_and_end`（30279 秒的定点值）、
+`test_elapsed_keeps_counting_while_the_run_is_open`、
+`test_elapsed_survives_a_malformed_timestamp`、
+`test_detail_carries_elapsed_ms`、`test_list_carries_elapsed_ms`、
+`test_page_shows_wall_clock_and_node_sum`。
+
+**变异验证。** 把 `GET /api/runs` 里补 `node_runs` 那两行换成 `pass` →
+`test_list_marks_the_node_that_is_running` 1 红（`assert '' == 'cleanup'`），
+其余 9 例仍绿（说明只靠 `current_node` 也能过的那些断言没在替这条兜底）；
+恢复后 10 passed，全量 1184 passed。
+
+**仍未覆盖。** 「已用」在浏览器里是 2 秒轮询刷新的，没有秒级跳动需求，所以前端
+直接用后端算好的毫秒数，不自己 tick；这意味着后台断了以后「已用」会停在最后
+一次成功轮询的值 —— 与状态徽章的降级行为一致，暂不单独处理。
 
 ---
 

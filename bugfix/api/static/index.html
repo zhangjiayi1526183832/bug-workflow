@@ -811,6 +811,11 @@ async function refreshRuns() {
     const nodeNode = el("span", "node-lbl", (busyKey ? "等待 · " : "上一步 · ") + nodeLabel);
     nodeNode.title = busyKey ? "等待/进行中的节点: " + nodeLabel : "上一步: " + nodeLabel;
     l3.appendChild(nodeNode);
+    // run 还在跑/还在等时，「已用」比「创建时间」有用得多：节点耗时之和
+    // 不含等人等 agent 的空档（ISSUE-RUN-ELAPSED-1），两个数得分开看。
+    if (run.elapsed_ms !== null && run.elapsed_ms !== undefined && !run.ended_at) {
+      l3.appendChild(el("span", "when", "已用 " + fmtDuration(run.elapsed_ms)));
+    }
     l3.appendChild(el("span", "when", fmtTimeShort(run.created_at)));
     item.appendChild(l3);
 
@@ -866,6 +871,11 @@ function renderDetail(run) {
   put("创建", fmtTime(run.created_at));
   put("开始", fmtTime(run.started_at));
   put("结束", fmtTime(run.ended_at));
+  // 墙钟与节点耗时之和是两回事：差额是 run 停在等人/等 agent 的空档
+  // （ISSUE-RUN-ELAPSED-1）。
+  if (run.elapsed_ms !== null && run.elapsed_ms !== undefined) {
+    put(run.ended_at ? "耗时" : "已用", fmtDuration(run.elapsed_ms));
+  }
   if (run.finish_reason) put("终止原因", run.finish_reason);
   head.appendChild(meta);
 
@@ -1065,6 +1075,9 @@ function nodeStrip(run) {
     e2.style.color = "var(--err)";
     head.appendChild(e2);
   }
+  // 节点耗时之和。它比运行的墙钟小多少，就是「停下来等人」的那段时间。
+  const nodeSum = nrs.reduce((a, nr) => a + (nr.duration_ms || 0), 0);
+  if (nodeSum > 0) head.appendChild(el("span", "hint", "节点合计 " + fmtDuration(nodeSum)));
   head.appendChild(el("span", "grow", ""));
   head.appendChild(el("span", "hint", "悬停查看耗时与错误"));
   strip.appendChild(head);

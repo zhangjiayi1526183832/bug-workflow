@@ -24,6 +24,7 @@ import mimetypes
 import os
 import threading
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -32,7 +33,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from ..contracts import RunStatus
+from ..contracts import TERMINAL_RUN_STATUSES, RunStatus
 from ..codestamp import code_stamp, stale_reason
 from ..engine.redact import redact_params
 from ..envfile import env_float, env_str, load_env_files, unknown_env_keys
@@ -226,7 +227,13 @@ def _brief_run(runtime: Any, run: dict[str, Any]) -> dict[str, Any]:
     out["active_node"] = _active_node_key(runtime, out)
     # 以前只有 MCP 的 _run_brief 补，HTTP 侧恒为 null（ISSUE-ACTIVE-NODE-1）
     out["current_node_title"] = (out["node_titles"] or {}).get(out.get("current_node") or "", "")
+    #: run 级墙钟耗时；与节点 duration_ms 之和的差额就是「在等人/等 agent」的空档
+    out["elapsed_ms"] = _elapsed_ms(out)
     _annotate_skip_kinds(out)
+    # ``node_runs`` 是调用方为了算 active_node 临时挂上来的（见 list_runs 端点），
+    # 列表每行都带整份节点行会让 50 条 run 的响应多出几百 KB，而前端一行只用
+    # ``active_node``。要节点明细走 ``GET /api/runs/{id}``。
+    out.pop("node_runs", None)
     return redact_params(out)
 
 
@@ -279,6 +286,43 @@ def _active_node_key(runtime: Any, run: dict[str, Any]) -> str:
         nxt = order.index(current) + 1
         return order[nxt] if nxt < len(order) else ""
     return order[0] if order and not current else ""
+
+
+#: 库里所有时间列的格式（``bugfix.db.store.utcnow``，秒精度带 Z）。
+_TS_FMT = "%Y-%m-%dT%H:%M:%SZ"
+
+#: 还需要补节点行的 run 状态：只有非终态的 run 才有「正在跑/正在等」的节点，
+#: 终态 run 的 ``active_node`` 恒为空，白查一次库不值当（列表上限 200 条）。
+_NON_TERMINAL: frozenset[str] = frozenset(
+    s.value for s in RunStatus if s not in TERMINAL_RUN_STATUSES
+)
+
+
+def _parse_ts(raw: Any) -> datetime | None:
+    """解析库里的时间列。认不出就返 None，不让一条脏数据打挂整个列表。"""
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        return datetime.strptime(raw, _TS_FMT)
+    except ValueError:
+        return None
+
+
+def _elapsed_ms(run: dict[str, Any], now: datetime | None = None) -> int | None:
+    """run 级墙钟耗时（毫秒）。没开始返 None；没结束就记到此刻。
+
+    节点 ``duration_ms`` 之和永远小于这个数：run 停在等人工、等 agent 的空档
+    不属于任何一个节点，而界面上之前没有任何地方显示这段差值，于是
+    「agent 跑了一整天、节点加起来才几小时」看起来像统计错了
+    （ISSUE-RUN-ELAPSED-1）。两个数并排给出，差额自解释。
+    """
+    started = _parse_ts(run.get("started_at"))
+    if started is None:
+        return None
+    ended = _parse_ts(run.get("ended_at"))
+    if ended is None:
+        ended = now or datetime.now(timezone.utc).replace(tzinfo=None)
+    return max(0, int((ended - started).total_seconds() * 1000))
 
 
 def _require_run(runtime: Runtime, run_id: str) -> dict[str, Any]:
@@ -467,7 +511,16 @@ def create_app(
     ) -> dict[str, Any]:
         st = _parse_status(status)
         runs = runtime.store.list_runs(status=st, limit=limit)
-        return {"runs": [_brief_run(runtime, r) for r in runs], "count": len(runs)}
+        views = []
+        for r in runs:
+            # 列表行里本来没有 ``node_runs``，``_active_node_key`` 于是永远拿不到
+            # 「正在跑/正在等」的节点，一律退回 current_node（= 已跑完的那一步）。
+            # 用户看到的就是「agent 明明在干活，列表写着我上一步」。只在需要时查，
+            # 且 ``_brief_run`` 算完会把它抹掉（ISSUE-ACTIVE-NODE-1）。
+            if r.get("status") in _NON_TERMINAL:
+                r["node_runs"] = runtime.store.list_node_runs(r["id"])
+            views.append(_brief_run(runtime, r))
+        return {"runs": views, "count": len(views)}
 
     @app.post("/api/runs", status_code=201)
     def create_run(body: CreateRunBody) -> dict[str, Any]:
@@ -485,6 +538,7 @@ def create_app(
         for art in run.get("artifacts") or []:
             art["download_url"] = f"/api/runs/{run_id}/artifacts/{art['id']}"
         run["active_node"] = _active_node_key(runtime, run)
+        run["elapsed_ms"] = _elapsed_ms(run)
         # 与列表同一个键，调用方不必两套形状（ISSUE-ACTIVE-NODE-1）
         run["current_node_title"] = (run.get("node_titles") or {}).get(
             run.get("current_node") or "", ""
