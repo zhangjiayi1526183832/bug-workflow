@@ -173,27 +173,71 @@ cd /mnt/d/dsh-workspace/bug-workflow
 .venv/Scripts/python.exe -c "from bugfix.capabilities import list_capabilities; print(list_capabilities())"
 ```
 最后一条命令的输出里必须能看到你实现的能力名。
-
 ## 5. 现有的 YAML 定义（节点与能力名对应关系）
 
 见 `definitions/bug_fix.yaml`。你的能力名必须和里面 `capability:` 字段完全一致，
-否则加载时 `RegistryError`。已知需要的能力名：
+否则加载时 `RegistryError`。
+
+**当前是一份 16 节点的定义**（`definitions/bug_fix.yaml`，`nodes:` 下 16 项），
+其中 13 个节点挂了 `capability:`（`test.run` 被 `verify_fix` 与 `regression` 共用，
+所以是不同的 12 个能力名），另有 3 个是纯 Agent 节点（`analyze` / `plan_fix` /
+`apply_fix`，靠 `instructions` 交给人或模型，没有 `capability:`）：
+
+| # | 节点 | 能力 | 备注 |
+| --- | --- | --- | --- |
+| 1 | `intake` | `intake.normalize` | `input_from: normalized_inputs` 把归一结果写回 `bug_input` |
+| 2 | `resolve_device` | `inventory.get` | |
+| 3 | `prepare_repo` | `git.prepare_workspace` | |
+| 4 | `analyze` | — | Agent 节点 |
+| 5 | `reproduce` | `repro.run` | |
+| 6 | `plan_fix` | — | Agent 节点 |
+| 7 | `apply_fix` | — | Agent 节点 |
+| 8 | `collect_diff` | `git.diff` | |
+| 9 | `build_params` | `build.params` | |
+| 10 | `build` | `build.run` | `background: true`，run 转 `WAITING_FOR_EXTERNAL` |
+| 11 | `deploy` | `deploy.run` | |
+| 12 | `verify_fix` | `test.run` | |
+| 13 | `regression` | `test.run` | |
+| 14 | `report` | `report.generate` | |
+| 15 | `summary` | `report.summary` | |
+| 16 | `handoff` | `handoff.report` | |
+
+所以**必须实现（被当前定义实际调用）的 12 个能力**是：
 
 ```
 intake.normalize
+inventory.get
 git.prepare_workspace
+repro.run
 git.diff
+build.params
 build.run
 deploy.run
 test.run
-repro.run
 report.generate
+report.summary
+handoff.report
 ```
 
-参考能力（可选实现，供扩展）：`git.status`、`git.list_changed`、`net.exec`、
-`net.show`、`net.capture`、`diag.collect`、`artifact.put`、`artifact.get`、
-`artifact.verify`、`validation.evaluate`。
+注册表里另有 18 个能力没有生产调用方，属于「能力可独立调用」（V1.1 §11-4）的
+示例或留给后续节点用。以 `list_capabilities()` 的实际输出为准（当前共 30 个），
+不要照抄本节快照：
 
-注：`git.diff` 自 V1.1 起由 `collect_diff` 节点实际使用（见 `definitions/bug_fix.yaml`），
-已从「可选」移入必需清单。`validation.evaluate` 目前仍无生产调用方，留作「能力可独立调用」
-（V1.1 §11-4）的示例，其判定已委托 `engine/gates.py` 的 `evaluate_gate`，不再自成一派。
+```
+artifact.get          artifact.put          artifact.verify
+diag.collect          git.list_changed      git.status
+inventory.find        inventory.for_arch    inventory.load
+inventory.validate    net.capture           net.exec
+net.show              switch.configure      switch.gdb
+switch.picos          switch.snapshot       validation.evaluate
+```
+
+查当前值：
+
+```bash
+.venv/Scripts/python.exe -c "from bugfix.capabilities import list_capabilities; print(list_capabilities())"
+```
+
+注：`validation.evaluate` 目前仍无生产调用方，其判定已委托 `engine/gates.py` 的
+`evaluate_gate`，不再自成一派。`git.diff` 自 V1.1 起由 `collect_diff` 节点实际
+使用（见上表第 8 行），已从「可选参考」移入必需清单。

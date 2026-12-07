@@ -2429,10 +2429,10 @@ FAILED tests/unit/test_input_defaults.py::test_defaults_are_visible_through_inte
 
 ### 仍未覆盖
 
-- **`intake.normalize` 的 `normalized` 仍无消费者**。本 issue 修的是「默认值从哪来」，没有动「归一结果给谁用」。生产定义里 `report` 节点不读 `nodes.intake.output`，所以 `intake` 的缺失字段补 `None`、`defaults_applied` 这些仍然只落在节点输出里。要么让下游读它，要么把 `intake` 降级成纯校验——需产品决定，本轮不动。
-- **`{{ x | default(...) }}` 过滤器仍未实现**。设计文档 `Bug_Fix工作流_V1.1_设计补全.md:615` 要求「`default()`、`length`、`map`、`all`、`any`」，实际 `bugfix/engine/expr.py` 的 grammar 只到 `or_expr → and_expr → not_expr → comparison → atom`，没有管道运算符；`_INTERP_RE` 会把整串 `inputs.a | default('smoke')` 当一条路径名去查，查不到返回 `None`。生产 YAML 里一处 `default(` 都没有（当初就绕开了）。是补实现还是改文档，需决定。
-- **`deploy` 节点仍缺 `dest`**。默认值修好后 `method` 能正确取到 `tftp`，但 `tftp` 分支虽允许空 `remote_name`，`scp`/`usb`/`local` 都要求 `dest`。生产 YAML 没有 `dest` 参数 ⇒ 只要不是 tftp 就仍是 `MISSING_DEPLOY_PARAM`。谁提供设备上的目标路径（新增输入字段 / 按 method 给不同默认）需决定。
-- 只有 `deploy_method` 与 `regression_suite` 两个字段带 `default`；其余 10 处 `{{ inputs.* }}`（`device`/`repo`/`base_ref`/`build_command`/`build_artifact_globs`/`device_host`/`deploy_verify_cmd`/`expect_version`/`verify_suite`）本就没有默认值，仍靠调用方给。
+- ~~**`intake.normalize` 的 `normalized` 仍无消费者**~~ → **已解决**：`ISSUE-INTAKE-DEAD-1` 用 `NodeDef.input_from` 把它接上了，`definitions/bug_fix.yaml:109` 声明 `input_from: normalized_inputs`，引擎在 `bugfix/engine/engine.py` 的 `_apply_input_from` 里写回 `run["bug_input"]`。
+- ~~**`{{ x | default(...) }}` 过滤器仍未实现**~~ → **已解决**：`ISSUE-EXPR-FILTER-1` 重写了 `bugfix/engine/expr.py`，grammar 现在有管道（`pipe_expr := atom ("|" filter)*`，见 `bugfix/engine/expr.py:14`），`default`/`length`/`map`/`all`/`any` 均已实现。
+- ~~**`deploy` 节点仍缺 `dest`**~~ → **已解决**：`ISSUE-DEPLOY-DEST-1` 补齐了 schema（`deploy_method.enum` 加入 `usb`/`local`、`deploy_dest` 描述改成不限于 pull），`definitions/bug_fix.yaml:329` 现在有 `dest: "{{ inputs.deploy_dest }}"`。
+- 只有 `deploy_method`、`regression_suite`、`platform_cache`、`preflight_busy` 四处用到 `default(...)`；其余 `{{ inputs.* }}`（`device`/`repo`/`base_ref`/`build_command`/`build_artifact_globs`/`device_host`/`deploy_verify_cmd`/`expect_version`/`verify_suite`/`source_url`/`deploy_dest`/`topology` 等）本就没有默认值，仍靠调用方给。
 
 ## ISSUE-TARGETS-OVERLAY-1 部署地址只能手改 YAML，改完就会跟着 commit 推出去
 
@@ -5398,7 +5398,7 @@ MCP 进程（早于 15:03 的提交），已经无法复现，按「症状已消
   | 改回 `attempt = len(existing)` | **3 红**（前两条 + 稀疏编号那条，均为 `sqlite3.IntegrityError: UNIQUE constraint failed`） |
   | `max` 只对非 SUCCEEDED 记录取值（保留「排除成功」的过滤） | **1 红**（`test_reentry_after_only_succeeded_history_does_not_collide`） |
 - **仍未覆盖 / 待定**：
-  - `Runtime.tick()` 遇到不可恢复的写库错误是否应把 run 置 `FAILED`（现在无限重试，任何持久性异常都会变成静默死循环）。这属于「失败处置策略」，牵涉冻结层与用户可见语义，未在本轮改。
+  - ~~`Runtime.tick()` 遇到不可恢复的写库错误是否应把 run 置 `FAILED`~~ → **已解决**：见 `ISSUE-TICK-SILENT-1`。`tick()` 现在按 run 记连续失败数，到上限（`DEFAULT_MAX_ADVANCE_FAILURES = 3`，可用 `BUGFIX_MAX_ADVANCE_FAILURES`覆盖）把 run 置 `FAILED`，错误码 `ADVANCE_FAILED`，并释放该 run 的设备锁。
   - 事故 run `run_37d58bbb9c544605` 仍停在 RUNNING（旧的失败记录已落库，修复只保证**新**的重入不再撞键）。是否用人工动作推进/取消它，待定。
   - 并发 attempt 本身没有被禁止：同一节点同时存在两个 RUNNING 记录时，两个都会真的执行能力（设备锁能挡住写冲突，但读类能力会重复跑）。是否要在 `_execute` 入口做「同键已有 RUNNING 就等待」，未定。
 
@@ -5672,7 +5672,7 @@ def redact_text(text: str) -> str:
 - ~~**推荐**~~（本轮未采用，见下）：`recover_interrupted` 在改状态前**先记下待清理的 node_run**，由引擎启动时尽力
   清理它们的进程组（若 `_exec.py` 用 `start_new_session=True` 起的进程，可对整个 pgid 发
   `SIGTERM`）。跨机器（`docker exec` 进容器）时做不到，只能标记。
-- **备选（本轮已采用，见下）**：`build` 这类长任务节点加「先探测上一次的产物/工作目录是否被占用」的前置检查，
+- **备选（本轮已采用，见 ISSUE-BUILD-WORKSPACE-BUSY-1）**：`build` 这类长任务节点加「先探测上一次的产物/工作目录是否被占用」的前置检查，
   冲突就报 `WORKSPACE_BUSY` 而不是硬跑。
 - 备选：让 attempt 号带上 owner（`pgid` 或 pid），重复时能识别出「这是上一条命」。
 
@@ -5680,6 +5680,23 @@ def redact_text(text: str) -> str:
 
 清理进程组涉及平台（Linux 进程组）与远程（容器内 pid namespace）两层，且误杀风险高
 （同一 pgid 里可能有用户自己的进程）。需要先把「谁有资格杀谁」定下来。
+
+## ISSUE-BUILD-WORKSPACE-BUSY-1：起编译前不检查这棵树上有没有别的编译在跑
+
+| 项 | 内容 |
+| --- | --- |
+| 位置 | `bugfix/capabilities/build.py:412`（`_probe_orphan_build`）、`:451`（`_preflight_workspace`）、`:901`（`BuildRunCapability._preflight`）；`definitions/bug_fix.yaml:294` |
+| 严重度 | 高（第二个 attempt 会并发写同一个 `build/`，报错却是 `git clone` 到非空目录，离真实原因隔了一整个节点） |
+| 发现者 | lead（事故 run 复盘） |
+| 状态 | **已由 lead 修复**（`f6dfb7f`；`preflight_busy` 的 schema 与 README 补登记见本条末尾） |
+
+**现象**：`ISSUE-ORPHAN-EXEC-1` 里 `recover_interrupted` 把上个 attempt 判成
+`INTERRUPTED`，可它的 `build.sh` 还在容器里写同一个 `build/`；新 attempt 照常开跑，
+最后报的是 `git clone` 到非空目录——离真实原因隔了一整个节点。
+
+**为什么本轮不杀进程**：进程杀不掉（跨机器、且不知道哪个 pid 属于谁），
+所以改成在「起编译」这一步守：看见编译进程就拒绝。推理与取舍见
+`ISSUE-ORPHAN-EXEC-1` 的「为什么不本轮直接改」。
 
 **lead 的修法（已落地）**：用了「备选：前置占用检查」，`bugfix/capabilities/build.py`：
 
@@ -5725,6 +5742,18 @@ def redact_text(text: str) -> str:
 
 另外 `tests/integration/test_e2e.py` 的 `FakeShell` 补了一条 `ps -eo` 路由（回空 = 没人编），
 否则 e2e 的 `assert_no_unmatched` 会把这个新命令当成漏匹配。
+
+**收尾补登记（`f6dfb7f` 只改了代码与 YAML，漏了两处对外契约）**：
+
+- `schemas/bug_fix_input.json` 之前没有 `preflight_busy` 这个属性。因为 schema 是
+  `additionalProperties: true`，调用方写它不会报错，但 `bugfix_list_runs` /
+  文档 / MCP 工具描述里都看不到这个字段——**半登记状态比不登记更坏**：
+  人会以为「写错了也没关系」。现已补在 `platform_cache` 之后，`enum` 为
+  `["auto", "off", null]`。
+- `README.md` 的 `bug_input` 字段表补了同名一行；同一次提交还修了 README 里两处
+  与实现已经不符的说法（`pytest` 用例数 868 → 1174；「`build` 要人工后台编再
+  `skip_node`」——它从 `ISSUE-BUILD-LONG-TASK-1` 的第一段起就已经是
+  `background: true` 的异步节点，`timeout_sec` 也已从 3600 放到 21600）。
 
 **仍未覆盖**
 
@@ -6762,6 +6791,194 @@ Type/Age」的输出仍会整段重复贴出。要再省，得引入「列级差
 - **变异验证**：把跳过分支改回 `create_node_run(run_id, nxt, iteration)` → 该用例红（`sqlite3.IntegrityError: UNIQUE constraint failed`，`bugfix/db/store.py:417`）；恢复后 5 passed。全量 1174 passed。
 - **已知未覆盖**：只验证了 `when` 跳过这一条路径。人工 `skip_node`（`_resume_after`）与 `noop` 节点重入仍靠调用方传 `attempt`，没有专门的重复跳过用例；若未来再加「同一节点可多次跳过」的路径，需要同样接 `_next_attempt`。
 
+## ISSUE-TICK-SILENT-1：`tick()` 把不可恢复的写库错误当成抖动，run 永远转圈
+
+| 项 | 内容 |
+| --- | --- |
+| 位置 | `bugfix/runtime.py:984`（`tick`）、`:54`（`DEFAULT_MAX_ADVANCE_FAILURES`）、`:1013`（`_record_advance_failure`）、`:1065`（`_max_advance_failures`） |
+| 严重度 | 高（run 表现为「运行中」永不结束，错误只留在被托管进程的日志里，用户看不到） |
+| 发现者 | lead（`ISSUE-RETRY-ATTEMPT-1` 事故复盘时提出） |
+| 状态 | **已修复** |
+
+**现象**：`ISSUE-RETRY-ATTEMPT-1` 的现场是 `sqlite3.IntegrityError: UNIQUE
+constraint failed: node_run...` 每 5 秒刷同一条栈，run 一直停在 `RUNNING`。
+原实现里 `tick()` 捕获任何异常后只 `log.exception` 然后进入下一轮——这等于把
+「这次写库失败」和「这个 run 该结束」混为一谈：前者可重试，后者不可。症状于是
+从「报错」变成「永远转圈」，而日志在被托管的后台进程里。
+
+**修法**（`bugfix/runtime.py:1000-1008`）：
+
+```python
+for run in self.store.list_runs(status=RunStatus.RUNNING, limit=50):
+    run_id = run["id"]
+    try:
+        outcomes.append(self.advance_run(run_id))
+    except Exception as exc:  # noqa: BLE001 - 失败计数要接住全部
+        log.exception("推进 run %s 失败", run_id)
+        self._record_advance_failure(run_id, exc)
+    else:
+        self._clear_advance_failures(run_id)
+```
+
+- `_record_advance_failure` 按 `run_id` 累加，到上限后先 `release_run_devices`
+  再 `set_run_status(..., RunStatus.FAILED, error={"code": "ADVANCE_FAILED", ...},
+  finish_reason="advance_failed")`，`attempts` 与异常类名一并写进事件。
+- **阈值取 3 而不是 1**（`bugfix/runtime.py:44-53` 注释原文）：单次失败可能是
+  SQLite 忙等超时之类的瞬时抖动，一次就判死会误杀本来能自己恢复的 run；
+  3 次 × 默认 5 秒心跳 = 15 秒，比把一条 run 挂着转一晚上要好得多。
+- **只数次数，不做「哪些异常可恢复」的知识判断**（`:1014-1019`）：那需要维护
+  一份永远不全的白名单，漏一个就等于没兜住。异常原文写进 `error_json`，
+  下次能在界面直接看到 `IntegrityError: ...`。
+
+**用例**：`tests/unit/test_tick_resilience.py` 6 例——
+`test_a_single_failure_does_not_kill_the_run`、
+`test_persistent_failure_marks_the_run_failed`（断言 `error.code == "ADVANCE_FAILED"`
+且 `finish_reason == "advance_failed"`）、`test_a_success_resets_the_failure_counter`、
+`test_limit_is_configurable_by_env`、`test_bogus_limit_falls_back_to_one_not_zero`
+（环境变量写成 `0` 或垃圾值时按 `max(1, ...)` 取，不会变成「永不止损」）、
+`test_device_locks_are_released_when_giving_up`。
+
+**仍未覆盖**：方向相反的那个次生问题由 `ISSUE-DUAL-DRIVER-1` 单独记——两个进程
+同时推进同一个 run 时，节点会真的被执行两遍（设备锁挡得住写冲突，读类能力会
+重复跑）。
+
+## ISSUE-AMEND-ORDER-1：`amend` 必须先改输入再重跑，顺序反了等于用旧参数演一遍
+
+| 项 | 内容 |
+| --- | --- |
+| 位置 | `bugfix/runtime.py:795`（`submit_human_action`）、`:819-826`（amend 分支）、`:853`（`amend_inputs`）、`:918`（`_rewind_to`） |
+| 严重度 | 中（顺序写错不报错，只是修复看起来没生效，而且把同一个失败重演了一次） |
+| 发现者 | lead（实现 `ISSUE-PROVIDE-INFO-EMPTY-1` 时） |
+| 状态 | **已按正确顺序实现**（本条记录「为什么顺序不能交换」，防止后人重构时调换） |
+
+**根因**：`amend` 想做的事是「改参数 + 让失败节点重跑」。这两件事有依赖：
+重跑读的是 `run["bug_input"]` 的当前值。若先 `reset_failed_node_run` +
+`_rewind_to` 再 `amend_inputs`，节点会在改之前就开跑，拿到的还是导致失败的那
+份参数——真实事故里 `source_url` 指向一个不存在的文件名，先重跑等于把同一个
+`404` 再演一次，而且这次失败会被写成「改完之后仍然失败」，比没改更误导。
+
+**当前顺序**（`bugfix/runtime.py:819-826`）：
+
+```python
+amended = self.amend_inputs(run_id, patch, reason=reason, actor=actor)
+reset = self.store.reset_failed_node_run(run_id)
+if reset:
+    self._rewind_to(run_id, reset["node_key"])
+outcome = self.resume_run(run_id)
+```
+
+**用例**：`tests/unit/test_human_amend.py::test_amend_action_reruns_the_failed_node`
+（:136）——失败节点记录自己看到的参数，断言重跑那次拿到的是
+`"http://h/real.bin"`（补丁里的新值）而不是原值。
+
+**与 `ISSUE-PROVIDE-INFO-EMPTY-1` 的关系**：那条记的是「`provide_info` 动作
+本身是空的」，本条记的是「补上动作之后，两步的顺序不能反」。修法落在同一段
+代码里，所以两条互相引用。
+
+**仍未覆盖**：`amend_inputs` 是浅合并，嵌套 dict 只换整块不递归。当前 schema 里
+没有嵌套对象参数，所以没有影响；若将来加 `targets` 这类结构化字段，需要先
+确认合并语义再动。
+
+## ISSUE-ENV-EVAL-1：环境变量不能在模块级求值，否则 `load_env_files()` 之后全不生效
+
+| 项 | 内容 |
+| --- | --- |
+| 位置 | `bugfix/envfile.py:28-30`（规则原文）、`:314`；`bugfix/remotepaths.py:72-73`；`bugfix/capabilities/net.py:68-69` |
+| 严重度 | 中（症状是「改了 `.env` 却毫无变化」，排查方向会跑到配置解析上去） |
+| 发现者 | lead |
+| 状态 | **全仓已遵守**（`grep -rn '^[A-Z_]* = env_' bugfix/` 零命中），本条保留为约定 + 反例代价 |
+
+**规则原文**（`bugfix/envfile.py:28-30`）：
+
+> **每次调用都读环境变量**，不要在模块级写 ``X = env_int(...)``：模块级只在
+> import 时求值一次，之后 ``load_env_files()`` 再改环境就不生效了，测试也没法
+> 逐例覆盖。
+
+`bugfix/envfile.py:314` 的小标题是同一句：「类型化读取（每次调用都读
+`os.environ`，不要在模块级缓存）」。
+
+**反例代价**：环境开关如果写成模块级常量，`bugfix env` 这类「先 import 再加载
+`.env`」的路径会全部失效，而且不报错——只是行为与 `.env` 对不上。现有调用点
+都写在函数体里：`bugfix/runtime.py:422`（`BUGFIX_RUN_LOCK_TTL_SEC`）、`:726`
+（`BUGFIX_RUN_LOCK_WAIT_SEC`）、`:763`（`BUGFIX_MAX_LEASE_EXPIRIES`）、`:1071`
+（`BUGFIX_MAX_ADVANCE_FAILURES`）。
+
+**为什么记成 ISSUE 而不是只写一句注释**：这条约定被违反后**没有任何测试会红**，
+只能靠 review 发现。它属于「静默失效」型缺陷，必须出现在清单里才会被新加入
+的人看到——`bugfix/runtime.py:1068-1069` 的 docstring 就是这样反过来引用本条的。
+
+**仍未覆盖**：没有静态检查挡住这种写法。`env_int`/`env_str` 若改成返回「惰性
+取值对象」，能在类型层面杜绝，但那会让所有调用点从 `x = env_int(...)` 变成
+`x.get()`，改动面比收益大，本轮不做。
+
+## ISSUE-GIT-BRANCH-1：修复分支名不能带 `/`，否则 pica8 的 `build.sh` 拼出的产物路径不存在
+
+| 项 | 内容 |
+| --- | --- |
+| 位置 | `bugfix/capabilities/git.py:120`（`_branch_safe`）、`:434`（worktree 路径）、`:440`（分支名） |
+| 严重度 | 高（编译跑几小时后才在 `cp` 那一步失败，且报错指向文件不存在，不指向分支名） |
+| 发现者 | lead |
+| 状态 | **已修复**（`1999bdf`：`bugfix/{run_id}` → `bugfix-{run_id}`，并加 `_branch_safe`） |
+
+**根因**：pica8 的 `build.sh` 用 `git rev-parse --abbrev-ref HEAD` 直接拼镜像名
+（`build.sh:483` 的 `PICOS_IMAGE=PICOS_IMAGE=PicOS-${RELEASE}...`），而
+`build.sh:129` 的 `RELEASE` 会把分支名整个带进去。分支名写成 `bugfix/run_xxx`
+时，产物路径变成 `build/PicOS-x.y-bugfix/run_xxx` 这种**父目录不存在**的位置，
+`cp` 直接失败；紧接着 `build/*.bin` 的 glob 也匹配不到任何东西，于是表现为
+「编译成功但找不到产物」。
+
+**修法**（`bugfix/capabilities/git.py:120-122`）：
+
+```python
+def _branch_safe(run_id: str) -> str:
+    cleaned = "".join(c if (c.isalnum() or c in "-_") else "-" for c in run_id)
+    return cleaned.strip("-") or "run"
+```
+
+`branch = f"bugfix-{_branch_safe(run_id)}"`（`:440`），worktree 目录名
+`bugfix-<safe>`（`:434`）与分支名保持一致。参照
+`docs/V2_ARCH_ISOLATION_PLAN.md` §3。
+
+**用例**：`tests/unit/test_capabilities_a.py:203` 断言
+`result.outputs["branch"] == "bugfix-run1"`（run_id 为 `run1` 时的实际值）。
+
+**仍未覆盖**：`_branch_safe` 会丢掉 `run_id` 里的非 ASCII 字符与 `/`，两个
+run_id 只有在「去掉这些字符后完全相同」时才会撞同一个分支名。run_id 是
+`run_<16 hex>` 形状，实际不会发生；若将来允许用户自定义 run_id，需要加哈希
+后缀去重。
+
+## ISSUE-SUITE-ALIAS-1：回归套件不设默认值——猜一个名字只会让错因指向环境
+
+| 项 | 内容 |
+| --- | --- |
+| 位置 | `bugfix/capabilities/intake.py:243-248`；`bugfix/capabilities/test.py:541`（`MISSING_SUITE`） |
+| 严重度 | 低（不设默认值时行为明确；设了错默认值才会浪费一轮排查） |
+| 发现者 | lead |
+| 状态 | **已按「不给默认值」实现**（本条记录取舍，防止后人「补全」成 `smoke`） |
+
+**规则原文**（`bugfix/capabilities/intake.py:243-246`）：
+
+> 回归套件不设默认值：平台没有「套件名 → 命令」的映射表，凭空填
+> ``"smoke"`` 只会让 ``test.run`` 把它当命令下发、拿 exit 127 回来，
+> 错因指向「环境里没有 smoke 这个程序」而不是「你没配回归命令」。
+> 缺省时保持 ``None``，由 ``test.run`` 报 ``MISSING_SUITE``。
+
+**两种做法的代价**：
+
+| 做法 | 缺省时的表现 |
+| --- | --- |
+| 给默认 `"smoke"` | `test.run` 把 `smoke` 当命令执行 → `exit 127 command not found`，人以为是机器缺工具 |
+| 保持 `None`（现行） | `test.run` 抛 `MISSING_SUITE`，文案「`test.run` 需要 `params.suite`（测试命令）；命令必须来自节点参数」，`retryable=False` |
+
+**用例**：`tests/unit/test_input_defaults.py:54` 的
+`test_defaults_land_in_bug_input`（`:65` 断言 `"regression_suite" not in bi`）
+与 `:68` 的 `test_defaults_are_visible_through_interpolation`
+（`:83` 断言 `interpolate(regression["suite"], scope) is None`）。
+
+**仍未覆盖**：平台确实没有「套件名 → 命令」的映射表，每次都要调用方写完整
+命令。若将来要做套件别名，应该做成 schema 里一个显式的人写映射，而不是写死
+在代码里的默认值。
+
 ## 仍未处理（记录在案，未纳入本轮）
 
 以下是本轮**确认未动**的项，原因写在各条正文里，不在这里重复：
@@ -6772,6 +6989,6 @@ Type/Age」的输出仍会整段重复贴出。要再省，得引入「列级差
   跨进程活着为第二段，见该条正文的「lead 的修法」。
 - `ISSUE-ORPHAN-EXEC-1` 的推荐项（`recover_interrupted` 记 pid/pgid 后 killpg）：
   要动 `node_run` 表结构（无 pid 列、无迁移框架）与 `_exec.py` 的进程创建方式，
-  且「谁有资格杀谁」未定。已用前置占用检查（`WORKSPACE_BUSY`）堵住事故路径。
+  且「谁有资格杀谁」未定。已用前置占用检查（`WORKSPACE_BUSY`，见 `ISSUE-BUILD-WORKSPACE-BUSY-1`）堵住事故路径。
 - `ISSUE-ACTIVE-NODE-1` 里「是否按 run 冻结定义版本」这类产品决策：
   `current_node_title` 已补到 HTTP API，剩下的只是策略选择。

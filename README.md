@@ -475,7 +475,7 @@ bugfix_list_runs()                     # 忘了 run_id 时先列出来
 
 | 现象 | 原因 | 怎么办 |
 |---|---|---|
-| `build` 卡住超过 1 小时 | 全量编译 3~5 小时，超过节点 `timeout_sec` | 人工后台编，编完 `skip_node` 越过 build，deploy 仍走 `pull` 拉真包 |
+| `build` 长时间停在 `WAITING_FOR_EXTERNAL` | 编译本身要 2~5 小时，这是正常等待 | 看该节点 `output.log_path` 指向的日志是否还在增长；超过节点 `timeout_sec`（6 小时）才会判 `BUILD_TIMEOUT` |
 | `WAITING_FOR_HUMAN` + `VERSION_MISMATCH` | 设备回读版本与 `expect_version` 不符 | 看 `output.version_candidates` 里设备实际跑的是什么；刷错平台就是这样暴露的 |
 | `DEVICE_BUSY` | 另一个 run 占着同一台机器 | 等它结束，或确认那个 run 是不是卡死了；同一时间只跑一个 bug |
 
@@ -510,6 +510,7 @@ bugfix_list_runs()                     # 忘了 run_id 时先列出来
 | `regression_suite` | | 回归命令，同上（写 `smoke` 会报 `MISSING_SUITE`） | `"pytest tests/ -q"` |
 | `device_host` | | 手填设备 IP，不用 `topology` 时给 | `"192.0.2.23"` |
 | `platform_cache` | | `auto`（默认）/ `always` / `never`，换平台时清 `build/` 缓存 | `"always"` |
+| `preflight_busy` | | `auto`（默认）/ `off`，起编译前是否检查本工作区已有编译在跑 | `"off"` |
 | `extra` | | 透传给能力的附加字段 | |
 
 完整定义见 [schemas/bug_fix_input.json](schemas/bug_fix_input.json)，样例见 [examples/bug_input_22012.json](examples/bug_input_22012.json)。
@@ -542,7 +543,7 @@ bugfix_list_runs()                     # 忘了 run_id 时先列出来
 
 ## 已知限制
 
-- **真编译很慢**：全量 `./build.sh s5860` 实测 3.5 小时，远超 MCP 工具超时与 `build` 节点的 `timeout_sec`（3600 秒）。当前做法是人工后台编，然后用 `bugfix_submit_human_action(action="skip_node")` 越过 build，deploy 走 `pull`。根治需要把 build 做成异步节点（改冻结层的状态机），见 `docs/ISSUES.md` 的 ISSUE-BUILD-LONG-TASK-1。
+- **真编译很慢**：全量 `./build.sh s5860` 实测 2~5 小时。`build` 节点已经是异步的（`definitions/bug_fix.yaml:280` 声明 `background: true`）：能力在目标机后台起，句柄落库，run 转 `WAITING_FOR_EXTERNAL`，调度心跳按句柄里的 `next_poll_at` 回探（间隔 5s 起、逐次翻倍到 300s），编完自动接着往下走，不需要人守着，也不再需要人工 `skip_node` 越过它。节点 `timeout_sec` 已放到 21600（6 小时，`definitions/bug_fix.yaml:283`）。**仍未根治的是上限本身**：清掉缓存后重编全部平台之类的场景可能超过 6 小时，那时仍会判 `BUILD_TIMEOUT`——见 `docs/ISSUES.md` 的 `ISSUE-BUILD-LONG-TASK-1` 方向 2/3（共享构建缓存 / 只编子树）。
 - **一次只跑一个 bug**：设备锁是全局的，同一条设备不能被两个 run 同时占。
 - **不自动刷机**：`deploy` 默认只把包落到设备上；给了 `upgrade_cmd` 才会刷，刷机会重启设备、断开 ssh，平台最多等 `reconnect_attempts × reconnect_wait_sec`（默认 30 分钟）。
 - **刷机不会清配置**：`/pica/config` 在 ubi 分区上，`upgrade` 只换 rootfs。
@@ -550,7 +551,7 @@ bugfix_list_runs()                     # 忘了 run_id 时先列出来
 ## 开发
 
 ```bash
-.venv/Scripts/python.exe -m pytest tests/ -q          # 868 个用例
+.venv/Scripts/python.exe -m pytest tests/ -q          # 1174 个用例
 .venv/Scripts/python.exe tools/gen_env_docs.py        # 改了 PARAM_SPECS 后重新生成 .env.example / docs/CONFIG.md
 .venv/Scripts/python.exe tools/gen_env_docs.py --check  # 只检查是否漂移
 python tools/check_no_internal_ids.py                 # 提交前扫凭据
