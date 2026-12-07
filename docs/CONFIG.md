@@ -218,6 +218,7 @@ BUGFIX_DEVICE_CREDENTIALS=dut1=pw-a,dut2=pw-a,dut3=pw-b,dut4=pw-b
 | `reporter` | （无说明） |
 | `assignee` | （无说明） |
 | `comments` | 缺陷评论，按时间正序 |
+| `workspace_key` | 同一 bug 反复跑时复用的 worktree 名，建议 "bug号-v版本"（如 "21422-v1"）。传了它就固定复用同一棵树（保住 pica8 7.6G 的 build/ 缓存，省下 3~4 小时重编）；不传则按本次 run.id 每次新建一棵树。 |
 | `platform` | build.sh 的平台名（s3410/s5810/s5860/x86h/...）。填了它（或 model）且没填 build_command 时，build_params 节点会查 picos-build-params skill 的表把 build_command 补出来。可查不可猜：平台名写错不会在 create_run 被拒，要等编译几小时或刷错机器才发现。合法值见 skill 的 16 个参数全集。 |
 | `model` | 设备市场型号（如 S5860-48XMG-U），可替代 platform：查表脚本会自己映射到 build.sh 平台名。与 platform 同时给时 platform 优先。查不到会判 PLATFORM_NOT_FOUND 并给出候选与建议，不会瞎猜一个。 |
 | `extra` | 调用方附加的自由字段，原样透传给能力层 |

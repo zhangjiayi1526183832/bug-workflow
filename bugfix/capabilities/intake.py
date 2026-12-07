@@ -42,6 +42,9 @@ _OPTIONAL_STRINGS = (
     "assignee",
     "repo",
     "base_ref",
+    # 同一 bug 反复跑时复用的 worktree 名（如 "21422-v1"）；不传则按 run_id
+    # 每次新建一棵树，等于丢掉 pica8 那 7.6G 的 build/ 缓存。
+    "workspace_key",
     "device",
     "build_command",
     "verify_suite",

@@ -63,6 +63,10 @@
       "type": "string",
       "description": "基于哪个 ref 建 worktree，例如 \"origin/main\""
     },
+    "workspace_key": {
+      "type": "string",
+      "description": "同一 bug 反复跑时复用的 worktree 名，建议 \"bug号-v版本\"（如 \"21422-v1\"）。传了它就固定复用同一棵树（保住 pica8 7.6G 的 build/ 缓存，省下 3~4 小时重编）；不传则按本次 run.id 每次新建一棵树。"
+    },
     "device": {
       "type": "string",
       "description": "复现/验证用的实验室交换机标识，必须与拓扑库 devices[].name 完全一致（如 \"dut2\"）。给出后由 resolve_device 节点从拓扑查出管理地址与架构，无需再手填 device_host。"

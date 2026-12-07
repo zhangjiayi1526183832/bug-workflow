@@ -144,6 +144,11 @@ nodes:
       repo: "{{ inputs.repo }}"
       base_ref: "{{ inputs.base_ref }}"
       run_id: "{{ run.id }}"
+      # 同一个 bug 反复跑（分析↔复现循环、人工 retry、重开一次 run）时应复用
+      # 同一棵 worktree，否则每次都要重建 7.6G 的 build/ 缓存，从头再编 3~4 小时。
+      # 传了它就按它命名（建议 "bug号-v版本"，如 21422-v1）；不传则退回 run_id，
+      # 即每次 run 一棵新树（老行为）。
+      workspace_key: "{{ inputs.workspace_key | default('') }}"
 
   # 3. 分析（Agent）。loop 标记让它成为循环入口，轮次上限由 loop 守卫管
   analyze:
