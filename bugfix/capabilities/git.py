@@ -382,8 +382,9 @@ def _mirror_build_aux(
 class GitPrepareWorkspaceCapability(BaseCapability):
     """``git.prepare_workspace``：为一次 run 建立隔离的 worktree。
 
-    in:  {repo, base_ref, run_id?, worktree_root?, timeout_sec?}
-    out: {workspace, branch, base_commit, worktree: bool, reused, repo_dirty, ...}
+    in:  {repo, base_ref, run_id?, workspace_key?, worktree_root?, timeout_sec?}
+    out: {workspace, branch, base_commit, worktree: bool, reused, repo_dirty,
+          workspace_dirty, ...}
     """
 
     name = "git.prepare_workspace"
@@ -428,16 +429,28 @@ class GitPrepareWorkspaceCapability(BaseCapability):
         if st.ok:
             dirty = bool([ln for ln in st.stdout.splitlines() if ln.strip()])
 
-        # ---- worktree 位置：<repo>/.worktrees/bugfix-<run_id>（§1.5 原文路径）
+        # ---- worktree 位置：<repo>/.worktrees/bugfix-<key>（§1.5 原文路径）
+        #
+        # 默认 key 是 run_id，每跑一次就是一个新 worktree。同一个 bug 反复跑
+        # （分析循环、人工 retry）会各建一棵树，而 pica8 的 build/ 是 7.6G 的
+        # 编译缓存——新建树等于从头再编 3~4 小时。调用方可以传 workspace_key
+        # 把 key 钉在「bug 号 + 第几版」（例如 21422-v1）：同一个 key 第二次跑
+        # 会命中下面的复用分支，build/ 缓存与已改的代码都还在原地。
+        #
+        # 为什么不在平台里自己拼 bug_id：run 作用域里没有 bug_id（它在 inputs
+        # 里），而且「这是第几遍」没有计数器可查。猜一个编号只会让两次 run
+        # 撞同一棵树却没人知道，所以编号一律由调用方给。
         root = params.get("worktree_root") or ".worktrees"
-        wt_name = f"bugfix-{_branch_safe(run_id)}"
+        workspace_key = str(params.get("workspace_key") or "").strip()
+        key = _branch_safe(workspace_key or run_id)
+        wt_name = f"bugfix-{key}"
         workspace = posixpath.join(repo, str(root).strip("/"), wt_name)
         # 分支名不能带 `/`：pica8 的 build.sh 用 `git rev-parse --abbrev-ref HEAD`
         # 直接拼镜像名（`PICOS_IMAGE=PicOS-${RELEASE}...`，build.sh:483），而
         # `build.sh:129` 的 RELEASE 里一旦有 `/`，产物就写到 `build/PicOS-x.y-bugfix/`
         # 这样的不存在父目录，`cp` 直接失败；`build/*.bin` 的 glob 也匹配不到。
         # 见 docs/V2_ARCH_ISOLATION_PLAN.md §3 与 ISSUE-GIT-BRANCH-1。
-        branch = f"bugfix-{_branch_safe(run_id)}"
+        branch = f"bugfix-{key}"
         reused = False
 
         created = False
@@ -498,6 +511,17 @@ class GitPrepareWorkspaceCapability(BaseCapability):
                     actual_head=head,
                 )
 
+        # ---- 复用时的脏状态：同一棵树接着跑，上一轮的改动还在（这正是复用的
+        # 目的：build/ 缓存与已改代码都保住）。但必须把它报出来——否则下游
+        # collect_diff 会把上一轮的改动算进这一轮的 diff 里。
+        workspace_dirty = False
+        if reused:
+            wst = _git_in(runner, workspace, "status --porcelain=v1", timeout=timeout)
+            if wst.ok:
+                workspace_dirty = bool(
+                    [ln for ln in wst.stdout.splitlines() if ln.strip()]
+                )
+
         # ---- 子模块：worktree 不会自动初始化，必须在交给 build 之前补上
         # （ISSUE-WORKTREE-SUBMODULE-1；详见 _init_submodules 的 docstring）
         sub_ok, sub_note, sub_paths = _init_submodules(runner, workspace, timeout)
@@ -516,6 +540,7 @@ class GitPrepareWorkspaceCapability(BaseCapability):
             "created": created,
             "repo": repo,
             "repo_dirty": dirty,
+            "workspace_dirty": workspace_dirty,
             "head_commit": head,
             "submodules": sub_paths,
             "submodules_ok": sub_ok,
@@ -533,6 +558,8 @@ class GitPrepareWorkspaceCapability(BaseCapability):
         )
         if dirty:
             summary += "；注意主工作区有未提交改动，worktree 基线可能不含它们"
+        if workspace_dirty:
+            summary += "；该 worktree 里已有未提交改动（复用了上一轮的现场，collect_diff 会带上它们）"
         if sub_paths:
             summary += f"；子模块: {sub_note}"
         if aux_paths:

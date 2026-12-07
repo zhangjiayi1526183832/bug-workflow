@@ -163,8 +163,10 @@ _SHA_HEAD = "b" * 40
 # --------------------------------------------------------------------------
 
 
-def _prepare_responses(repo: str, *, workspace_exists: bool = False) -> dict[str, Any]:
-    ws = f"{repo}/.worktrees/bugfix-run1"
+def _prepare_responses(
+    repo: str, *, workspace_exists: bool = False, key: str = "run1"
+) -> dict[str, Any]:
+    ws = f"{repo}/.worktrees/bugfix-{key}"
     responses: dict[str, Any] = {
         _git_in(repo, "rev-parse --git-dir"): _exec("", stdout=".git\n"),
         _git_in(repo, "status --porcelain=v1"): _exec("", stdout=""),
@@ -177,6 +179,7 @@ def _prepare_responses(repo: str, *, workspace_exists: bool = False) -> dict[str
             "", stdout="yes\n"
         )
         responses[_git_at(ws, "rev-parse HEAD^{commit}")] = _exec("", stdout=f"{_SHA}\n")
+        responses[_git_at(ws, "status --porcelain=v1")] = _exec("", stdout="")
         responses[_git_at(ws, f"merge-base --is-ancestor {_SHA} HEAD")] = _exec("")
     return responses
 
@@ -260,6 +263,94 @@ def test_git_prepare_workspace_reuses_existing_worktree(tmp_path: Path) -> None:
     assert result.outputs["created"] is False
     # 复用不应再发 worktree add
     assert not any("worktree add" in c for c, _ in runner.calls)
+
+
+def test_git_prepare_workspace_uses_workspace_key(tmp_path: Path) -> None:
+    """同一个 bug 反复跑要复用同一棵树：``workspace_key`` 决定目录与分支名。
+
+    pica8 的 ``build/`` 是 7.6G 编译缓存，按 run_id 每次新建一棵树等于每次
+    从头再编 3~4 小时。这里锁死两件事：名称只取 ``workspace_key``；两次不同
+    run_id 传同一个 key 时，第二次走复用而不是新建。
+    """
+    ctx = _ctx(tmp_path)
+    repo = tmp_path.as_posix()
+    ws = f"{repo}/.worktrees/bugfix-21422-v1"
+    responses = _prepare_responses(repo, key="21422-v1")
+    responses[_git_in(repo, f"worktree add -b bugfix-21422-v1 {ws} {_SHA}")] = _exec(
+        "", stdout=""
+    )
+    responses[_git_at(ws, "rev-parse HEAD^{commit}")] = _exec("", stdout=f"{_SHA}\n")
+    runner = FakeRunner(responses)
+
+    result = git_cap.GitPrepareWorkspaceCapability().run(
+        ctx,
+        {
+            "repo": repo,
+            "run_id": "run1",
+            "workspace_key": "21422-v1",
+            "__runner__": runner,
+        },
+    )
+
+    assert result.ok, result.summary
+    assert result.outputs["workspace"] == ws
+    assert result.outputs["branch"] == "bugfix-21422-v1"
+    assert result.outputs["created"] is True
+
+
+def test_git_prepare_workspace_reuse_is_stable_across_run_ids(tmp_path: Path) -> None:
+    """换一个 run_id 但传出同一个 key，必须落到同一棵树上并标记 reused。"""
+    ctx = _ctx(tmp_path)
+    repo = tmp_path.as_posix()
+    ws = f"{repo}/.worktrees/bugfix-21422-v1"
+    runner = FakeRunner(
+        _prepare_responses(repo, workspace_exists=True, key="21422-v1")
+    )
+
+    result = git_cap.GitPrepareWorkspaceCapability().run(
+        ctx,
+        {
+            "repo": repo,
+            "run_id": "run2",
+            "workspace_key": "21422-v1",
+            "__runner__": runner,
+        },
+    )
+
+    assert result.ok, result.summary
+    assert result.outputs["workspace"] == ws
+    assert result.outputs["reused"] is True
+    assert not any("worktree add" in c for c, _ in runner.calls)
+
+
+def test_git_prepare_workspace_reports_reused_dirty_tree(tmp_path: Path) -> None:
+    """复用的树里带着上一轮未提交改动时必须报出来。
+
+    否则下游 ``collect_diff`` 会把上一轮的改动算进这一轮的 diff，补丁里混进
+    别人的修改而没人知道。
+    """
+    ctx = _ctx(tmp_path)
+    repo = tmp_path.as_posix()
+    ws = f"{repo}/.worktrees/bugfix-21422-v1"
+    responses = _prepare_responses(repo, workspace_exists=True, key="21422-v1")
+    responses[_git_at(ws, "status --porcelain=v1")] = _exec(
+        "", stdout=" M pica/src/stp/port.c\n"
+    )
+    runner = FakeRunner(responses)
+
+    result = git_cap.GitPrepareWorkspaceCapability().run(
+        ctx,
+        {
+            "repo": repo,
+            "run_id": "run2",
+            "workspace_key": "21422-v1",
+            "__runner__": runner,
+        },
+    )
+
+    assert result.ok, result.summary
+    assert result.outputs["workspace_dirty"] is True
+    assert "未提交改动" in result.summary
 
 
 def test_git_capability_rejects_write_verbs(tmp_path: Path) -> None:
