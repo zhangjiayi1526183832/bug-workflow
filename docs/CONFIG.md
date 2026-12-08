@@ -231,6 +231,8 @@ BUGFIX_DEVICE_CREDENTIALS=dut1=pw-a,dut2=pw-a,dut3=pw-b,dut4=pw-b
 | `build_env` | 编译时要带进目标机的额外环境变量（键值对），例如 {"CCACHE_DIR": "<共享缓存目录>"}。与 build_jobs 同时给时，这里的 MAKEFLAGS 优先。 |
 | `docker_env` | build_env/build_jobs 怎么送进容器。auto（默认）= 平台自动给命令里的 `docker exec`/`docker run` 补不带值的 `-e KEY`（从当前环境继承）；off = 不改命令，只在明显送不进去时告警。export 只影响宿主机这一层，docker exec 不继承，不补 -e 的话容器里读不到（实测容器内 $MAKEFLAGS 为空）。 |
 | `preflight_busy` | 起编译前是否检查这棵 worktree 上已有别的编译在跑。auto（默认）= 用 `ps -eo pid,ppid,etime,args` 看有没有 `build.sh`，看见就报 WORKSPACE_BUSY 且不自动重试——两个 attempt 并发写同一个 `build/`，报出来的错却是 `git clone` 到非空目录，离真实原因隔了整整一个节点；off = 跳过探测，确认占用者是别人的编译且不打算等时用。探测不到（ps 失败/目标不可达）只告警放行，不会把编译永久卡死。不填等同 auto。 |
+| `branch_mode` | 修复分支模式。per_bug（默认）= 在代码目录里检出（或重置）一条「从问题分支迁出」的本地分支，名字是 bugfix-<bug号>，起点是 base_ref 指向的分支（main / origin/main / bug22236 都行）——这样改完可以直接 rebase 回问题分支。keep = 不动当前分支，沿用目录原来的 HEAD（调试或临时验证时用）。只在 mode=inplace 时生效：worktree 模式本来就每次新开工作树，不改分支。 |
+| `commit_prefix` | 本地提交信息的前缀，只接受 Fix bug / Add feat / Ref 三个值（团队规范），默认 Fix bug。最终信息是「<prefix>#<bug_id>,<一句话说明>」，例如 `Fix bug#12345,fix user authentication issue`。只影响提交信息措辞，不影响分支与文件范围。 |
 
 ### 2.5 一个能跑通的 `bug_input`
 

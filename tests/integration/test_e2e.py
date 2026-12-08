@@ -56,6 +56,7 @@ DEFINITION_PATH = DEFINITIONS_DIR / "bug_fix.yaml"
 SHA_A = "a" * 40          # 主仓库 base_commit
 SHA_B = "b" * 40          # worktree HEAD
 SHA_C = "c" * 64          # 构建产物 sha256
+SHA_D = "d" * 40          # git.commit 提交后的 HEAD
 
 BUG: dict[str, Any] = {
     "bug_id": "B-22012",
@@ -78,7 +79,7 @@ BUG: dict[str, Any] = {
     "regression_suite": "smoke",
 }
 
-#: 生产定义里的 17 个节点，顺序必须与此完全一致（防止定义被误改）。
+#: 生产定义里的 18 个节点，顺序必须与此完全一致（防止定义被误改）。
 EXPECTED_ORDER = [
     "intake",
     "resolve_device",
@@ -94,6 +95,7 @@ EXPECTED_ORDER = [
     "capture_initial_config",
     "verify_fix",
     "regression",
+    "commit",
     "report",
     "summary",
     "handoff",
@@ -224,6 +226,29 @@ def _make_fake_shell(state: dict[str, list], config: dict[str, Any]) -> type:
                 return res(0, "@@DONE@@\n")
             if "status --porcelain" in text:
                 return res(0, "")
+            # git.commit（commit 节点）：先把「当前分支」答出来——假仓库里
+            # 不能是 HEAD，否则被判 DETACHED_HEAD 直接拒绝提交。
+            if "abbrev-ref HEAD" in text:
+                return res(0, "bugfix-21422\n")
+            # status 里给一条已跟踪文件的改动，让 commit 走「真的提交」分支；
+            # 回空会落进 allow_empty 的跳过路径，等于没验提交链路。
+            if "status --porcelain" in text:
+                return res(0, " M stp/port.c\n")
+            # _generated_from_template 探测模板原件；假仓库里没有 ⇒ 非零退出，
+            # 表示「这不是从模板生成的」，正是我们想要的。
+            if "ls-files --error-unmatch" in text:
+                return res(1, "", "error: pathspec did not match")
+            # git diff --check：没有冲突标记
+            if "diff --check" in text:
+                return res(0, "")
+            if "rev-parse --show-toplevel" in text:
+                return res(0, f"{config['repo_top']}\n")
+            if " add -A -- " in text:
+                return res(0, "")
+            if "commit -F" in text:
+                return res(0, "[bugfix-21422 abc1234] Fix bug#21422,修正 BPDU 接收\n")
+            if text.strip().endswith("rev-parse HEAD"):
+                return res(0, SHA_D + "\n")
             if "^{commit}" in text:
                 sha = SHA_B if ".worktrees" in text else SHA_A
                 return res(0, sha + "\n")
@@ -318,6 +343,8 @@ def shell(monkeypatch: pytest.MonkeyPatch) -> Any:
         "verify_stdout": "1 passed in 0.01s\n",
         "verify_exit": 0,
         "regression_stdout": "3 passed in 0.02s\n",
+        # git.commit 需要知道仓库顶层（写提交信息临时文件的位置）
+        "repo_top": "/repo/bugfix-demo",
     }
     fake = _make_fake_shell(state, config)
     monkeypatch.setattr(exec_mod, "ShellRunner", fake)
@@ -891,12 +918,12 @@ def test_gate_blocks_when_test_not_run(tmp_path: Path, shell: ShellHarness) -> N
 # --------------------------------------------------------------------------
 
 
-def test_workflow_definition_has_17_nodes_in_order() -> None:
+def test_workflow_definition_has_18_nodes_in_order() -> None:
     wf, raw = load_workflow_def(DEFINITION_PATH)
 
     assert wf.id == "bug_fix", wf.id
     assert isinstance(raw, str) and raw.strip(), "load_workflow_def 应返回原始 YAML 文本"
-    assert len(wf.node_order) == 17, f"节点数期望 17，实际 {len(wf.node_order)}：{wf.node_order}"
+    assert len(wf.node_order) == 18, f"节点数期望 18，实际 {len(wf.node_order)}：{wf.node_order}"
     assert list(wf.node_order) == EXPECTED_ORDER, (
         f"节点顺序被改动，实际 {list(wf.node_order)}"
     )

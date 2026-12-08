@@ -83,6 +83,7 @@ order:
   - capture_initial_config
   - verify_fix
   - regression
+  - commit
   - report
   - summary
   - handoff
@@ -156,6 +157,13 @@ nodes:
       # （docs/V2_ARCH_ISOLATION_PLAN.md §5.1）。
       mode: "{{ inputs.workspace_mode | default('auto') }}"
       base_ref: "{{ inputs.base_ref }}"
+      # 每个 bug 一条本地分支 bugfix-<bug号>，从 base_ref 指向的问题分支迁出
+      # （用户 2026-12-08：「bug的分支必须是从问题分支迁出的。比如如果main
+      # 有问题。那就是从main迁出。方便rebase」）。切分支同时修掉一个隐患：
+      # 目录停在别的分支上时，collect_diff 的 since 不是 HEAD 祖先，补丁里会
+      # 混进无关改动。注意 per_bug 要求 base_ref 能落到本地分支名。
+      branch_mode: "{{ inputs.branch_mode | default('per_bug') }}"
+      bug_id: "{{ nodes.intake.output.bug_id }}"
       run_id: "{{ run.id }}"
       # 同一个 bug 反复跑（分析↔复现循环、人工 retry、重开一次 run）时应复用
       # 同一棵 worktree，否则每次都要重建 7.6G 的 build/ 缓存，从头再编 3~4 小时。
@@ -231,6 +239,10 @@ nodes:
       指向的 worktree 里。硬约束：
       1. **不要 commit、不要 push、不要 merge**（V1 §14）。改动留在工作区，
          平台自己用 git diff 算证据；committed 字段恒为 false。
+         这不是你要操心的事：verify_fix / regression 通过后，流程末尾有个
+         「本地提交」节点替你把这些改动收成一条本地提交（分支已按 bug 从
+         问题分支开好）。你要是自己先 commit 了，那条提交会叠在平台提交
+         下面，rebase 回问题分支时变成噪音。
       2. 只改 plan 里列出的文件。发现 plan 漏了必要的改动，不要自己扩大范围，
          返回 applied=false 并在 reason 里说明缺什么——引擎会转人工。
       3. 改完后 files_changed 要如实列全，每项给 path 与 summary；漏报会导致
@@ -456,6 +468,35 @@ nodes:
       env:
         BUGFIX_DEVICE: "{{ inputs.device }}"
         BUGFIX_DEVICE_HOST: "{{ nodes.resolve_device.output.mgmt_ip }}"
+
+  # 13.5 本地提交（用户 2026-12-08 决定，方案 A：每 bug 一条本地分支）
+  #
+  # 为什么放在 regression 之后：验证没过就不该留提交记录——否则同一个 bug
+  # 上会堆一串「看起来修好了」的中间提交，rebase 到问题分支时全是噪音。
+  #
+  # 为什么由平台提交而不是 Agent：apply_fix 的任务书明令禁止 Agent
+  # commit/push/merge（V1 §14），那条约束继续有效；这里提交的是 Agent 已经
+  # 写进工作区的改动，平台只负责「收干净」——排除 .container.run、linux
+  # 子模块指针、build/ 与各类编译产物（用户 m11613：这两类不进提交）。
+  #
+  # 失败不阻断交付：提交失败说明工作区状态不干净（冲突标记 / detached HEAD），
+  # 这属于「要人看一眼」，但报告与总结仍然该出——改成 continue 并留原因。
+  commit:
+    title: "本地提交"
+    type: capability
+    capability: git.commit
+    timeout_sec: 300
+    max_attempts: 1
+    on_exhausted: continue
+    params:
+      workspace: "{{ nodes.prepare_repo.output.workspace }}"
+      bug_id: "{{ nodes.intake.output.bug_id }}"
+      # 一句话说明改了什么：优先用 plan_fix 的 rationale（人写的那句根因判断），
+      # 退到 apply_fix 的 diff_summary，最后用 bug 标题——都不能拼出空提交信息。
+      summary: "{{ nodes.plan_fix.output.rationale | default(nodes.apply_fix.output.diff_summary) | default(inputs.title) }}"
+      prefix: "{{ inputs.commit_prefix | default('Fix bug') }}"
+      # 确实没改代码时（例如只是回归验证）不该报失败
+      allow_empty: true
 
   # 13. 生成报告
   report:

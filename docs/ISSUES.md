@@ -7363,6 +7363,64 @@ maxLength），`additionalProperties` 为真时 `bug_input` 可以带 schema 里
 而 `schemas/bug_fix_input.json` 是校验器与前端共用的原件，加私有键要先确认
 `validate_schema` 不会把它当非法字段——留待下一轮。
 
+## ISSUE-GIT-LOCAL-COMMIT-1：修复分支不从问题分支迁出，改完的东西也永远留在工作区
+
+| 项 | 内容 |
+| --- | --- |
+| 位置 | `bugfix/capabilities/git.py`（`GitPrepareWorkspaceCapability` 的 `branch_mode`、新增 `GitCommitCapability`、`_resolve_branch_base`）、`definitions/bug_fix.yaml`（`prepare_repo` 参数 + 新 `commit` 节点）、`schemas/bug_fix_input.json` |
+| 严重度 | 高（分支起点错了，整条修复无法 rebase 回问题分支；改动不落提交，换个 run 就找不回来） |
+| 发现者 | lead（用户 m11613 第 10 条、m11697） |
+| 状态 | **已实现**（`branch_mode=per_bug` 默认开、`commit` 节点接在 `regression` 之后、41 个单测 + e2e 覆盖） |
+
+**现象**：`prepare_repo` 原来直接在被指定的代码目录里干活，不看它停在哪个
+分支。用户原话（m11697）：「bug的分支必须是从问题分支迁出的。比如如果main
+有问题。那就是从main迁出。方便rebase」。两个后果：
+
+1. **分支起点不可控**。目录停在哪条分支上，修复就长在哪条分支上。想
+   `rebase` 回 `main` 时，基底可能是三个月前的另一个分支，等于把两个无关
+   变基混在一次操作里。
+2. **改动不落提交**。`apply_fix` 的任务书明令禁止 Agent `commit/push/merge`
+   （V1 §14），改动只留在工作区；`collect_diff` 算完 diff 就没人管了。
+   run 一结束，谁想接手都得先猜这堆未提交改动属于哪个 bug。
+
+顺带堵了一个隐患：`collect_diff` 的 `since` 是 `base_commit`，而目录实际
+停的分支不一定是它的后代，`git diff <since>` 会把无关改动算进补丁。
+
+**修法**：
+
+1. `branch_mode`（`per_bug` 默认 / `keep`）。`per_bug` 时检出或重置
+   `bugfix-<bug号>`，起点由 `_resolve_branch_base` 归一成**本地分支名**：
+   `main` → `main`、`origin/main` → 先 fetch 再落到本地 `main`、提交号 /
+   `HEAD` / detached 一律拒绝（`BASE_REF_NOT_BRANCH`）。切完重读 HEAD 与
+   `base_commit` 对账，不一致报 `BRANCH_BASE_MISMATCH`——「以为从 main 迁出，
+   实际不是」必须当场炸，不能留给 rebase 时才发现。
+2. 分支名不带 `/`：`build.sh:129` 用分支名拼镜像名，带 `/` 会让打包的 `cp`
+   写到不存在的父目录（编 3~4 小时后才失败，见 `ISSUE-GIT-BRANCH-1`）。
+3. 只有 `mode=inplace` 切分支。`worktree` 本来就是每次新开一棵树，分支自成一体。
+4. 切分支前挡业务脏文件（`INPLACE_BUSINESS_DIRTY`）；编译副作用
+   （`.container.run` / `linux` / `build/`）先 `stash push` 再切，切完 `stash pop`。
+5. 新增 `git.commit` 能力 + `commit` 节点，接在 `regression` 之后、`report`
+   之前。为什么在验证之后：没验过就留提交记录，同一个 bug 上会堆一串
+   「看起来修好了」的中间提交。为什么由平台提交而不是 Agent：V1 §14 的禁令
+   继续有效，平台只负责把 Agent 已写进工作区的改动收干净——`_COMMIT_EXCLUDE`
+   排除 `.container.run`、`linux` 子模块指针、`build/` 与编译产物。
+6. 提交信息按团队格式 `Fix bug#<id>,<一句话>`（前缀只认 `Fix bug`/`Add feat`/`Ref`）；
+   一句话说明优先取 `plan_fix.rationale`，退 `apply_fix.diff_summary`，再退
+   bug 标题。`allow_empty: true`：确实没改代码（纯回归验证）不算失败。
+7. `commit` 节点 `on_exhausted: continue`：提交失败（冲突标记 / detached HEAD）
+   要人看一眼，但报告与总结仍该出。
+
+**验证**：`tests/unit/test_git_commit.py`（41 例：排除规则、`.container.run`
+不被 `lstrip` 削成 `container.run`、模板生成物识别、提交信息格式与非法前缀、
+`_resolve_branch_base` 六种起点、冲突标记拒绝、detached 拒绝、空改动、
+`allow_empty`、以及「写动词白名单里没有 push」）；`tests/integration/test_e2e.py`
+把节点顺序更新到 18 个并给 FakeShell 补上 `git.commit` 的路由。全量 1269 passed。
+
+**仍未解决**：`worktree` 模式不切分支（`branch_mode` 只对 `inplace` 生效）。
+worktree 的 `git worktree add -b` 已经自带独立分支，但它现在仍然从
+`base_ref` 的默认分支起，没有按 bug 名命名——要统一需要在 worktree 里也
+走一遍 `_resolve_branch_base`，等确认 pica8 侧不再强制 `inplace` 之后再改。
+
 ## 仍未处理（记录在案，未纳入本轮）
 
 以下是本轮**确认未动**的项，原因写在各条正文里，不在这里重复：

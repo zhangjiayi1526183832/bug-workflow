@@ -35,7 +35,7 @@
     "committed": {
       "type": "boolean",
       "const": false,
-      "description": "恒为 false。V1 §14 禁止 commit/push/merge，这个字段是用来在协议层留痕的。"
+      "description": "恒为 false。V1 §14 禁止 commit/push/merge，这个字段是用来在协议层留痕的。真正的本地提交由平台在 regression 通过后的「本地提交」节点统一完成，不需要 Agent 参与。"
     },
     "notes": {
       "type": "string",

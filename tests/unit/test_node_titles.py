@@ -29,7 +29,7 @@ from bugfix.runtime import Runtime
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PRODUCTION_YAML = REPO_ROOT / "definitions" / "bug_fix.yaml"
 
-#: 生产定义里 17 个节点的中文名。写死是故意的：这是给用户看的文案，
+#: 生产定义里 18 个节点的中文名。写死是故意的：这是给用户看的文案，
 #: 改动应该是显式决定，不该被「跟着实现一起改」的断言放过。
 EXPECTED_TITLES = {
     "intake": "接收 Bug 信息",
@@ -46,6 +46,7 @@ EXPECTED_TITLES = {
     "capture_initial_config": "抓初始配置",
     "verify_fix": "验证修复",
     "regression": "回归测试",
+    "commit": "本地提交",
     "report": "生成过程报告",
     "summary": "生成修复总结",
     "handoff": "交付与收尾",
