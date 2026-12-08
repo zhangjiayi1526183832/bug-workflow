@@ -206,6 +206,36 @@
       ],
       "description": "编译缓存策略，控制 build/ 里跨平台共用的子目录（sdk/arm/linux/…）何时清理。auto（默认）= 构建命令或产物 glob 变化时清理——同一个 worktree 换平台编译会踩到上一个平台留下的 .d 依赖（里面写着 sysroot 绝对路径），不清就会在编了几十分钟后报找不到头文件；always = 无条件清理，人确认缓存脏了时用；never = 从不清，共享缓存且确认同平台复用时用。不填等同 auto。"
     },
+    "build_jobs": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 1,
+      "description": "编译并行度，写成顶层 make 的 -jN（默认 1，即不并行）。注意 os-dev/Makefile 的 kernel/SDK/EPDM 三处子 make 硬编码了 -j8，顶层给了 -j40 反而会被子 make 压回 8 并告警 `-j8 forced in submake`；本字段只保证顶层生效。"
+    },
+    "build_env": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "编译时要带进目标机的额外环境变量（键值对），例如 {\"CCACHE_DIR\": \"<共享缓存目录>\"}。与 build_jobs 同时给时，这里的 MAKEFLAGS 优先。",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "docker_env": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        "auto",
+        "off",
+        null
+      ],
+      "description": "build_env/build_jobs 怎么送进容器。auto（默认）= 平台自动给命令里的 `docker exec`/`docker run` 补不带值的 `-e KEY`（从当前环境继承）；off = 不改命令，只在明显送不进去时告警。export 只影响宿主机这一层，docker exec 不继承，不补 -e 的话容器里读不到（实测容器内 $MAKEFLAGS 为空）。"
+    },
     "preflight_busy": {
       "type": [
         "string",

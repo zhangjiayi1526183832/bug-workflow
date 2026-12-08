@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import posixpath
+import re
 import shlex
 from datetime import datetime, timezone
 from typing import Any
@@ -609,6 +610,94 @@ def _elapsed_sec(started_at: Any) -> float:
     return round((datetime.now(timezone.utc) - begin).total_seconds(), 3)
 
 
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_DOCKER_LAUNCH_RE = re.compile(r"\bdocker\s+(?:exec|run)\b")
+
+
+def _docker_has_env(command: str, name: str) -> bool:
+    """命令里是否已把 ``name`` 交给 docker（``-e``/``--env`` 的三种写法）。"""
+    return any(
+        token in command
+        for token in (f"-e {name}", f"--env {name}", f"--env={name}", f"-e{name}=")
+    )
+
+
+def _inject_docker_env(command: str, names: list[str]) -> str:
+    """补不带值的 ``-e KEY``：表示从当前环境继承，正好接住 ``_bgjob._script`` 的 export。"""
+    if not _DOCKER_LAUNCH_RE.search(command):
+        return command
+    missing = [name for name in names if not _docker_has_env(command, name)]
+    if not missing:
+        return command
+    flags = "".join(f" -e {name}" for name in missing)
+    return _DOCKER_LAUNCH_RE.sub(lambda m: m.group(0) + flags, command)
+
+
+def _apply_docker_env(
+    ctx: Any, commands: list[str], env: dict[str, str], mode: Any
+) -> list[str]:
+    """把 ``env`` 送进容器；``mode="off"`` 不改命令，只在缺 ``-e`` 时告警。
+
+    export 只作用于宿主机那层 shell，docker exec 不继承（ISSUE-BUILD-PARALLEL-1）。
+    """
+    if not env:
+        return commands
+    names = [name for name in env if _ENV_NAME_RE.match(name)]
+    if not names:
+        return commands
+    if str(mode or "auto").strip().lower() == "off":
+        warn = _docker_env_gap(commands, names)
+        if warn:
+            ctx.log_warn(f"[build] {warn}")
+        return commands
+    fixed = [_inject_docker_env(command, names) for command in commands]
+    if fixed != commands:
+        ctx.log_info(
+            f"[build] 已把 {', '.join(names)} 注入 docker exec/run（不带值的 -e，从当前环境继承）"
+        )
+    return fixed
+
+
+def _as_jobs(raw: Any) -> int | None:
+    """正整数才算数；``-jabc``/``-j0`` 当作没给，别把非法值塞给 make。"""
+    if raw in (None, "", 0):
+        return None
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def _resolve_env(params: dict[str, Any]) -> dict[str, str]:
+    """``env`` + ``jobs``（合成 ``MAKEFLAGS=-jN``）；显式 MAKEFLAGS 优先。"""
+    env_raw = params.get("env") or {}
+    env: dict[str, str] = {}
+    if isinstance(env_raw, dict):
+        env = {str(k): str(v) for k, v in env_raw.items() if v is not None}
+    jobs = _as_jobs(params.get("jobs"))
+    if jobs and "MAKEFLAGS" not in env:
+        env["MAKEFLAGS"] = f"-j{jobs}"
+    return env
+
+
+def _docker_env_gap(commands: list[str], names: list[str]) -> str:
+    """``docker_env=off`` 时检查 env 是否真的能进容器，穿不过去返回一句告警。"""
+    launches = [c for c in commands if _DOCKER_LAUNCH_RE.search(c)]
+    if not launches:
+        return ""
+    for name in names:
+        if all(_docker_has_env(command, name) for command in launches):
+            continue
+        return (
+            f"构建命令走 docker exec，但没带 `-e {name}`："
+            "容器里拿不到平台导出的这份环境（实测容器内 `$MAKEFLAGS` 为空），"
+            f"并行度不会生效。在命令的 `docker exec` 后加不带值的 `-e {name}` 即可继承，"
+            "或把 docker_env 改回 auto 让平台自动补"
+        )
+    return ""
+
+
 def _summarise_run(results: list[ExecResult]) -> str:
     """把多步执行的尾部日志拼起来，用于失败时给人看。"""
     chunks: list[str] = []
@@ -675,10 +764,10 @@ class BuildRunCapability(BaseCapability):
 
         workdir = params.get("workdir") or ctx.workdir
         timeout = _resolve_timeout(params)
-        env_raw = params.get("env") or {}
-        env: dict[str, str] = {}
-        if isinstance(env_raw, dict):
-            env = {str(k): str(v) for k, v in env_raw.items() if v is not None}
+        env = _resolve_env(params)
+        # 注入过 -e 的命令只用于执行：平台戳按原始命令算，否则改一次并行度
+        # 就会被判成「换了平台」，白白清掉几十分钟的 build/ 缓存。
+        exec_commands = _apply_docker_env(ctx, commands, env, params.get("docker_env"))
 
         try:
             runner = _resolve_runner(ctx, params, timeout)
@@ -710,7 +799,7 @@ class BuildRunCapability(BaseCapability):
         job_name = f"build-{ctx.run_id}-{ctx.node_run_id}"
         handle, err = _bgjob.start_job(
             runner,
-            commands=commands,
+            commands=exec_commands,
             workdir=str(workdir) if workdir else None,
             base_dir=base_dir,
             job_name=job_name,
@@ -959,10 +1048,9 @@ class BuildRunCapability(BaseCapability):
 
         workdir = params.get("workdir") or ctx.workdir
         timeout = _resolve_timeout(params)
-        env_raw = params.get("env") or {}
-        env: dict[str, str] = {}
-        if isinstance(env_raw, dict):
-            env = {str(k): str(v) for k, v in env_raw.items() if v is not None}
+        env = _resolve_env(params)
+        # 同 _submit：平台戳按原始命令算，注入的 -e 只影响执行。
+        exec_commands = _apply_docker_env(ctx, commands, env, params.get("docker_env"))
 
         try:
             runner = _resolve_runner(ctx, params, timeout)
@@ -1002,7 +1090,7 @@ class BuildRunCapability(BaseCapability):
         # （原实现叫 failed_exit，只在失败分支赋值，成功时输出 None —— 真实缺陷。）
         build_exit: int | None = 0
 
-        for command in commands:
+        for command in exec_commands:
             ctx.log_info(f"[build] $ {command}  (cwd={workdir or '<default>'}, timeout={timeout}s)")
             try:
                 r = runner.run(

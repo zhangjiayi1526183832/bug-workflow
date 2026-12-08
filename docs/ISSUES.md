@@ -7265,6 +7265,53 @@ FAILED、事件留痕、`when` 为假仍然跳过、后台节点不重复提交�
 `_poll_external` 的分流改写成 `if False and ...` 后该例立刻失败，证明断言有效）；
 `tests/integration/test_e2e.py` 端到端断言初始配置进了两份报告且排在自测过程前。
 
+## ISSUE-BUILD-PARALLEL-1：并行度配了不生效——`-j8` 被子 make 压回，且 export 进不了容器
+
+| 项 | 内容 |
+| --- | --- |
+| 位置 | `bugfix/capabilities/build.py`（`_resolve_env` / `_apply_docker_env`）、`definitions/bug_fix.yaml` 的 `build` 节点、`schemas/bug_fix_input.json` |
+| 严重度 | 中（不报错；40 核机器按 8 核跑，一次全量编译多花几小时） |
+| 发现者 | lead（用户 m01529 第 5 条） |
+| 状态 | **已实现**（`build_jobs` / `build_env` / `docker_env` 三个输入 + 容器 `-e` 自动注入） |
+
+**现象**：编译机容器 `nproc` 是 40，实际编译长时间只有一个子任务在跑。
+
+**两个独立成因**（实测，均在编译机上）：
+
+1. `os-dev/Makefile` 在 kernel、SDK、EPDM 三处子树里**硬编码 `-j8`**。顶层
+   `make -j40` 时子 make 会把 jobserver 压回 8，日志里是
+   `make[1]: warning: -j8 forced in submake: resetting jobserver mode.`——
+   这条 warning 混在几万行日志中间，很容易漏掉。
+2. 平台这边即使 `export MAKEFLAGS=-j40`，也只改了**宿主机**那一层 shell。
+   构建命令是 `docker exec … bash -lc './build.sh s5860'`，`docker exec` 不继承
+   宿主环境，容器里 `$MAKEFLAGS` 是空的（`docker exec c1 bash -c 'echo
+   "$MAKEFLAGS"'` 输出空行）。
+
+**修法的分工**：成因 1 属于 pica8 仓库，本地改 `Makefile` 不提交，平台管不了；
+成因 2 平台能兜住。
+
+- `_resolve_env(params)`：`jobs>0` 时合成 `MAKEFLAGS=-jN`；显式 `env` 里已给
+  `MAKEFLAGS` 时以它为准（人要写 `--output-sync=target` 这类组合不能被覆盖）。
+- `_apply_docker_env(ctx, commands, env, mode)`：给命令里的 `docker exec` /
+  `docker run` 补**不带值**的 `-e KEY`（不带值 = 从当前环境继承，正好接住
+  `_bgjob._script` 里的 `export`）。已有 `-e KEY` / `--env KEY` / `--env=KEY` /
+  `-eKEY=` 任一形态就跳过，不重复插。`docker_env: off` 时不改命令，但缺 `-e`
+  时告警——「配了不生效」必须有人说一句。
+- 不改用户命令的其余部分：命令形态任意（`-u`/`-w`/`--env-file` 都可能出现），
+  往里塞参数迟早塞坏，只在 `docker exec|run` 之后插。
+
+**为什么探不到就得告警而不是静默**：这个缺陷的形态是「什么都不报，只是慢」。
+如果平台只是把 `env` 塞给 `runner.run`，人得到的反馈是「配了、跑了、还是慢」，
+无从判断是没生效还是真的只快了 10%。
+
+**验证**：`tests/unit/test_build_parallel_env.py`（19 例：jobs→MAKEFLAGS、
+显式 MAKEFLAGS 优先、非法 `jobs` 当没给、`docker exec`/`docker run` 注入、
+四种已有 `-e` 形态不重复插、`off` 模式告警、空 env 不动命令、非法变量名不注入、
+`_bgjob._script` 真的 `export`、定义与 schema 三处接线齐全）。全量 1222 passed。
+
+**仍未解决**：`Makefile` 的三处 `-j8`。要改 pica8 仓库，且改了会影响所有用它
+的构建（含 CI），不在平台侧能动的范围内。
+
 ## 仍未处理（记录在案，未纳入本轮）
 
 以下是本轮**确认未动**的项，原因写在各条正文里，不在这里重复：
@@ -7273,6 +7320,14 @@ FAILED、事件留痕、`when` 为假仍然跳过、后台节点不重复提交�
   需要产品定构建体系，且方向 2 要改 pica8 侧 `Makefile` 的绝对路径。
   方向 1（异步 build）两段都已落地——后台执行为第一段，提交/回探让任务
   跨进程活着为第二段，见该条正文的「lead 的修法」。
+  **ccache 只做了一半**：`build_env` 现在能把 `CCACHE_DIR` 显式送进容器
+  （见 `ISSUE-BUILD-PARALLEL-1`），但要让编译真的用上 ccache 还差三步，都没做：
+  (a) `build.sh` 调的是 `gcc` 而不是 `ccache gcc`，靠 PATH 前缀挂 `/usr/lib/ccache`
+  在 `bash -lc` 下会被 `/etc/profile` 重置掉（实测 `-e PATH=… bash -lc 'echo $PATH'`
+  打出来是 `/usr/local/bin:/usr/bin:/bin`），`CC=gcc-ccache` 之类的变量也没在
+  Makefile 里接；(b) 以 `-u 1064:1067` 跑时 `/usr/local/bin` 属 root 不可写，
+  挂软链要 root；(c) 编译机数据盘已用 6.8T/7.3T（剩 141G），缓存上限必须
+  显式限制，不能吃默认值。
 - `ISSUE-ORPHAN-EXEC-1` 的推荐项（`recover_interrupted` 记 pid/pgid 后 killpg）：
   要动 `node_run` 表结构（无 pid 列、无迁移框架）与 `_exec.py` 的进程创建方式，
   且「谁有资格杀谁」未定。已用前置占用检查（`WORKSPACE_BUSY`，见 `ISSUE-BUILD-WORKSPACE-BUSY-1`）堵住事故路径。

@@ -317,6 +317,13 @@ nodes:
       # 别的 worktree 的编译也会命中（ISSUE-BUILD-WORKSPACE-BUSY-1）。auto =
       # 照常探测并在命中时拒绝；off = 只告警放行，由人确认那是别人的编译。
       preflight_busy: "{{ inputs.preflight_busy | default('auto') }}"
+      # 并行度与额外环境。顶层 -jN 由平台拼成 MAKEFLAGS 导出；命令里的
+      # docker exec 会被平台补上不带值的 `-e MAKEFLAGS`——export 只作用于宿主机
+      # 那层 shell，docker exec 不继承，不补 -e 则容器里读不到
+      # （ISSUE-BUILD-PARALLEL-1）。
+      jobs: "{{ inputs.build_jobs }}"
+      env: "{{ inputs.build_env }}"
+      docker_env: "{{ inputs.docker_env | default('auto') }}"
 
   # 9. 部署。失败不自动重试（设计 §1.10：部署 0 次重试）
   deploy:
