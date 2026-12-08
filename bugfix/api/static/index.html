@@ -506,13 +506,13 @@
   .human-banner .msg { flex: 1 1 250px; min-width: 0; color: var(--text); }
   .human-banner .msg b { color: var(--warn); }
 
-  input[type="text"], textarea, select {
+  input[type="text"], input[type="number"], textarea, select {
     font: inherit; font-size: 12.5px; padding: 5px 8px;
     border: 1px solid var(--border); border-radius: var(--r-sm);
     background: var(--panel); color: var(--text);
     transition: border-color .12s, box-shadow .12s;
   }
-  input[type="text"]:focus, textarea:focus, select:focus {
+  input[type="text"]:focus, input[type="number"]:focus, textarea:focus, select:focus {
     outline: none; border-color: var(--accent);
     box-shadow: 0 0 0 3px var(--accent-soft);
   }
@@ -546,6 +546,34 @@
   }
   dialog select { width: 100%; }
   dialog .foot { display: flex; gap: 8px; justify-content: flex-end; margin-top: 4px; }
+
+  /* 新建运行：表单 / JSON 双模式（ISSUE-API-SCHEMA-1） */
+  dialog .modes { display: flex; align-items: center; gap: 6px; }
+  dialog .modes .tab { padding: 3px 10px; font-size: 12px; opacity: .7; }
+  dialog .modes .tab.on { opacity: 1; border-color: var(--accent); color: var(--accent); }
+  dialog .modes .hint { margin-left: auto; font-size: 11.5px; color: var(--text-mute); }
+  #pane-form {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px;
+    max-height: min(58vh, 520px); overflow-y: auto; padding-right: 4px;
+  }
+  #pane-form .grp {
+    grid-column: 1 / -1; font-size: 11px; font-weight: 650; letter-spacing: .06em;
+    color: var(--text-mute); text-transform: uppercase; margin-top: 6px;
+    border-bottom: 1px solid var(--border); padding-bottom: 3px;
+  }
+  #pane-form .fld { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+  #pane-form .fld.wide { grid-column: 1 / -1; }
+  #pane-form .fld label { font-size: 11.5px; color: var(--text-mute); }
+  #pane-form .fld label .req { color: var(--err); margin-left: 3px; }
+  #pane-form .fld input, #pane-form .fld select, #pane-form .fld textarea { width: 100%; }
+  #pane-form .fld textarea { min-height: 56px; font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px; }
+  #pane-form .fld .desc {
+    font-size: 11px; color: var(--text-mute); opacity: .85;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  #pane-form .fld .bad { color: var(--err); font-size: 11px; }
+  #pane-json[hidden], #pane-form[hidden] { display: none; }
 
   /* 详情区变窄时改成上下堆叠：否则日志列会被产物列挤成一条缝 */
   .detail.compact .run-head { padding: 11px 14px 10px; }
@@ -603,8 +631,16 @@
     <h3>新建运行</h3>
     <label for="in-def">工作流定义</label>
     <select id="in-def" class="btn"></select>
-    <label for="in-bug">Bug 输入（JSON 对象）</label>
-    <textarea id="in-bug" class="mono" spellcheck="false">{"bug_id": "22012", "title": "", "description": ""}</textarea>
+    <div class="modes" role="group" aria-label="输入方式">
+      <button type="button" class="btn tab on" id="tab-form">表单</button>
+      <button type="button" class="btn tab" id="tab-json">JSON</button>
+      <span class="hint" id="create-hint"></span>
+    </div>
+    <div id="pane-form" class="form-grid"></div>
+    <div id="pane-json">
+      <label for="in-bug">Bug 输入（JSON 对象）</label>
+      <textarea id="in-bug" class="mono" spellcheck="false">{"bug_id": "22012", "title": "", "description": ""}</textarea>
+    </div>
     <div class="foot">
       <button class="btn" value="cancel" type="submit">取消</button>
       <button class="btn primary" value="ok" type="submit">创建</button>
@@ -1283,6 +1319,207 @@ function selectRun(runId) {
 }
 
 /* ---------------------------------------------------------------- 新建运行 */
+/*
+ * 两种输入方式共用同一份 bug_input：表单是 schema 的投影，切到 JSON 时把表单值
+ * 序列化过去、切回表单时反序列化回来，所以「看着表单、改在 JSON」不会丢字段。
+ * schema 缺失或为空时退化成只有 JSON —— 旧定义不必为这个界面改。
+ */
+const createForm = {
+  schema: null,      // 当前定义的 inputs_schema 原件
+  mode: "form",      // form | json
+  fields: new Map(), // key -> { get, set, spec }
+};
+
+function createFields() {
+  return Array.from(createForm.fields.values());
+}
+
+function specTypes(spec) {
+  const t = spec && spec.type;
+  return Array.isArray(t) ? t : (t ? [t] : []);
+}
+
+// nullable 字段（type 里带 null）允许留空；非 nullable 的 string 空串仍算「没填」
+function isNullable(spec) {
+  return specTypes(spec).includes("null");
+}
+
+function primaryType(spec) {
+  const types = specTypes(spec).filter((x) => x !== "null");
+  if (spec && spec.enum) return "enum";
+  return types[0] || "string";
+}
+
+function coerceTyped(spec, raw) {
+  const t = primaryType(spec);
+  if (raw === "" || raw === null || raw === undefined) return undefined;
+  if (t === "integer" || t === "number") {
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : undefined;
+  }
+  if (t === "boolean") return raw === true || raw === "true";
+  if (t === "object") {
+    try { return JSON.parse(raw); } catch (e) { return undefined; }
+  }
+  if (t === "array") {
+    try { return JSON.parse(raw); } catch (e) { return undefined; }
+  }
+  return raw;
+}
+
+function buildField(key, spec, values) {
+  const t = primaryType(spec);
+  const col = el("div", "fld");
+  const lab = el("label", null, spec.title || key);
+  if ((createForm.schema.required || []).includes(key)) lab.appendChild(el("span", "req", "*"));
+  col.appendChild(lab);
+
+  let input;
+  const short = t === "enum" || t === "boolean" || t === "integer" || t === "number";
+  if (t === "enum") {
+    input = el("select");
+    const vals = spec.enum.filter((v) => v !== null);
+    if (isNullable(spec) || vals.length !== spec.enum.length) {
+      const o = el("option", null, "（不设）");
+      o.value = "";
+      input.appendChild(o);
+    }
+    for (const v of vals) {
+      const o = el("option", null, String(v));
+      o.value = String(v);
+      input.appendChild(o);
+    }
+  } else if (t === "boolean") {
+    input = el("select");
+    for (const v of ["false", "true"]) {
+      const o = el("option", null, v);
+      o.value = v;
+      input.appendChild(o);
+    }
+  } else if (t === "array" || t === "object") {
+    input = el("textarea", "mono");
+    input.spellcheck = false;
+    input.placeholder = t === "array" ? "[]" : "{}";
+    col.className = "fld wide";
+  } else if (t === "integer" || t === "number") {
+    input = el("input");
+    input.type = "number";
+    input.step = t === "integer" ? "1" : "any";
+  } else {
+    input = el("input");
+    input.type = "text";
+  }
+  input.id = "in-" + key;
+  col.appendChild(input);
+  // 只有短字段（枚举/布尔/数字）占半行；其余整行，路径和命令才有地方显示
+  if (!short) col.className = "fld wide";
+
+  if (spec.description) col.appendChild(el("div", "desc", spec.description));
+  const bad = el("div", "bad");
+  col.appendChild(bad);
+
+  const set = (v) => {
+    if (v === undefined) v = "";
+    if (t === "array" || t === "object") {
+      input.value = v === "" ? "" : JSON.stringify(v, null, 2);
+    } else if (t === "boolean") {
+      input.value = v === "" ? "false" : String(v);
+    } else {
+      input.value = v === null ? "" : String(v);
+    }
+  };
+  const get = () => {
+    if (t === "array" || t === "object") return coerceTyped(spec, input.value.trim());
+    return coerceTyped(spec, input.value);
+  };
+  if (values && Object.prototype.hasOwnProperty.call(values, key)) set(values[key]);
+  else if (spec.default !== undefined) set(spec.default);
+  else if (t === "boolean") set("false");
+  else set("");
+
+  return { key, spec, get, set, bad, input, col };
+}
+
+function renderCreateForm(values) {
+  const pane = $("pane-form");
+  pane.textContent = "";
+  createForm.fields.clear();
+  const schema = createForm.schema;
+  if (!schema || !schema.properties) return;
+  for (const [key, spec] of Object.entries(schema.properties)) {
+    if (!spec || typeof spec !== "object") continue;
+    const f = buildField(key, spec, values);
+    createForm.fields.set(key, f);
+    pane.appendChild(f.col);
+  }
+}
+
+function collectFormValues() {
+  const out = {};
+  const errs = [];
+  for (const f of createFields()) {
+    const v = f.get();
+    f.bad.textContent = "";
+    if (v === undefined) {
+      if ((createForm.schema.required || []).includes(f.key)) {
+        f.bad.textContent = "必填";
+        errs.push(f.key);
+      }
+      continue;
+    }
+    out[f.key] = v;
+  }
+  return { values: out, errs };
+}
+
+function setCreateMode(mode) {
+  if (mode === "form" && !(createForm.schema && createForm.schema.properties)) mode = "json";
+  if (createForm.mode === mode) return;
+  if (mode === "json") {
+    // 表单 → JSON：把当前值摊进文本框，用户可继续手改
+    const { values } = collectFormValues();
+    $("in-bug").value = JSON.stringify(values, null, 2);
+  } else {
+    // JSON → 表单：解析失败就留在 JSON 模式并提示
+    let parsed = {};
+    try {
+      parsed = JSON.parse($("in-bug").value || "{}");
+    } catch (e) {
+      toast("JSON 还不能解析，先改完再切表单: " + e.message, true);
+      return;
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      toast("Bug 输入必须是 JSON 对象", true);
+      return;
+    }
+    renderCreateForm(parsed);
+  }
+  createForm.mode = mode;
+  $("tab-form").classList.toggle("on", mode === "form");
+  $("tab-json").classList.toggle("on", mode === "json");
+  $("pane-form").hidden = mode !== "form";
+  $("pane-json").hidden = mode !== "json";
+}
+
+async function loadCreateSchema(defId) {
+  const hint = $("create-hint");
+  try {
+    const data = await api("/api/input-schema" + (defId ? "?def_id=" + encodeURIComponent(defId) : ""));
+    createForm.schema = data.schema && data.schema.properties ? data.schema : null;
+    hint.textContent = createForm.schema
+      ? (Object.keys(createForm.schema.properties).length + " 个字段")
+      : "该定义没有 inputs_schema，请用 JSON";
+  } catch (e) {
+    createForm.schema = null;
+    hint.textContent = "读取字段失败，用 JSON";
+  }
+  renderCreateForm(null);
+  createForm.mode = "";                       // 清掉旧模式，强制重切一次
+  setCreateMode(createForm.schema ? "form" : "json");
+}
+
+$("tab-form").addEventListener("click", () => setCreateMode("form"));
+$("tab-json").addEventListener("click", () => setCreateMode("json"));
 
 $("btn-create").addEventListener("click", async () => {
   try {
@@ -1302,25 +1539,43 @@ $("btn-create").addEventListener("click", async () => {
       o.textContent = d.id + " v" + d.version + "（" + (d.nodes || []).length + " 节点）";
       sel.appendChild(o);
     }
+    createForm.mode = "json";     // 让 loadCreateSchema 必然重新切一次
+    createForm.schema = null;
+    await loadCreateSchema(sel.value || null);
   } catch (e) {
     toast("读取定义失败: " + e.message, true);
   }
   $("dlg-create").showModal();
 });
 
+$("in-def").addEventListener("change", async () => {
+  createForm.mode = "json";
+  createForm.schema = null;
+  await loadCreateSchema($("in-def").value || null);
+});
+
 $("form-create").addEventListener("submit", async (ev) => {
   if (ev.submitter && ev.submitter.value === "cancel") return;
   ev.preventDefault();
   let bug;
-  try {
-    bug = JSON.parse($("in-bug").value || "{}");
-  } catch (e) {
-    toast("Bug 输入不是合法 JSON: " + e.message, true);
-    return;
-  }
-  if (typeof bug !== "object" || bug === null || Array.isArray(bug)) {
-    toast("Bug 输入必须是 JSON 对象", true);
-    return;
+  if (createForm.mode === "form") {
+    const { values, errs } = collectFormValues();
+    if (errs.length) {
+      toast("还有必填字段没填: " + errs.join(", "), true);
+      return;
+    }
+    bug = values;
+  } else {
+    try {
+      bug = JSON.parse($("in-bug").value || "{}");
+    } catch (e) {
+      toast("Bug 输入不是合法 JSON: " + e.message, true);
+      return;
+    }
+    if (typeof bug !== "object" || bug === null || Array.isArray(bug)) {
+      toast("Bug 输入必须是 JSON 对象", true);
+      return;
+    }
   }
   const defId = $("in-def").value || null;
   try {

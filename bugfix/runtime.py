@@ -343,6 +343,13 @@ class Runtime:
             raise RuntimeError_(f"未找到定义 {key!r}，已加载: {sorted(self._defs)}")
         return self._defs[key][0]
 
+    def input_schema(self, def_id: str | None = None) -> dict[str, Any]:
+        """定义声明的 ``inputs_schema`` 原件，给 Web 新建表单渲染用。
+
+        只读：不校验、不补 ``default``、不改任何状态。
+        """
+        return self._schema_of(self.get_definition(def_id))
+
     def list_definitions(self) -> list[dict[str, Any]]:
         return [
             {

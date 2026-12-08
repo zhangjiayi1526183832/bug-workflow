@@ -7312,6 +7312,57 @@ FAILED、事件留痕、`when` 为假仍然跳过、后台节点不重复提交�
 **仍未解决**：`Makefile` 的三处 `-j8`。要改 pica8 仓库，且改了会影响所有用它
 的构建（含 CI），不在平台侧能动的范围内。
 
+## ISSUE-API-SCHEMA-1：新建运行只能手写 JSON，41 个字段靠记忆
+
+| 项 | 内容 |
+| --- | --- |
+| 位置 | `bugfix/runtime.py`（`input_schema`）、`bugfix/api/app.py`（`/api/input-schema`）、`bugfix/api/static/index.html`（表单/JSON 双模式） |
+| 严重度 | 中（不报错，但建一个 run 要把字段名和类型手抄一遍；抄错要到 `create_run` 才被拒） |
+| 发现者 | lead（用户 m01529 第 4 条） |
+| 状态 | **已实现**（schema 端点 + schema 驱动的表单，JSON 模式保留） |
+
+**现象**：新建运行是一个 `textarea`，默认值就一行
+`{"bug_id": "22012", "title": "", "description": ""}`。而 `bug_fix` 定义的
+`inputs_schema` 有 **41 个字段**，其中 `arch`（`enum` + nullable）、
+`build_jobs`（带 `minimum` 的 integer）、`build_env`（object）、
+`docker_env`（enum）、`preflight_busy`（enum）这些光看字段名猜不出合法值。
+平台**一直在校验**这份 schema（`Runtime._validate_input`），但校验结果只在
+创建失败时以一句 `bug_input 不符合 … 的 inputs_schema` 出现。
+
+**修法**：
+
+1. `Runtime.input_schema(def_id)`——只读访问器，走既有的 `_schema_of`
+   （同一套文件定位规则：cwd / 定义目录父级 / 定义目录）。不校验、不补
+   `default`、不碰任何状态。
+2. `GET /api/input-schema?def_id=`：返回
+   `{def_id, schema, has_schema}`。定义不存在 → 404 并带上定义 id（静默返回
+   空 schema 会让前端显示「0 个字段」，看起来像定义写坏了）。
+3. 页面：`表单 / JSON` 两个标签页共用同一份 `bug_input`。表单按
+   `properties` 生成控件（`enum`→select、`boolean`→select、`integer`/`number`
+   →number、`array`/`object`→JSON textarea、其余→text），`required` 标 `*`，
+   `description` 做提示。切 JSON 时 `JSON.stringify(values)` 搬过去，切回表单时
+   解析回来重绘——「看着表单、改在 JSON」不丢字段。JSON 解析不过就不切，留在
+   JSON 模式报错。
+4. 定义没有 `inputs_schema`（如测试里的 `noop` 定义）时，表单页禁用、只剩
+   JSON——旧定义不必为了这个界面改。
+
+**为什么保留 JSON 模式**：schema 是子集校验器（`validate_schema` 只认
+type/properties/required/items/enum/const/oneOf/minimum/maximum/minLength/
+maxLength），`additionalProperties` 为真时 `bug_input` 可以带 schema 里没有的
+字段——`extra` 这类「平台原样转交」的用法正是靠它。只给表单就把它关死了。
+
+**验证**：`tests/unit/test_api_input_schema.py`（5 例：端点交出原件、无 schema
+返回空、未知定义 404、缺省用默认定义、页面结构与两种模式的搬运逻辑都在）；
+另用 `node --check` 过了页面脚本语法，并把表单生成器接真实
+`schemas/bug_fix_input.json` 跑了一遍无 DOM 校验（41 个字段全部生成：
+27 text / 5 textarea / 6 select / 3 number；必填缺失能报出来；integer 与 array
+的取值回环正确）。全量 1228 passed。
+
+**仍未解决**：字段没有分组（41 个字段平铺，靠 `description` 区分用途）。
+按 `bug_id`/`repo`/`device`/`build`/`deploy` 分组需要在 schema 里加自定义标注，
+而 `schemas/bug_fix_input.json` 是校验器与前端共用的原件，加私有键要先确认
+`validate_schema` 不会把它当非法字段——留待下一轮。
+
 ## 仍未处理（记录在案，未纳入本轮）
 
 以下是本轮**确认未动**的项，原因写在各条正文里，不在这里重复：

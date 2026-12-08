@@ -721,6 +721,18 @@ def create_app(
         defs = runtime.list_definitions()
         return {"definitions": defs, "count": len(defs)}
 
+    @app.get("/api/input-schema")
+    def input_schema(def_id: str | None = Query(default=None)) -> dict[str, Any]:
+        """工作流定义的 ``inputs_schema`` 原件，供新建运行表单渲染（ISSUE-API-SCHEMA-1）。
+
+        没有定义 ``inputs_schema`` 时返回空对象，前端回落到 JSON 文本框。
+        """
+        try:
+            schema = runtime.input_schema(def_id)
+        except RuntimeError_ as e:
+            raise HTTPException(status_code=404, detail=str(e)) from e
+        return {"def_id": def_id or "", "schema": schema, "has_schema": bool(schema)}
+
     @app.post("/api/definitions/reload")
     def reload_definitions() -> dict[str, Any]:
         """改了 YAML 不想重启进程时用（ISSUE-DEF-RELOAD-1）。
