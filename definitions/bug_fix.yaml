@@ -141,7 +141,19 @@ nodes:
     capability: git.prepare_workspace
     params:
       target: code_linux
-      repo: "{{ inputs.repo }}"
+      # 代码目录怎么选：显式 repo 优先；没给就用 arch 去
+      # code_linux.extra.repo_by_arch 里查该架构专属目录（一架构一份代码，
+      # 见 docs/V2_ARCH_ISOLATION_PLAN.md §4.1）。arch 可由 resolve_device
+      # 从拓扑库里读出来——设备是什么架构，就编什么架构，不靠人手填。
+      # 注意这里传的是空串而不是省略：YAML 插值里 `{{ x | default('') }}`
+      # 在 x 为 None 时会得到 ''，而 params 里存在空串会让能力层当作"没给"。
+      repo: "{{ inputs.repo | default('') }}"
+      arch: "{{ inputs.arch | default(nodes.resolve_device.output.device.arch) | default('') }}"
+      # worktree 还是直接在代码目录里改。auto（默认）= 走了 arch 映射就用
+      # inplace，显式 repo 就开 worktree。pica8 不能开 worktree：build/ 被
+      # .gitignore 排除，新建的树里没有 7.6G 缓存，每次从零编 3~4 小时
+      # （docs/V2_ARCH_ISOLATION_PLAN.md §5.1）。
+      mode: "{{ inputs.workspace_mode | default('auto') }}"
       base_ref: "{{ inputs.base_ref }}"
       run_id: "{{ run.id }}"
       # 同一个 bug 反复跑（分析↔复现循环、人工 retry、重开一次 run）时应复用
@@ -295,6 +307,11 @@ nodes:
       # sysroot（ISSUE-BUILD-STALE-CACHE-1）。auto = 命令变了才清；
       # always = 无条件清（人确认缓存脏了）；never = 共用缓存复用。
       platform_cache: "{{ inputs.platform_cache | default('auto') }}"
+      # 编译目录是一份独占资源：两个 run 同时往 <arch>/pica8/build 里写 .o
+      # 会互相踩，build.sh 还会先 rm -rf artifacts，后起的把先起的产物删掉
+      # （docs/V2_ARCH_ISOLATION_PLAN.md §4.4）。锁 id 由引擎按
+      # build-dir:{arch}:{workdir} 生成，不同架构天然并行。
+      resource_lock: build-dir
       # 编译前探测「本工作区是否已有编译在跑」用的是宿主机全局 ps，同机他人
       # 别的 worktree 的编译也会命中（ISSUE-BUILD-WORKSPACE-BUSY-1）。auto =
       # 照常探测并在命中时拒绝；off = 只告警放行，由人确认那是别人的编译。

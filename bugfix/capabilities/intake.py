@@ -21,6 +21,7 @@ import json
 from typing import Any
 
 from ..contracts import CapabilityResult, CapabilityContext, EvidenceType
+from .git import ARCHITECTURES as _ARCHES
 from .registry import BaseCapability, register
 
 __all__ = ["IntakeNormalizeCapability"]
@@ -41,10 +42,16 @@ _OPTIONAL_STRINGS = (
     "reporter",
     "assignee",
     "repo",
+    # 目标架构：决定去哪个代码目录编（一架构一份代码，见 git.py 的
+    # _resolve_repo / docs/V2_ARCH_ISOLATION_PLAN.md §4.1）。
+    "arch",
     "base_ref",
     # 同一 bug 反复跑时复用的 worktree 名（如 "21422-v1"）；不传则按 run_id
     # 每次新建一棵树，等于丢掉 pica8 那 7.6G 的 build/ 缓存。
     "workspace_key",
+    # 工作区形态（auto/worktree/inplace）。pica8 必须 inplace，见
+    # docs/V2_ARCH_ISOLATION_PLAN.md §5.1。
+    "workspace_mode",
     "device",
     "build_command",
     "verify_suite",
@@ -271,11 +278,23 @@ class IntakeNormalizeCapability(BaseCapability):
         if unknown:
             normalized["_unrecognized"] = unknown
 
-        # ---- 关键前置检查：没有 repo 时 git.prepare_workspace 一定失败，
-        #      提前警告比等到 prepare_repo 节点失败更好定位。
-        if not normalized.get("repo"):
+        # ---- 关键前置检查：没有 repo 也没有 arch 时 git.prepare_workspace 一定
+        #      失败，提前警告比等到 prepare_repo 节点失败更好定位。
+        arch = _as_text(normalized.get("arch"))
+        if arch is not None:
+            arch = arch.strip().lower()
+            normalized["arch"] = arch
+            if arch not in _ARCHES:
+                # 不判失败：target.extra.repo_by_arch 由本地配置决定，平台不知道
+                # 那边配了哪些键；但拼错的枚举值一定查不到目录，得先说一声。
+                warnings.append(
+                    f"arch={arch!r} 不在已知架构 {list(_ARCHES)} 里；"
+                    "prepare_repo 会在 repo_by_arch 里查不到而失败"
+                )
+        if not normalized.get("repo") and not arch:
             warnings.append(
-                "repo 缺失；需要补充：prepare_repo 节点会失败，请在 bug_input.repo 指定代码仓库路径"
+                "repo 与 arch 都缺失；需要补充：prepare_repo 节点会失败，"
+                "请在 bug_input 里指定 arch（推荐，平台按架构选目录）或 repo"
             )
         if not normalized.get("build_command"):
             warnings.append(
@@ -309,6 +328,7 @@ class IntakeNormalizeCapability(BaseCapability):
             "version": normalized.get("version"),
             "device": normalized.get("device"),
             "repo": normalized.get("repo"),
+            "arch": normalized.get("arch"),
             "base_ref": normalized.get("base_ref"),
             "deploy_method": normalized["deploy_method"],
         }

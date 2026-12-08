@@ -610,9 +610,46 @@ class Engine:
         （ISSUE-BUILD-LONG-TASK-1）。
         """
         run = self._require_run(run_id)
+        params = self._interpolated_params(run, node)
+        logs: list[tuple[str, str]] = []
+
+        def pre_log(level: str, msg: str) -> None:
+            logs.append((level, msg))
+
+        # 资源锁（编译目录）必须在提交**之前**抢：先起编译再发现目录被占，
+        # 那会儿两个 build.sh 已经在同一个 build/ 里动手了（§4.4）。
+        #
+        # 这里拿到的锁**不能**用 DeviceLease：那是给进程内同步节点的（心跳线程
+        # 随 with 块结束就停）。后台编译要跑几小时，而引擎对象本身可能随时被
+        # 重建（每个 run 操作都会 new 一个），所以只把 lock_id 写进句柄，
+        # 由 poll_external 每次回探时续租、收尾时释放。
+        lock_id: str | None = None
+        try:
+            lock_id = self._resource_lock_id(run, params)
+        except EngineError as e:
+            self.store.finish_node(
+                nr["id"], NodeStatus.FAILED,
+                error={"code": "BAD_RESOURCE_LOCK", "message": str(e), "retryable": False},
+            )
+            return self._on_failure(
+                run_id, node, iteration, attempt, max_attempts, str(e),
+                retryable=False, node_run_id=nr["id"],
+            )
+        if lock_id:
+            busy = self._try_acquire_lock(
+                lock_id, run, nr, params, pre_log, kind="资源"
+            )
+            if busy is not None:
+                self.store.finish_node(nr["id"], NodeStatus.FAILED, result=busy)
+                return self._on_failure(
+                    run_id, node, iteration, attempt, max_attempts,
+                    busy.summary, retryable=False, node_run_id=nr["id"],
+                )
+
         try:
             result = self._run_capability(
-                run, node, nr, iteration, attempt, extra_params={"action": "submit"}
+                run, node, nr, iteration, attempt,
+                extra_params={"action": "submit"}, skip_resource_lock=True,
             )
         except RegistryError as e:
             self.store.finish_node(
@@ -645,6 +682,9 @@ class Engine:
         if not (result.ok and isinstance(handle, dict) and handle.get("exit_path")):
             # 提交本身失败（目标机不可达、远端目录建不出来……）：按普通失败走，
             # 不落句柄——没有句柄的 WAITING_FOR_EXTERNAL 没有任何东西会回来救它。
+            # 刚抢到的资源锁必须还回去，否则编译目录被一个没起来的任务永久占住。
+            if lock_id:
+                self.store.release_device(lock_id, run["id"])
             result = self._persist_evidence(run_id, nr["id"], result)
             self.store.finish_node(nr["id"], NodeStatus.FAILED, result=result)
             retryable = bool(result.error and result.error.retryable)
@@ -658,6 +698,9 @@ class Engine:
             {
                 **handle,
                 "node_key": node.key,
+                # 资源锁 id 落进句柄：后台任务跑在别的进程里，锁的心跳与释放
+                # 只能由回探这条链路负责（编译 3~4h 远超 ttl）。
+                "lock_id": lock_id,
                 "iteration": iteration,
                 "attempt": attempt,
                 "max_attempts": max_attempts,
@@ -722,9 +765,24 @@ class Engine:
                 int(nr["iteration"]),
                 int(nr["attempt"]),
                 extra_params={"action": "collect", "handle": external},
+                skip_resource_lock=True,
             )
         except Exception as e:
             return self._on_poll_error(run_id, node, nr, external, e)
+
+        # 后台任务还在跑：顺手给编译目录续一次租。回探最长 300s 一次，
+        # 而 ttl 是 1800s，续租间隔天然小于 ttl 的三分之一。
+        lock_id = str(external.get("lock_id") or "")
+        if lock_id:
+            ttl = int(self._defaults.get("device_lock_ttl_sec") or 1800)
+            try:
+                self.store.renew_device(lock_id, run_id, ttl)
+            except Exception as exc:  # noqa: BLE001 - 续租失败不该打断回探
+                self.store.append_event(
+                    run_id, "node.log",
+                    {"log": f"[warn] 编译目录锁 {lock_id} 续租失败：{exc}"},
+                    node_key=node.key, iteration=int(nr["iteration"]),
+                )
 
         if (result.outputs or {}).get("status") == "pending":
             return self._reschedule(
@@ -736,6 +794,8 @@ class Engine:
                 summary=result.summary,
             )
 
+        if lock_id:
+            self.store.release_device(lock_id, run_id)
         result = self._persist_evidence(run_id, nr["id"], result)
         self.store.set_node_external(nr["id"], None)
 
@@ -978,6 +1038,7 @@ class Engine:
         attempt: int,
         *,
         extra_params: dict[str, Any] | None = None,
+        skip_resource_lock: bool = False,
     ) -> CapabilityResult:
         from ..capabilities._exec import ShellRunner
 
@@ -998,6 +1059,15 @@ class Engine:
         lease = self._acquire_device(run, node, nr, params, log)
         if isinstance(lease, CapabilityResult):
             return lease
+        # 资源锁（编译目录）：后台节点已在 _start_external 抢过，这里跳过，
+        # 免得同一把锁抢两次（第二次必然 DEVICE_BUSY，把自己挡住）。
+        res_lease = None
+        if not skip_resource_lock:
+            res_lease = self._acquire_resource_lock(run, nr, params, log)
+            if isinstance(res_lease, CapabilityResult):
+                if lease is not None:
+                    lease.release()
+                return res_lease
 
         ctx = CapabilityContext(
             run_id=run["id"],
@@ -1093,12 +1163,16 @@ class Engine:
         try:
             if lease is not None:
                 lease.start()
+            if res_lease is not None:
+                res_lease.start()
             result = cap.run(ctx, params)
         finally:
             if lease is not None:
                 # 无论成功、失败还是能力崩溃，都必须把设备还回去；否则一台设备
                 # 会被一个 run 永久占住，后续所有 run 都卡在 DEVICE_BUSY 上。
                 lease.release()
+            if res_lease is not None:
+                res_lease.release()
             if logs:
                 text = "\n".join(f"[{lv}] {m}" for lv, m in logs)
                 self.store.append_event(
@@ -1130,33 +1204,126 @@ class Engine:
         device = raw.strip()
         if not device:
             return None
+        return self._acquire_lock(device, run, nr, params, log, kind="设备")
 
+    def _resource_lock_id(
+        self, run: dict[str, Any], params: dict[str, Any]
+    ) -> str | None:
+        """把节点声明的 ``resource_lock`` 算成一把具体的锁 id。
+
+        目前只有一种：``build-dir``。``<arch>/pica8/build`` 是独占资源——
+        两个 run 同时往它里面写 ``.o`` 会互相踩，而且 ``build.sh`` 一上来就
+        ``rm -rf artifacts``，后起的会把先起的产物删掉，产物归属说不清
+        （docs/V2_ARCH_ISOLATION_PLAN.md §4.4）。
+
+        锁 id 带 arch：不同架构是不同目录，天然可以并行；同架构同目录才互斥。
+        目录取 ``params.workdir``（build 节点已经传了 workspace），arch 取
+        prepare_repo 的输出——那是「这次到底在哪份代码上编」的唯一事实来源，
+        不能靠节点参数再填一遍（填错就是把两把锁算成一把）。
+        """
+        kind = str(params.get("resource_lock") or "").strip()
+        if not kind:
+            return None
+        if kind != "build-dir":
+            raise EngineError(
+                f"未知的 resource_lock={kind!r}，目前只支持 build-dir"
+            )
+        path = str(params.get("workdir") or "").strip().rstrip("/")
+        if not path:
+            # 没有目录就无从互斥。不要静默放过：调用方写了 resource_lock
+            # 却指望不上，等于以为有锁其实没有。
+            raise EngineError(
+                f"节点 {kind} 锁需要 params.workdir 指明编译目录，但它是空的"
+            )
+        out = ((run.get("context") or {}).get("prepare_repo") or {}).get("output") or {}
+        arch = str(out.get("arch") or "").strip()
+        return f"{kind}:{arch or 'unknown'}:{path}"
+
+    def _acquire_resource_lock(
+        self,
+        run: dict[str, Any],
+        nr: dict[str, Any],
+        params: dict[str, Any],
+        log: Any,
+    ) -> DeviceLease | CapabilityResult | None:
+        """抢节点声明的资源锁（编译目录）。语义与设备锁一致。"""
+        try:
+            lock_id = self._resource_lock_id(run, params)
+        except EngineError as e:
+            # 定义写错（未知的 resource_lock / 没给 workdir）不是能力失败，而是
+            # 书本身写错了：转成节点失败，别让它冒成 CAPABILITY_CRASH 再被
+            # 当成可重试的偶发错误重跑一遍。
+            return CapabilityResult.failure("BAD_RESOURCE_LOCK", str(e), retryable=False)
+        if lock_id is None:
+            return None
+        return self._acquire_lock(lock_id, run, nr, params, log, kind="资源")
+
+    def _acquire_lock(
+        self,
+        lock_id: str,
+        run: dict[str, Any],
+        nr: dict[str, Any],
+        params: dict[str, Any],
+        log: Any,
+        *,
+        kind: str,
+    ) -> DeviceLease | CapabilityResult:
+        """抢一把独占锁并挂上心跳租约（同步节点用）。
+
+        ``wait_sec`` 默认 0（不等待，抢不到立刻失败）：能力节点是同步执行的，
+        挂着等会堵住整个调度循环，而编译要等的是几小时，等也没有意义
+        （docs/V2_ARCH_ISOLATION_PLAN.md §4.4）。
+        """
+        busy = self._try_acquire_lock(lock_id, run, nr, params, log, kind=kind)
+        if busy is not None:
+            return busy
+        ttl = int(self._defaults.get("device_lock_ttl_sec") or 1800)
+        return DeviceLease(self.store, lock_id, run["id"], nr["id"], ttl, log)
+
+    def _try_acquire_lock(
+        self,
+        lock_id: str,
+        run: dict[str, Any],
+        nr: dict[str, Any],
+        params: dict[str, Any],
+        log: Any,
+        *,
+        kind: str,
+    ) -> CapabilityResult | None:
+        """只抢锁行、不起心跳线程；抢不到返回 DEVICE_BUSY。
+
+        给**后台节点**用：它的锁要活到编译结束（几小时），引擎对象期间会被
+        重建，所以心跳线程在这里没有意义——续租由 ``poll_external`` 每次回探
+        时做，释放由它收尾时做。
+        """
         ttl = int(self._defaults.get("device_lock_ttl_sec") or 1800)
         wait_sec = self._wait_sec(params.get("wait_sec"))
         deadline = time.monotonic() + wait_sec
 
         waited = 0.0
         while True:
-            if self.store.acquire_device(device, run["id"], nr["id"], ttl):
+            if self.store.acquire_device(lock_id, run["id"], nr["id"], ttl):
                 if waited:
-                    log("info", f"设备 {device} 等待 {waited:.1f}s 后获取成功")
-                return DeviceLease(self.store, device, run["id"], nr["id"], ttl, log)
+                    log("info", f"{kind} {lock_id} 等待 {waited:.1f}s 后获取成功")
+                return None
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
             step = min(5.0, remaining)
-            log("warn", f"设备 {device} 被占用，{step:.1f}s 后重试")
+            log("warn", f"{kind} {lock_id} 被占用，{step:.1f}s 后重试")
             self._sleep(step)
             waited += step
 
+        holder = (self.store.list_device_locks() or {}).get(lock_id) or {}
+        by = f"（占用者 run {holder.get('run_id')}）" if holder.get("run_id") else ""
         msg = (
-            f"设备 {device} 被其他运行占用，等待 {wait_sec}s 后仍未释放"
+            f"{kind} {lock_id} 被其他运行占用{by}，等待 {wait_sec}s 后仍未释放"
             if wait_sec > 0
-            else f"设备 {device} 被其他运行占用（未配置 wait_sec，不等待）"
+            else f"{kind} {lock_id} 被其他运行占用{by}（未配置 wait_sec，不等待）"
         )
         return CapabilityResult.failure(
             "DEVICE_BUSY", msg, retryable=False,
-            device=device, wait_sec=wait_sec,
+            device=lock_id, wait_sec=wait_sec, holder=holder or None,
         )
 
     @staticmethod

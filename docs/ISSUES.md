@@ -7142,6 +7142,84 @@ if reused:
 平台没有 bug 号可比对）。要防这个得先让 `bug_id` 进 run 作用域，属于输入模型
 的改动，不在本轮。
 
+## ISSUE-PICA8-MULTI-ARCH-1：一份代码只能编一个架构，而平台只会往同一个目录里编
+
+| 项 | 内容 |
+| --- | --- |
+| 位置 | `bugfix/capabilities/git.py`（`_resolve_repo` / `_inplace`）、`bugfix/engine/engine.py`（`_resource_lock_id`）、`definitions/bug_fix.yaml` 的 `prepare_repo` / `build` |
+| 严重度 | 高（编错架构的包刷进设备等于变砖；两个 run 共用一棵树则互相踩 `.o`） |
+| 发现者 | 用户 |
+| 状态 | **已修复**（arch 选目录 + inplace 模式 + `build-dir` 独占锁） |
+
+**现象**：pica8 的 `build/` 下 `frr` / `gnmi` / `gnmi-frr` / `pcre2` **不按架构分子目录**，
+两个架构在同一棵树里编译会互相踩 `.o`，报 `file format not recognized`
+（`docs/V2_ARCH_ISOLATION_PLAN.md` §4.1）。而修复前的平台只有一条路：
+`definitions/bug_fix.yaml` 的 `repo: "{{ inputs.repo }}"`，不给就在
+`code_linux.workdir` 上干活——**所有架构抢同一个目录**。
+
+**为什么不能靠 worktree 隔离**：worktree 里没有 `build/`（被 `.gitignore` 排除），
+那是 7.6G 的增量缓存，每次从零编 3~4 小时；子模块在 worktree 里也是空目录，
+`build.sh` 的 `cd linux` 会向上找到主仓库并改坏它的 refspec
+（`ISSUE-WORKTREE-SUBMODULE-1`、`ISSUE-WORKTREE-REUSE-1`）。
+
+**修法三段**（全部平台侧，不改 pica8 构建脚本——用户 2026-11-25 明确禁止）：
+
+1. **按 arch 选目录**。`target.extra.repo_by_arch` 存 `arch → 专属代码目录`
+   （真实内网路径不能进仓库，`tools/check_no_internal_ids.py` 会拦，所以只能放
+   gitignored 的 `definitions/targets.local.yaml`）。优先级：
+   显式 `repo` > `arch` 查表 > `ctx.workdir`。**查不到表项不回落 workdir**，
+   直接 `ARCH_REPO_UNMAPPED`——回落就是给 arm 的 bug 编 x86h 的包。
+2. **inplace 模式**。`mode: auto`（默认）的判据是 `repo_source == "arch_map"`
+   而不是目录名：走了 arch 映射说明这是「一架构一份代码」那套目录，只有它必须
+   inplace；显式给 repo 的普通仓库仍开 worktree，行为不变。inplace 只读
+   `rev-parse --abbrev-ref HEAD` 取分支，detached 报 `DETACHED_HEAD`；脏目录默认
+   只上报 `pre_dirty_files`（inplace 目录天然被上一轮 attempt 占着，硬拦会让重试
+   无法进行），`strict_clean: true` 才 `INPLACE_REPO_DIRTY`。
+3. **编译目录是一份独占资源**。`build` 节点加 `resource_lock: build-dir`，引擎按
+   `build-dir:{arch}:{workdir}` 生成锁 id，复用 `store.acquire_device` 那套（不再
+   新造机制）。不同架构天然并行，同架构互斥——对上用户「一般不会同时解多个 bug，
+   但仍要一把锁做防御」。抢不到立刻 `DEVICE_BUSY`，不排队。
+
+**边界**：`arch` 的取值在 `git.py` 里是 `ARCHITECTURES = ("x86", "x86h", "arm", "mips")`；
+`intake.py` 对未知 arch **只警告不失败**（老输入不该被卡住），真正编的时候由
+`_resolve_repo` 报错——错在「该编的时候」，不在「登记的时候」。
+
+**用例**：`tests/unit/test_capabilities_a.py` 五条（按 arch 取目录且 `mode=="inplace"`、
+unmapped 不回落且 `runner.calls == []`、显式 repo 优先并警告、无 arch 用 workdir、
+YAML 三分支插值）；`tests/unit/test_resource_lock.py` 七条（同步持锁/还锁、不同 arch
+并行、同目录互斥、未知 kind、缺 workdir、后台提交前抢锁且 `external["lock_id"]`
+落库、回探续租+结束释放）；`tests/integration/test_e2e.py` 放宽为
+`>= {"dut2"}` 并断言存在 `build-dir:` 前缀锁。
+
+**仍未覆盖**：arch 从设备自动推断依赖 `resolve_device` 的 `output.device.arch`，
+该字段在拓扑库里未必有值；取不到时 `arch` 为空串、退回 `ctx.workdir`（老行为），
+此时没有「编错架构」保护，只能靠人显式传 `arch`。
+
+## ISSUE-BUILD-ENV-LOST-1：`runner.run(env=...)` 改不到真正跑编译的那层 shell
+
+| 项 | 内容 |
+| --- | --- |
+| 位置 | `bugfix/capabilities/_bgjob.py` 的 `_script()` / `start_job()` |
+| 严重度 | 中（不报错，但 ccache / MAKEFLAGS 这类开关静默失效，白等 3~4 小时） |
+| 发现者 | lead（#5 编译提速取证时发现） |
+| 状态 | **已修复**（`env` 进脚本体内 `export`，并随 handle 落库） |
+
+**现象**：`build.run` 早就支持 `params.env`（`bugfix/capabilities/build.py`
+`env_raw = params.get("env")` → `runner.run(..., env=env)`），但后台编译走的是
+`setsid nohup bash -c <script>`，`runner.run(env=...)` 改的是**平台本地子进程**的
+环境，脚本真正执行的进程拿不到。更深一层：目标是远程机或容器时还要再穿一层
+ssh 与 `bash -lc`，而 `/etc/profile` 会把 `PATH` 重置成默认值——实测
+`docker exec -e PATH=/usr/lib/ccache:... bash -lc 'echo $PATH'` 打出来就是
+`/usr/local/bin:/usr/bin:/bin`。
+
+**修法**：`_script()` 在脚本体内逐行 `export KEY=<shlex.quote(value)>`（先落 pid、
+再 export、再 `cd`），`start_job()` 把 `env` 一并写进 handle，重启后回探用同一份。
+值必须走 `shlex.quote` 单引号，否则命令里的 `$VAR` 与空格会被提前展开。
+
+**验证**：`tests/unit/` 里 build 相关用例覆盖 `env` 透传到脚本体；本机跑
+`docker exec -e MAKEFLAGS=-j40 -e CCACHE_DIR=...` 确认 `-e` 能存活、`bash -lc`
+不会把它吃掉。
+
 ## 仍未处理（记录在案，未纳入本轮）
 
 以下是本轮**确认未动**的项，原因写在各条正文里，不在这里重复：

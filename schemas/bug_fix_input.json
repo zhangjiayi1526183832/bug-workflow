@@ -57,7 +57,21 @@
     },
     "repo": {
       "type": "string",
-      "description": "代码仓库路径（远程 Linux 侧）。缺省时 git.prepare_workspace 会失败并转人工。"
+      "description": "代码仓库路径（远程 Linux 侧），**必须是该架构专属的那份代码**。不给则按 arch 从本地映射表里选；两者都不给才会失败转人工。"
+    },
+    "arch": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        "x86",
+        "x86h",
+        "arm",
+        "mips",
+        null
+      ],
+      "description": "目标交换机的 CPU 架构。给了它，git.prepare_workspace 就从 code_linux.extra.repo_by_arch 里挑该架构专属代码目录（一架构一份代码，见 docs/V2_ARCH_ISOLATION_PLAN.md §4.1）。设备的架构可由 resolve_device 从拓扑库读出后自动填；四条路优先级：显式 repo > arch 查表 > target.workdir。填了表里没有的架构会直接报 ARCH_REPO_UNMAPPED，不回落 workdir（那会编错架构）。"
     },
     "base_ref": {
       "type": "string",
@@ -66,6 +80,19 @@
     "workspace_key": {
       "type": "string",
       "description": "同一 bug 反复跑时复用的 worktree 名，建议 \"bug号-v版本\"（如 \"21422-v1\"）。传了它就固定复用同一棵树（保住 pica8 7.6G 的 build/ 缓存，省下 3~4 小时重编）；不传则按本次 run.id 每次新建一棵树。"
+    },
+    "workspace_mode": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        "auto",
+        "worktree",
+        "inplace",
+        null
+      ],
+      "description": "代码工作区形态。auto（默认）= 走了 arch 映射就用 inplace，显式给了 repo 就开 worktree。pica8 那套代码必须 inplace：build/ 被 .gitignore 排除，新建的 worktree 里没有 7.6G 编译缓存，每次都要从零编 3~4 小时，且子模块在 worktree 里是空目录（见 docs/V2_ARCH_ISOLATION_PLAN.md §5.1）。inplace 的代价是同一目录不能并发，由编译目录锁保证。"
     },
     "device": {
       "type": "string",
@@ -145,7 +172,7 @@
     },
     "extra": {
       "type": "object",
-      "description": "调用方附加的自由字段，原样透传给能力层"
+      "description": "平台不读取此字段，仅原样存进输入快照供外部参考（调用方自己的标记/关联单号之类）。"
     },
     "unverified": {
       "type": "array",
@@ -178,8 +205,7 @@
         null
       ],
       "description": "编译缓存策略，控制 build/ 里跨平台共用的子目录（sdk/arm/linux/…）何时清理。auto（默认）= 构建命令或产物 glob 变化时清理——同一个 worktree 换平台编译会踩到上一个平台留下的 .d 依赖（里面写着 sysroot 绝对路径），不清就会在编了几十分钟后报找不到头文件；always = 无条件清理，人确认缓存脏了时用；never = 从不清，共享缓存且确认同平台复用时用。不填等同 auto。"
-    }
-,
+    },
     "preflight_busy": {
       "type": [
         "string",

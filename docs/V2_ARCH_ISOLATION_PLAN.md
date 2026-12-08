@@ -1,8 +1,9 @@
 # V2 方案：外部参数契约 与 多架构编译隔离
 
-> 状态：**方案，未实施。**
+> 状态：**V2-0 / V2-1 / V2-2 / V2-3 已落地；V2-4 未跑（等真实 x86h 编译）；V2-5 未做。**
 > 触发：用户 2026-11-25 提出「外部参数在哪填」「一份代码只能编一个架构」「三个架构的代码已备好」三个问题，并要求「只写方案不执行，等两个 P0 和一个 P1 全部解决之后再迭代」。
-> 本文档只做设计，不改任何代码。所有事实均标注来源（代码路径:行号 / 实测命令输出）。
+> 本文档前半部分保留当时的现状取证（历史记录，不要当现状读）；§6 实施表已按实际落地情况更新。
+> 落地细节与边界见 `docs/ISSUES.md` 的 `ISSUE-PICA8-MULTI-ARCH-1`、`ISSUE-BUILD-ENV-LOST-1`。
 
 ---
 
@@ -391,12 +392,15 @@ branch=bugfix/run_1a2b3c4d5e6f  RELEASE=9.8.7-bugfix/run_1a2b3c4d5e6f  PICOS_IMA
 
 | 阶段 | 内容 | 依赖 | 预计改动面 |
 | --- | --- | --- | --- |
-| V2-0 | 修 §5.2 分支名（`bugfix-<id>`，平台侧一处）、§5.3 超时（`timeout_sec` 提到 4h）；`extra` 的 description 改大白话 | 无 | `bugfix/capabilities/git.py:208`、`definitions/bug_fix.yaml:157`、`schemas/bug_fix_input.json` |
-| V2-1 | 给 `git.prepare_workspace` 加 `mode: inplace`，pica8 项目走 inplace | V2-0 | `git.py`（agent A） |
-| V2-2 | 输入契约加 `arch`（必填）/ `topo`（devices 列表 + version）；`repo` 语义收窄并加一致性校验 | 无 | `schemas/bug_fix_input.json`、`intake.py` |
-| V2-3 | 「编译目录」纳入设备锁（`device_id = build-dir:{arch}:{path}`），默认 `wait_sec: 0` 直接 `DEVICE_BUSY` | V2-2 | `engine.py`（复用 `_acquire_device`，改动小） |
-| V2-4 | 一次真实 x86h 编译接入 `build.run`，验证 ssh 分支 + 远端 `compgen -G` + 远端 `sha256sum` | V2-1 V2-3 | 无代码改动，纯验证（本来是本轮 P0-1 的目标） |
-| V2-5 | 提交式编译（`build.start` + `build.wait`），彻底摆脱单次 subprocess 超时，也让「同架构排队」变得可行 | V2-4 | 新能力 + YAML 节点拆分 |
+| V2-0 | 分支名已由 `_branch_safe` 拦住 `/`（`ISSUE-GIT-BRANCH-1`）；`build` 节点 `timeout_sec: 21600`、能力默认 `DEFAULT_TIMEOUT_SEC = 21600`；`extra` 的 description 改成「平台不读取此字段，仅原样存进输入快照供外部参考」 | 无 | **已完成** |
+| V2-1 | `git.prepare_workspace` 加 `mode: worktree / inplace / auto`，auto 判据是目录来源而非目录名 | V2-0 | **已完成**（`git.py` 的 `_inplace`） |
+| V2-2 | 输入契约加 `arch`（可选，`x86/x86h/arm/mips`）；`repo` 语义收窄 + 与 `arch` 的弱一致性校验（只警告） | 无 | **已完成** |
+| V2-3 | 「编译目录」纳入设备锁 `build-dir:{arch}:{path}`，抢不到直接 `DEVICE_BUSY` | V2-2 | **已完成**（`engine.py` 的 `_resource_lock_id`） |
+| V2-4 | 一次真实 x86h 编译接入 `build.run`，验证 ssh 分支 + 远端 `compgen -G` + 远端 `sha256sum` | V2-1 V2-3 | **未跑**（纯验证，无代码改动） |
+| V2-5 | 提交式编译（`build.start` + `build.wait`），彻底摆脱单次 subprocess 超时，也让「同架构排队」变得可行 | V2-4 | **未做**（新能力 + YAML 节点拆分） |
+
+> `topo` 字段（devices 列表 + version）未随 V2-2 落地：本轮只做了 `arch`。原因见
+> `ISSUE-TOPO-ACCESS-1`——拓扑库的读取路径还没定，先加字段等于给一个没人消费的契约。
 
 **全程不做的事**：不改 pica8 的任何构建脚本（`build.sh` / `run.sh` / `build_frr.sh` / `build_gnmi.sh` / `os-dev/Makefile` / `build-xorplus`），不执行 `git clean -dfx`。所有问题都在平台侧解决。
 

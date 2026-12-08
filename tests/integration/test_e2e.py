@@ -596,7 +596,17 @@ def test_full_workflow_reaches_waiting_for_review(
         assert device_spy.acquires, (
             "整条流程一次 acquire_device 都没发生 —— 设备锁没有接进引擎"
         )
-        assert set(device_spy.acquired_devices) == {"dut2"}, device_spy.acquired_devices
+        assert set(device_spy.acquired_devices) >= {"dut2"}, device_spy.acquired_devices
+        # build 节点还声明了 resource_lock=build-dir（§4.4）：同一个 build/ 目录
+        # 不能让两个 run 同时写。它和设备锁共用一张 lock 表，所以这里一定能看到
+        # 一条 build-dir:... 的加锁；除此之外不该有别的锁 id 混进来。
+        extra_locks = {d for d in device_spy.acquired_devices if d != "dut2"}
+        assert all(d.startswith("build-dir:") for d in extra_locks), (
+            f"出现了非预期的锁 id: {sorted(extra_locks)}"
+        )
+        assert any(d.startswith("build-dir:") for d in extra_locks), (
+            "build 节点没有抢编译目录锁 —— resource_lock 没接进引擎"
+        )
         assert len(device_spy.acquires) >= 4, (
             f"声明了 device 的节点至少有 reproduce/deploy/verify_fix/regression 四个，"
             f"实际只加了 {len(device_spy.acquires)} 次锁: {device_spy.acquires}"

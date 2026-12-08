@@ -178,7 +178,7 @@ BUGFIX_DEVICE_CREDENTIALS=dut1=pw-a,dut2=pw-a,dut3=pw-b,dut4=pw-b
 
 | 字段 | 说明 | 从哪来 |
 | --- | --- | --- |
-| `repo` | 代码仓库路径（远程 Linux 侧）。缺省时 git.prepare_workspace 会失败并转人工。 | 人填：内网仓库路径 |
+| `repo` | 代码仓库路径（远程 Linux 侧），**必须是该架构专属的那份代码**。不给则按 arch 从本地映射表里选；两者都不给才会失败转人工。 | 人填：内网仓库路径 |
 | `base_ref` | 基于哪个 ref 建 worktree，例如 "origin/main" | 人填或默认 `HEAD` |
 | `topology` | 拓扑库文件路径（YAML/JSON）。resolve_device 用它把 device 换成管理地址；也可内联整个拓扑对象。 | 人填：实验室拓扑文件 |
 | `device` | 复现/验证用的实验室交换机标识，必须与拓扑库 devices[].name 完全一致（如 "dut2"）。给出后由 resolve_device 节点从拓扑查出管理地址与架构，无需再手填 device_host。 | 人填：从拓扑里挑一台 |
@@ -218,10 +218,12 @@ BUGFIX_DEVICE_CREDENTIALS=dut1=pw-a,dut2=pw-a,dut3=pw-b,dut4=pw-b
 | `reporter` | （无说明） |
 | `assignee` | （无说明） |
 | `comments` | 缺陷评论，按时间正序 |
+| `arch` | 目标交换机的 CPU 架构。给了它，git.prepare_workspace 就从 code_linux.extra.repo_by_arch 里挑该架构专属代码目录（一架构一份代码，见 docs/V2_ARCH_ISOLATION_PLAN.md §4.1）。设备的架构可由 resolve_device 从拓扑库读出后自动填；四条路优先级：显式 repo > arch 查表 > target.workdir。填了表里没有的架构会直接报 ARCH_REPO_UNMAPPED，不回落 workdir（那会编错架构）。 |
 | `workspace_key` | 同一 bug 反复跑时复用的 worktree 名，建议 "bug号-v版本"（如 "21422-v1"）。传了它就固定复用同一棵树（保住 pica8 7.6G 的 build/ 缓存，省下 3~4 小时重编）；不传则按本次 run.id 每次新建一棵树。 |
+| `workspace_mode` | 代码工作区形态。auto（默认）= 走了 arch 映射就用 inplace，显式给了 repo 就开 worktree。pica8 那套代码必须 inplace：build/ 被 .gitignore 排除，新建的 worktree 里没有 7.6G 编译缓存，每次都要从零编 3~4 小时，且子模块在 worktree 里是空目录（见 docs/V2_ARCH_ISOLATION_PLAN.md §5.1）。inplace 的代价是同一目录不能并发，由编译目录锁保证。 |
 | `platform` | build.sh 的平台名（s3410/s5810/s5860/x86h/...）。填了它（或 model）且没填 build_command 时，build_params 节点会查 picos-build-params skill 的表把 build_command 补出来。可查不可猜：平台名写错不会在 create_run 被拒，要等编译几小时或刷错机器才发现。合法值见 skill 的 16 个参数全集。 |
 | `model` | 设备市场型号（如 S5860-48XMG-U），可替代 platform：查表脚本会自己映射到 build.sh 平台名。与 platform 同时给时 platform 优先。查不到会判 PLATFORM_NOT_FOUND 并给出候选与建议，不会瞎猜一个。 |
-| `extra` | 调用方附加的自由字段，原样透传给能力层 |
+| `extra` | 平台不读取此字段，仅原样存进输入快照供外部参考（调用方自己的标记/关联单号之类）。 |
 | `unverified` | 结论层面的未验证项，逐条写进报告第 9 节。有别于字段缺失：这里写的是「验证到了什么程度、哪些结论仍不成立」，例如实验室拓扑复现不出该缺陷、根因仅静态收敛未上机取证。不填则报告第 9 节只列字段缺失项。 |
 | `device_host` | 设备管理 IP 或主机名（ssh/tftp 目标）。仅在没有 topology 可查时手填；提供了 topology + device 时以资产库解析结果为准。 |
 | `platform_cache` | 编译缓存策略，控制 build/ 里跨平台共用的子目录（sdk/arm/linux/…）何时清理。auto（默认）= 构建命令或产物 glob 变化时清理——同一个 worktree 换平台编译会踩到上一个平台留下的 .d 依赖（里面写着 sysroot 绝对路径），不清就会在编了几十分钟后报找不到头文件；always = 无条件清理，人确认缓存脏了时用；never = 从不清，共享缓存且确认同平台复用时用。不填等同 auto。 |

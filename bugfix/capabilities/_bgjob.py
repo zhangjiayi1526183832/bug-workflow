@@ -56,14 +56,30 @@ def job_paths(base_dir: str, job_name: str) -> dict[str, str]:
     }
 
 
-def _script(commands: list[str], *, workdir: str | None, paths: dict[str, str]) -> str:
+def _script(
+    commands: list[str],
+    *,
+    workdir: str | None,
+    paths: dict[str, str],
+    env: dict[str, str] | None = None,
+) -> str:
     """串起多步命令：先落 pid，任一失败立即落退出码并退出，全成功落 0。
 
     全部用 ``__bugfix_rc`` / ``$$`` 这种双下划线变量名在**独立的 bash -c 进程**
     里求值：外层是 ``bash -lc``，拼串时的 ``$?`` 会被提前展开（WSL 启动器更会
     把任何 ``$NAME`` 吃掉，见 ISSUE-EXEC-WSL-EXITCODE-1）。
+
+    ``env`` 必须在脚本体内 ``export``，不能只靠 ``runner.run(env=...)``：那一层
+    改的是平台本地子进程的环境，命令真正跑在 ``setsid nohup bash -c`` 里；目标是
+    远程机或容器时还要再穿一层 ssh 与 ``bash -lc``，而 ``/etc/profile`` 会把 PATH
+    重置成默认值（实测 ``docker exec -e PATH=/usr/lib/ccache:... bash -lc`` 出来
+    的 PATH 就是默认值）。所以 ccache 这类靠 PATH 生效的开关必须在体内重新导出
+    （ISSUE-BUILD-ENV-LOST-1）。
     """
     lines = [f"printf '%s\\n' $$ > {shlex.quote(paths['pid'])}"]
+    for key, value in (env or {}).items():
+        # 值走 shlex.quote 单引号，避免命令里的 $VAR 与空格被提前展开。
+        lines.append(f"export {key}={shlex.quote(str(value))}")
     if workdir:
         lines.append(f"cd {shlex.quote(workdir)} 2>/dev/null || exit 97")
     for command in commands:
@@ -85,14 +101,15 @@ def start_job(
     base_dir: str,
     job_name: str,
     timeout: int = 120,
+    env: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], str]:
     """提交后台任务，返回 ``(handle, error)``。失败不抛异常。
 
-    ``handle`` 是要落库的东西：三个文件路径 + ``workdir`` / ``commands``，
-    重启后回探与收结果都用它。
+    ``handle`` 是要落库的东西：三个文件路径 + ``workdir`` / ``commands`` /
+    ``env``，重启后回探与收结果都用它。
     """
     paths = job_paths(base_dir, job_name)
-    script = _script(commands, workdir=workdir, paths=paths)
+    script = _script(commands, workdir=workdir, paths=paths, env=env)
     wrapper = (
         f"setsid nohup bash -c {shlex.quote(script)} </dev/null "
         f">{shlex.quote(paths['log'])} 2>&1 & echo {JOB_MARK}"
@@ -113,6 +130,7 @@ def start_job(
         "pid_path": paths["pid"],
         "workdir": workdir,
         "commands": list(commands),
+        "env": dict(env or {}),
     }, ""
 
 

@@ -366,6 +366,169 @@ def test_git_capability_rejects_write_verbs(tmp_path: Path) -> None:
 
 
 # --------------------------------------------------------------------------
+# git.prepare_workspace：按 arch 选代码目录（四架构隔离，V2 §4.1）
+# --------------------------------------------------------------------------
+
+_ARCH_MAP = {
+    "x86": "/repos/x86/pica8",
+    "x86h": "/repos/x86h/pica8",
+    "arm": "/repos/arm/pica8",
+    "mips": "/repos/mips/pica8",
+}
+
+
+def _ctx_with_arch_map(tmp_path: Path, *, workdir: str | None = None) -> CapabilityContext:
+    from dataclasses import replace
+
+    ctx = _ctx(tmp_path)
+    target = replace(
+        TargetDef(key="code_linux", kind="local", workdir=workdir),
+        extra={"repo_by_arch": dict(_ARCH_MAP)},
+    )
+    return replace(ctx, context={"target": target}, workdir=workdir)
+
+
+def _prepare_responses_for(repo: str, *, key: str = "run1") -> dict[str, Any]:
+    """worktree 模式的一组响应。"""
+    ws = f"{repo}/.worktrees/bugfix-{key}"
+    return {
+        _git_in(repo, "rev-parse --git-dir"): _exec("", stdout=".git\n"),
+        _git_in(repo, "status --porcelain=v1"): _exec("", stdout=""),
+        _git_in(repo, "rev-parse HEAD^{commit}"): _exec("", stdout=f"{_SHA}\n"),
+        f"test -d {shlex.quote(ws)} && echo yes || echo no": _exec("", stdout="no\n"),
+        _git_in(repo, "worktree list --porcelain"): _exec("", stdout=f"worktree {repo}\n"),
+        _git_in(repo, f"worktree add -b bugfix-{key} {ws} {_SHA}"): _exec(""),
+        _git_at(ws, "rev-parse HEAD^{commit}"): _exec("", stdout=f"{_SHA}\n"),
+    }
+
+
+def _inplace_responses_for(repo: str, *, branch: str = "main") -> dict[str, Any]:
+    """inplace 模式的一组响应（不建 worktree，只读 HEAD / 分支）。"""
+    return {
+        _git_in(repo, "rev-parse --git-dir"): _exec("", stdout=".git\n"),
+        _git_in(repo, "status --porcelain=v1"): _exec("", stdout=""),
+        _git_in(repo, "rev-parse HEAD^{commit}"): _exec("", stdout=f"{_SHA}\n"),
+        _git_in(repo, "rev-parse --abbrev-ref HEAD"): _exec("", stdout=f"{branch}\n"),
+    }
+
+
+def test_git_prepare_workspace_picks_repo_by_arch(tmp_path: Path) -> None:
+    """只给 arch 时，工作区落在该架构专属目录，且默认走 inplace。
+
+    这是 V2 §4.1 / §5.1 的核心约束：一份代码只能编一个架构，且 pica8 那套
+    代码开不了 worktree（build/ 被 gitignore，新树里没有 7.6G 缓存）。
+    退回 workdir 更危险：给 arm 的 bug 会拿 x86h 的树去编，产物刷上去变砖。
+    """
+    repo = _ARCH_MAP["arm"]
+    ctx = _ctx_with_arch_map(tmp_path, workdir="/repos/x86h/pica8")
+    runner = FakeRunner(_inplace_responses_for(repo))
+
+    result = git_cap.GitPrepareWorkspaceCapability().run(
+        ctx, {"arch": "arm", "run_id": "run1", "__runner__": runner}
+    )
+
+    assert result.ok, result.summary
+    assert result.outputs["workspace"] == repo
+    assert result.outputs["repo"] == repo
+    assert result.outputs["arch"] == "arm"
+    assert result.outputs["repo_source"] == "arch_map"
+    assert result.outputs["mode"] == "inplace"
+    assert result.outputs["worktree"] is False
+    assert result.outputs["branch"] == "main"
+    assert "arm" in result.summary
+    # 一条 worktree 命令都不该发出去
+    assert not [c for c, _ in runner.calls if "worktree" in c]
+    _assert_evidence_on_disk(ctx, result)
+
+
+def test_git_prepare_workspace_arch_unmapped_does_not_fall_back(
+    tmp_path: Path,
+) -> None:
+    """arch 查不到时**不**回落到 workdir，而是 ARCH_REPO_UNMAPPED。
+
+    回落的行为比直接失败更危险：产物会带着错架构的镜像一路走到 deploy，
+    到刷机那一步才炸，而且那时错误信息离真正的原因隔了三个节点。
+    """
+    ctx = _ctx_with_arch_map(tmp_path, workdir="/repos/x86h/pica8")
+    runner = FakeRunner()
+
+    result = git_cap.GitPrepareWorkspaceCapability().run(
+        ctx, {"arch": "ppc", "run_id": "run1", "__runner__": runner}
+    )
+
+    assert not result.ok
+    assert result.error is not None and result.error.code == "ARCH_REPO_UNMAPPED"
+    assert result.error.retryable is False
+    assert result.error.details["arch"] == "ppc"
+    # 一条 git 命令都不该跑：连目录都没确定就去动仓库是更糟的失败模式
+    assert runner.calls == []
+
+
+def test_git_prepare_workspace_explicit_repo_wins_and_warns(tmp_path: Path) -> None:
+    """显式 repo 优先；它与 arch 的映射不一致时只警告，不擅自换目录。"""
+    explicit = "/repos/x86/pica8"
+    ctx = _ctx_with_arch_map(tmp_path, workdir="/repos/x86h/pica8")
+    runner = FakeRunner(_prepare_responses_for(explicit))
+
+    result = git_cap.GitPrepareWorkspaceCapability().run(
+        ctx,
+        {"repo": explicit, "arch": "arm", "run_id": "run1", "__runner__": runner},
+    )
+
+    assert result.ok, result.summary
+    assert result.outputs["workspace"] == f"{explicit}/.worktrees/bugfix-run1"
+    assert result.outputs["repo_source"] == "explicit"
+    assert "/repos/arm/pica8" in result.outputs["repo_note"]
+    assert "注意" in result.summary
+
+
+def test_git_prepare_workspace_keeps_workdir_when_no_arch(tmp_path: Path) -> None:
+    """既没 repo 也没 arch 时保持老行为：用 target.workdir。"""
+    repo = "/repos/x86h/pica8"
+    ctx = _ctx_with_arch_map(tmp_path, workdir=repo)
+    runner = FakeRunner(_prepare_responses_for(repo))
+
+    result = git_cap.GitPrepareWorkspaceCapability().run(
+        ctx, {"run_id": "run1", "__runner__": runner}
+    )
+
+    assert result.ok, result.summary
+    assert result.outputs["workspace"] == f"{repo}/.worktrees/bugfix-run1"
+    assert result.outputs["repo_source"] == "workdir"
+    assert result.outputs["arch"] == ""
+
+
+def test_prepare_repo_node_passes_arch_from_inputs_or_device() -> None:
+    """YAML 里的 arch 插值：输入优先，其次 resolve_device 读到的设备架构。"""
+    from pathlib import Path as _P
+
+    from bugfix.engine.loader import load_workflow_def
+
+    defs = _P(__file__).resolve().parents[2] / "definitions" / "bug_fix.yaml"
+    wf, _ = load_workflow_def(defs, overlay=None)
+    node = wf.node("prepare_repo")
+    assert "arch" in node.params, "prepare_repo 必须把 arch 传给能力层"
+    tpl = str(node.params["arch"])
+    assert "inputs.arch" in tpl and "resolve_device" in tpl
+
+    from bugfix.engine.expr import interpolate
+
+    base = {
+        "inputs": {"repo": None, "arch": None},
+        "nodes": {"resolve_device": {"output": {"device": {"arch": "arm"}}}},
+        "run": {"id": "r1"}, "loop": {}, "config": {}, "env": {},
+    }
+    # 1) 输入没给 arch → 用拓扑库里读出的设备架构
+    assert interpolate({"a": tpl}, base)["a"] == "arm"
+    # 2) 输入给了 arch → 输入优先（人可能知道拓扑库没登记的新设备）
+    with_input = dict(base, inputs={"repo": None, "arch": "mips"})
+    assert interpolate({"a": tpl}, with_input)["a"] == "mips"
+    # 3) 两边都没有 → 空串，能力层据此不查表
+    no_device = dict(base, nodes={})
+    assert interpolate({"a": tpl}, no_device)["a"] == ""
+
+
+# --------------------------------------------------------------------------
 # git.status / git.diff / git.list_changed
 # --------------------------------------------------------------------------
 

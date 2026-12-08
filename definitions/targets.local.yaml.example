@@ -37,6 +37,20 @@ targets:
     workdir: /srv/repos/your-repo   # 换成真实仓库路径
     extra:
       password: "change-me"   # 该机只支持密码认证时填这里
+      # 四架构代码目录（arch → 该架构专属仓库路径）。
+      #
+      # 为什么必须一架构一份代码：pica8 的 build/ 下 frr / gnmi / gnmi-frr /
+      # pcre2 不按 ARCH 分子目录，两个架构共用一棵树会互相踩 .o，编出
+      # `file format not recognized`。见 docs/V2_ARCH_ISOLATION_PLAN.md §4.1。
+      #
+      # 配了这张表之后，bug_input 只需要给 arch（甚至可以由 resolve_device
+      # 从拓扑库里读设备架构自动填），平台自己去挑目录；查不到会直接报
+      # ARCH_REPO_UNMAPPED，不会悄悄回落到 workdir 编错架构。
+      repo_by_arch:
+        x86: /srv/repos/x86/your-repo
+        x86h: /srv/repos/x86h/your-repo
+        arm: /srv/repos/arm/your-repo
+        mips: /srv/repos/mips/your-repo
 
   # 被验证的设备：deploy 时回读版本、reproduce/verify_fix/regression 在它上面跑
   #

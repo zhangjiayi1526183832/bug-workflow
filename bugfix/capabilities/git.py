@@ -123,6 +123,99 @@ def _branch_safe(run_id: str) -> str:
     return cleaned.strip("-") or "run"
 
 
+#: pica8 的四个架构代码目录。一架构一份代码是硬约束：``build/`` 下的
+#: ``frr`` / ``gnmi`` / ``gnmi-frr`` / ``pcre2`` 不按架构分子目录，两个架构
+#: 共用一棵树会互相踩 ``.o``（``file format not recognized``），
+#: 见 docs/V2_ARCH_ISOLATION_PLAN.md §4.1。
+ARCHITECTURES: tuple[str, ...] = ("x86", "x86h", "arm", "mips")
+
+
+def _as_flag(raw: Any) -> bool:
+    """把节点参数里的布尔开关读成 bool。
+
+    YAML 里的插值结果常常是字符串（``"true"`` / ``""``），直接 ``if raw`` 会把
+    ``"false"`` 当成真——inplace 模式的 ``strict_clean`` 靠它决定要不要放行脏
+    目录，读错就是静默把别人的改动算进补丁。
+    """
+    if isinstance(raw, bool):
+        return raw
+    if raw is None:
+        return False
+    return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _repo_by_arch(ctx: CapabilityContext) -> dict[str, str]:
+    """读 ``target.extra.repo_by_arch``（arch → 该架构专属代码目录）。
+
+    为什么放在 target 的 extra 里而不是节点参数：真实内网路径不能进仓库
+    （tools/check_no_internal_ids.py 会拦），只能写在 gitignore 的
+    ``definitions/targets.local.yaml``。target 的 extra 是那边唯一的落点。
+    """
+    target = ctx.context.get("target")
+    extra = getattr(target, "extra", None) if target is not None else None
+    if not isinstance(extra, dict):
+        return {}
+    raw = extra.get("repo_by_arch")
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for arch, path in raw.items():
+        if isinstance(path, str) and path.strip():
+            out[str(arch).strip()] = path.strip().rstrip("/")
+    return out
+
+
+class ArchRepoUnmapped(RuntimeError):
+    """给了 arch 但本地没有对应的代码目录映射。"""
+
+    def __init__(self, arch: str, known: str) -> None:
+        super().__init__(arch)
+        self.arch = arch
+        self.known = known
+
+
+def _resolve_repo(
+    ctx: CapabilityContext, params: dict[str, Any]
+) -> tuple[str | None, str, str, str]:
+    """决定这次在哪个代码目录上干活。
+
+    返回 ``(repo, arch, repo_source, note)``；``repo`` 为 None 表示没得可编。
+
+    顺序：
+      1. 显式 ``params.repo``（调用方钉死的路径，最高优先级）；
+      2. ``params.arch`` 查 ``target.extra.repo_by_arch``（平台代选目录）；
+      3. ``ctx.workdir``（target 的 workdir，老行为）。
+
+    第 2 步查不到**不回落**到 ctx.workdir：workdir 指向某个具体架构（当前是
+    x86h），给 arm 的 bug 编出 x86h 的包，刷上去就是变砖。宁可停下报错。
+    """
+    arch = str(params.get("arch") or "").strip().lower()
+    explicit = str(params.get("repo") or params.get("workspace") or "").strip()
+    explicit = explicit.rstrip("/") if explicit else ""
+    table = _repo_by_arch(ctx)
+
+    if explicit:
+        note = ""
+        mapped = table.get(arch) if arch else None
+        if mapped and mapped != explicit:
+            # 弱校验（V2 §3.4）：只警告不阻塞——人可能有意指定某个副本目录。
+            note = (
+                f"arch={arch} 在 repo_by_arch 里映射到 {mapped}，"
+                f"但本次显式给了 repo={explicit}；按显式路径执行"
+            )
+        return explicit, arch, "explicit", note
+
+    if arch:
+        mapped = table.get(arch)
+        if mapped:
+            return mapped, arch, "arch_map", ""
+        known = ", ".join(sorted(table)) or "（target.extra.repo_by_arch 未配置）"
+        raise ArchRepoUnmapped(arch, known)
+
+    workdir = str(ctx.workdir or "").strip().rstrip("/")
+    return (workdir or None), "", "workdir", ""
+
+
 def _is_repo(runner: ShellRunner, repo: str, timeout: int) -> tuple[bool, str]:
     r = _git_in(runner, repo, "rev-parse --git-dir", timeout=timeout)
     if r.exit_code == _EXIT_WORKDIR_MISSING:
@@ -380,22 +473,45 @@ def _mirror_build_aux(
 
 
 class GitPrepareWorkspaceCapability(BaseCapability):
-    """``git.prepare_workspace``：为一次 run 建立隔离的 worktree。
+    """``git.prepare_workspace``：为一次 run 准备代码工作区。
 
-    in:  {repo, base_ref, run_id?, workspace_key?, worktree_root?, timeout_sec?}
+    in:  {repo?, arch?, base_ref, run_id?, workspace_key?, worktree_root?, mode?}
     out: {workspace, branch, base_commit, worktree: bool, reused, repo_dirty,
-          workspace_dirty, ...}
+          workspace_dirty, arch, repo_source, ...}
+
+    代码目录的选法见 :func:`_resolve_repo`：显式 repo → arch 查表 → workdir。
+
+    两种 ``mode``（V2 §5.1）：
+
+    - ``worktree``（默认）：在 ``<repo>/.worktrees/bugfix-<key>`` 建一棵树，
+      不动主工作区。适合普通仓库。
+    - ``inplace``：直接在 ``<repo>`` 里干活，不建 worktree。pica8 只能用这个：
+      ``build/`` 被 ``.gitignore`` 排除，worktree 里没有那 7.6G 编译缓存，
+      等于每次从零编 3~4 小时；子模块在 worktree 里也是空目录，``build.sh``
+      的 ``cd linux`` 会向上找到主仓库并改坏它的 refspec。
     """
 
     name = "git.prepare_workspace"
 
     def run(self, ctx: CapabilityContext, params: dict[str, Any]) -> CapabilityResult:
-        repo = params.get("repo") or params.get("workspace") or ctx.workdir
+        try:
+            repo, arch, repo_source, repo_note = _resolve_repo(ctx, params)
+        except ArchRepoUnmapped as e:
+            return CapabilityResult.failure(
+                "ARCH_REPO_UNMAPPED",
+                f"arch={e.arch} 在 target.extra.repo_by_arch 里没有对应目录"
+                f"（已配置 {e.known}）。请先在 definitions/targets.local.yaml 的"
+                f"code_linux.extra.repo_by_arch 里补上 {e.arch}，"
+                "或显式传 repo。不回落 workdir 是因为那会编错架构。",
+                retryable=False,
+                arch=e.arch,
+                known_archs=e.known,
+            )
         if not repo:
             return CapabilityResult.failure(
                 "MISSING_REPO",
-                "git.prepare_workspace 缺少 params.repo，且 ctx.workdir 为空；"
-                "请在节点参数里指定代码仓库路径",
+                "git.prepare_workspace 缺少 params.repo，ctx.workdir 也为空；"
+                "请在节点参数里指定代码仓库路径或传 arch",
                 retryable=False,
             )
         repo = str(repo).rstrip("/") or "/"
@@ -428,6 +544,26 @@ class GitPrepareWorkspaceCapability(BaseCapability):
         st = _git_in(runner, repo, "status --porcelain=v1", timeout=timeout)
         if st.ok:
             dirty = bool([ln for ln in st.stdout.splitlines() if ln.strip()])
+
+        mode = str(params.get("mode") or "").strip().lower()
+        if mode not in ("", "auto", "worktree", "inplace"):
+            return CapabilityResult.failure(
+                "INVALID_MODE",
+                f"params.mode={mode!r} 不认识，只支持 worktree / inplace / auto",
+                retryable=False,
+            )
+        if mode in ("", "auto"):
+            # 自动判据用**目录来源**而不是目录名：走了 arch 映射就说明这是
+            # pica8 那套「一架构一份代码」的目录（build/ 被 gitignore、子模块
+            # 由构建脚本初始化），只有这种目录必须 inplace；显式给了 repo 的
+            # 普通仓库仍然开 worktree，保持原行为。
+            mode = "inplace" if repo_source == "arch_map" else "worktree"
+        if mode == "inplace":
+            return self._inplace(
+                ctx, runner, repo, arch, repo_source, repo_note,
+                base_commit=base_commit, base_ref=base_ref, dirty=dirty,
+                strict_clean=_as_flag(params.get("strict_clean")), timeout=timeout,
+            )
 
         # ---- worktree 位置：<repo>/.worktrees/bugfix-<key>（§1.5 原文路径）
         #
@@ -539,6 +675,8 @@ class GitPrepareWorkspaceCapability(BaseCapability):
             "reused": reused,
             "created": created,
             "repo": repo,
+            "arch": arch,
+            "repo_source": repo_source,
             "repo_dirty": dirty,
             "workspace_dirty": workspace_dirty,
             "head_commit": head,
@@ -551,11 +689,17 @@ class GitPrepareWorkspaceCapability(BaseCapability):
         }
         if add_note:
             outputs["note"] = add_note
+        if repo_note:
+            outputs["repo_note"] = repo_note
 
         summary = (
             f"{'复用' if reused else '创建'} worktree {workspace}"
             f"（分支 {branch}，base {base_commit[:12]}）"
         )
+        if arch:
+            summary += f"；架构 {arch}（目录来源 {repo_source}）"
+        if repo_note:
+            summary += f"；注意：{repo_note}"
         if dirty:
             summary += "；注意主工作区有未提交改动，worktree 基线可能不含它们"
         if workspace_dirty:
@@ -572,6 +716,117 @@ class GitPrepareWorkspaceCapability(BaseCapability):
             EvidenceType.LOG,
             summary=f"worktree 准备结果: {workspace}",
             meta={"workspace": workspace, "base_commit": base_commit},
+        )
+        outputs["info_artifact"] = ev.meta["rel_path"]
+        outputs["info_sha256"] = ev.meta["sha256"]
+        return CapabilityResult(ok=True, summary=summary, outputs=outputs, evidence=[ev])
+
+    def _inplace(
+        self,
+        ctx: CapabilityContext,
+        runner: ShellRunner,
+        repo: str,
+        arch: str,
+        repo_source: str,
+        repo_note: str,
+        *,
+        base_commit: str,
+        base_ref: str,
+        dirty: bool,
+        strict_clean: bool,
+        timeout: int,
+    ) -> CapabilityResult:
+        """``mode: inplace``：直接在代码目录里干活，不建 worktree（V2 §5.1）。
+
+        为什么 pica8 必须走这条：``build/`` 被 ``.gitignore`` 排除，worktree 里
+        没有那 7.6G 缓存，每次都要从零编 3~4 小时；子模块在 worktree 里是空目录，
+        ``build.sh`` 的 ``cd linux`` 会向上找到主仓库并改坏它的 refspec。
+        代价是同一目录不能并发——由 ``build-dir`` 设备锁保证（见
+        ``docs/V2_ARCH_ISOLATION_PLAN.md`` §4.4）。
+
+        主工作区脏状态的处理：``git.diff`` 的 ``since`` 是这里的 ``base_commit``，
+        **已经存在的**未提交改动会被算进这次的补丁里。默认不阻塞（与 worktree
+        模式一致：那里也只是上报 ``workspace_dirty``）——inplace 目录天然会被
+        上一轮 attempt 的改动占着，硬拦会让重试完全无法进行。但要把脏文件清单
+        落成输出与证据，让人能判断补丁里混没混进别人的东西。
+        传 ``strict_clean: true`` 时改为硬失败，用于人工确认目录本该干净的场景。
+        """
+        pre_dirty: list[str] = []
+        if dirty:
+            st = _git_in(runner, repo, "status --porcelain=v1", timeout=timeout)
+            if st.ok:
+                pre_dirty = [ln.strip() for ln in st.stdout.splitlines() if ln.strip()]
+        if pre_dirty and strict_clean:
+            return CapabilityResult.failure(
+                "INPLACE_REPO_DIRTY",
+                f"{repo} 有 {len(pre_dirty)} 项未提交改动，inplace 模式下它们会混进本次补丁："
+                f"{pre_dirty[:10]}。请先提交/暂存，或去掉 strict_clean",
+                retryable=False,
+                repo=repo,
+                dirty=True,
+                pre_dirty_files=pre_dirty,
+            )
+
+        head = _rev_parse(runner, repo, "HEAD", timeout=timeout)
+        if not head:
+            return CapabilityResult.failure(
+                "WORKSPACE_UNREADABLE",
+                f"{repo} 无法解析 HEAD，目录可能已损坏",
+                retryable=False,
+            )
+        br = _git_in(runner, repo, "rev-parse --abbrev-ref HEAD", timeout=timeout)
+        branch = br.stdout.strip().splitlines()[-1].strip() if br.ok and br.stdout.strip() else ""
+        if not branch or branch == "HEAD":
+            return CapabilityResult.failure(
+                "DETACHED_HEAD",
+                f"{repo} 处于 detached HEAD，inplace 模式无法确定分支；"
+                "pica8 的构建脚本用分支名拼镜像文件名，必须在一个具体分支上",
+                retryable=False,
+                repo=repo,
+                head_commit=head,
+            )
+
+        outputs = {
+            "workspace": repo,
+            "branch": branch,
+            "base_commit": base_commit,
+            "base_ref": base_ref,
+            "worktree": False,
+            "mode": "inplace",
+            "reused": True,
+            "created": False,
+            "repo": repo,
+            "arch": arch,
+            "repo_source": repo_source,
+            "repo_dirty": dirty,
+            "workspace_dirty": dirty,
+            "pre_dirty_files": pre_dirty,
+            "head_commit": head,
+            "submodules": [],
+            "submodules_ok": True,
+            "submodule_note": "inplace 模式不初始化子模块（主工作区本来就有）",
+            "build_aux": [],
+            "build_aux_ok": True,
+            "build_aux_note": "inplace 模式不镜像 autotools 辅助脚本（主工作区本来就有）",
+        }
+        if repo_note:
+            outputs["repo_note"] = repo_note
+
+        summary = f"直接在 {repo} 上工作（inplace，分支 {branch}，base {base_commit[:12]}）"
+        if arch:
+            summary += f"；架构 {arch}（目录来源 {repo_source}）"
+        if repo_note:
+            summary += f"；注意：{repo_note}"
+        if dirty:
+            summary += "；注意该目录有未提交改动，collect_diff 会把它们算进本次补丁"
+
+        ev = self.save_text(
+            ctx,
+            "git_workspace.json",
+            json.dumps(outputs, ensure_ascii=False, indent=2) + "\n",
+            EvidenceType.LOG,
+            summary=f"inplace 工作区: {repo}",
+            meta={"workspace": repo, "base_commit": base_commit, "mode": "inplace"},
         )
         outputs["info_artifact"] = ev.meta["rel_path"]
         outputs["info_sha256"] = ev.meta["sha256"]

@@ -715,12 +715,12 @@ class BuildRunCapability(BaseCapability):
             base_dir=base_dir,
             job_name=job_name,
             timeout=min(timeout, 120),
+            env=env,
         )
         if err:
             return CapabilityResult.failure(
                 "BG_SUBMIT_FAILED", err, retryable=True, **cache_info, **link_info
             )
-        handle["env"] = env
         handle["artifact_globs"] = _as_glob_list(params.get("artifact_globs"))
         handle["timeout_sec"] = timeout
         handle["started_at"] = _utcnow()
