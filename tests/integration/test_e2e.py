@@ -78,7 +78,7 @@ BUG: dict[str, Any] = {
     "regression_suite": "smoke",
 }
 
-#: 生产定义里的 16 个节点，顺序必须与此完全一致（防止定义被误改）。
+#: 生产定义里的 17 个节点，顺序必须与此完全一致（防止定义被误改）。
 EXPECTED_ORDER = [
     "intake",
     "resolve_device",
@@ -91,6 +91,7 @@ EXPECTED_ORDER = [
     "build_params",
     "build",
     "deploy",
+    "capture_initial_config",
     "verify_fix",
     "regression",
     "report",
@@ -287,6 +288,14 @@ def _make_fake_shell(state: dict[str, list], config: dict[str, Any]) -> type:
                 return res(0, "")
             if "show version" in text:
                 return res(0, "PICOS version 4.5.1\n")
+            # capture_initial_config：部署后抓设备基线（只读，configure 空跑后 exit discard）
+            if "display set" in text:
+                return res(
+                    0,
+                    "admin@SW1> show | display set\n"
+                    "set system hostname SW1\n"
+                    "set interface gigabit-ethernet te-1/1/1.1\n",
+                )
 
             # --- 5. test.run：suite 分别为 pytest 与 smoke
             if "smoke" in text:
@@ -520,6 +529,7 @@ def test_full_workflow_reaches_waiting_for_review(
             "collect_diff",
             "build",
             "deploy",
+            "capture_initial_config",
             "verify_fix",
             "regression",
             "report",
@@ -586,6 +596,39 @@ def test_full_workflow_reaches_waiting_for_review(
         )
         assert diff_output["patch_artifact"] in markdown, (
             f"报告未引用补丁证据 {diff_output['patch_artifact']}"
+        )
+
+        # 初始配置（用户 m01529 第 9 条）：部署后、自测前必须抓一次设备基线，
+        # 且两份报告都要能看到。以前没有任何节点接 switch.picos，报告只能从
+        # 自测过程反推现场。
+        initial_rows = _node_runs(detail, "capture_initial_config")
+        assert [r["status"] for r in initial_rows] == ["SUCCEEDED"], [
+            (r["iteration"], r["status"]) for r in initial_rows
+        ]
+        initial_output = initial_rows[-1]["output"] or {}
+        observed = str(initial_output.get("observed") or "")
+        assert "set system hostname SW1" in observed, (
+            f"初始配置未抓到设备回显，实际 {observed!r}"
+        )
+        assert "### 7.1 初始配置" in markdown, (
+            f"过程报告没有初始配置段，摘要: {markdown[-600:]!r}"
+        )
+        assert "set system hostname SW1" in markdown, (
+            "过程报告的初始配置段没有内容"
+        )
+        summary_rows = _node_runs(detail, "summary")
+        summary_path = rt.artifact_root / (
+            (summary_rows[-1]["output"] or {}).get("markdown_artifact_id") or ""
+        )
+        summary_md = summary_path.read_text(encoding="utf-8")
+        assert "### 初始配置" in summary_md, (
+            f"修复总结没有初始配置段，摘要: {summary_md[-600:]!r}"
+        )
+        assert summary_md.index("### 初始配置") < summary_md.index("### 自测过程"), (
+            "初始配置必须排在自测过程之前"
+        )
+        assert "set system hostname SW1" in summary_md, (
+            "修复总结的初始配置段没有内容"
         )
 
         # 设备锁（设计 §1.8）：reproduce/deploy/verify_fix/regression 都声明了
@@ -848,12 +891,12 @@ def test_gate_blocks_when_test_not_run(tmp_path: Path, shell: ShellHarness) -> N
 # --------------------------------------------------------------------------
 
 
-def test_workflow_definition_has_16_nodes_in_order() -> None:
+def test_workflow_definition_has_17_nodes_in_order() -> None:
     wf, raw = load_workflow_def(DEFINITION_PATH)
 
     assert wf.id == "bug_fix", wf.id
     assert isinstance(raw, str) and raw.strip(), "load_workflow_def 应返回原始 YAML 文本"
-    assert len(wf.node_order) == 16, f"节点数期望 16，实际 {len(wf.node_order)}：{wf.node_order}"
+    assert len(wf.node_order) == 17, f"节点数期望 17，实际 {len(wf.node_order)}：{wf.node_order}"
     assert list(wf.node_order) == EXPECTED_ORDER, (
         f"节点顺序被改动，实际 {list(wf.node_order)}"
     )

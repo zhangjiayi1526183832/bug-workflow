@@ -51,6 +51,35 @@ _MAX_TOTAL_LINES = 400
 _RE_PROMPT_LINE = re.compile(r"^admin@\S+\s*[>#]\s*\S")
 
 
+#: 「初始配置」段最多多少行。设备配置动辄几百行，整段贴进来会把自测过程挤到
+#: 报告末尾；超出后截断并指向产物，而不是静默丢。
+_MAX_INITIAL_CONFIG_LINES = 200
+
+
+def _render_initial_config(initial: Any) -> str:
+    """把部署后、自测前的设备配置渲染成「初始配置」段。
+
+    用户的要求是报告里先给「自测开始前设备是什么样」，再给自测过程——
+    缺了这一段，读报告的人只能从过程里反推现场。
+
+    取不到时明写缺什么、怎么补：留空会让人误以为设备本来就是无配置。
+    """
+    text = str(initial or "").strip("\n")
+    if not text.strip():
+        return (
+            "**缺失**：本次没有取到设备初始配置。"
+            "需要补充：确认 bug_input 给了 device 或 device_host 后重跑 "
+            "capture_initial_config 节点，或手工贴上 `show | display set` 的输出。"
+        )
+    body = text.split("\n")
+    if len(body) > _MAX_INITIAL_CONFIG_LINES:
+        omitted = len(body) - _MAX_INITIAL_CONFIG_LINES
+        body = body[:_MAX_INITIAL_CONFIG_LINES] + [
+            f"（其余 {omitted} 行省略，完整输出见 capture_initial_config 的产物）"
+        ]
+    return "\n".join(["```text", *body, "```"])
+
+
 def _render_steps(verify: dict[str, Any], regression: dict[str, Any]) -> str:
     """把 verify / regression 节点里的设备会话渲染成「自测过程」。
 
@@ -174,6 +203,7 @@ def render_summary(b: dict[str, Any]) -> str:
     verify = b.get("verify") or {}
     regression = b.get("regression") or {}
     repo = b.get("repo") or {}
+    initial_config = b.get("initial_config") or ""
 
     bug_id = _s(inp.get("bug_id"), "未知")
     now = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
@@ -287,6 +317,10 @@ def render_summary(b: dict[str, Any]) -> str:
     A(f"- 回归判定：{reg_verdict}")
     A(f"- diff 统计：{_s(stat, '缺失')}")
     A(f"- patch sha256：{_s(patch_sha, '缺失')}")
+    A("")
+    A("### 初始配置")
+    A("")
+    A(_render_initial_config(initial_config))
     A("")
     A("### 自测过程")
     A("")

@@ -189,7 +189,20 @@ Git 实算结果：相对 `{{ diff.since }}` **无改动**。若 Agent 声称改
 
 ## 7. 验证与回归
 
-### 7.1 修复验证
+### 7.1 初始配置
+
+{% if initial_config %}
+自测开始前设备上的配置（`show | display set`）：
+
+```text
+{{ initial_config }}
+```
+{% else %}
+**缺失**：本次没有取到设备初始配置。需要补充：确认 bug_input 给了 device 或 device_host
+后重跑 capture_initial_config 节点，或手工贴上 `show | display set` 的输出。
+{% endif %}
+
+### 7.2 修复验证
 
 {% if verify %}
 - **判定**：{{ verify.verdict or '缺失' }}
@@ -203,7 +216,7 @@ Git 实算结果：相对 `{{ diff.since }}` **无改动**。若 Agent 声称改
 **缺失**：未取得验证结果。按 V1 §9，验证未通过或无法判定时本缺陷**不得**进入待审查状态。
 {% endif %}
 
-### 7.2 回归
+### 7.3 回归
 
 {% if regression %}
 - **判定**：{{ regression.verdict or '缺失' }}

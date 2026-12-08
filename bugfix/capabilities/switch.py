@@ -2288,6 +2288,11 @@ class SwitchPicosCap(BaseCapability):
         stop_code = ""
         stop_note = ""
         failed_notes: list[str] = []
+        # 只读调用的原始输出。以前只留在 evidence 文件里，调用方要拿「看到了什么」
+        # 只能去翻 artifacts；报告要「先给初始配置、再给过程」，就需要一个能直接
+        # 插进模板的字段（用户 m01529 第 9 条）。写操作不收集：那份内容在
+        # before/after 快照与 diff 里已经有了，重复一份只会让 outputs 变大。
+        observed_parts: list[str] = []
 
         for index, block in enumerate(blocks, start=1):
             script = build_picos_script(
@@ -2384,6 +2389,8 @@ class SwitchPicosCap(BaseCapability):
 
             applied_blocks += 1
             applied_commands += len(block["commands"])
+            if not has_write:
+                observed_parts.append(result.combined())
             if any(
                 c.lower() == "commit" or c.lower().startswith("commit ")
                 for c in block["commands"]
@@ -2513,6 +2520,8 @@ class SwitchPicosCap(BaseCapability):
             # 「跳过后继续跑」——两者对设备的影响完全不同，必须机器可读。
             "failed_blocks": len(failed_notes),
             "stop_on_error": stop_on_error,
+            # 只读调用拿回来的原文（写操作为空串）。报告拿它当「初始配置」段。
+            "observed": "\n".join(p for p in observed_parts if p.strip()),
         }
 
         if stop_code:

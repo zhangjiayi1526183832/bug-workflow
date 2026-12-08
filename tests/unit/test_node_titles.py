@@ -29,7 +29,7 @@ from bugfix.runtime import Runtime
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PRODUCTION_YAML = REPO_ROOT / "definitions" / "bug_fix.yaml"
 
-#: 生产定义里 16 个节点的中文名。写死是故意的：这是给用户看的文案，
+#: 生产定义里 17 个节点的中文名。写死是故意的：这是给用户看的文案，
 #: 改动应该是显式决定，不该被「跟着实现一起改」的断言放过。
 EXPECTED_TITLES = {
     "intake": "接收 Bug 信息",
@@ -43,6 +43,7 @@ EXPECTED_TITLES = {
     "build_params": "查询编译参数",
     "build": "编译镜像",
     "deploy": "部署到设备",
+    "capture_initial_config": "抓初始配置",
     "verify_fix": "验证修复",
     "regression": "回归测试",
     "report": "生成过程报告",
@@ -91,7 +92,7 @@ def _production_wf():
 
 
 def test_every_production_node_has_a_chinese_title():
-    """16 个节点一个都不能漏——漏一个界面上就出现一个英文格。"""
+    """17 个节点一个都不能漏——漏一个界面上就出现一个英文格。"""
     wf = _production_wf()
     missing = [k for k in wf.node_order if not wf.nodes[k].title]
     assert missing == [], f"这些节点没有中文名: {missing}"

@@ -39,13 +39,15 @@ tools/               环境变量文档生成器、提交守卫、实验室脚�
 
 ## 工作流长什么样
 
-16 个节点，其中 3 个是 Agent 节点（交给 Agent 处理），4 个挂了强制门禁：
+17 个节点，其中 3 个是 Agent 节点（交给 Agent 处理），4 个挂了强制门禁：
 
 ```
 intake → resolve_device → prepare_repo → ┌─ analyze ─┐ → plan_fix → apply_fix → collect_diff
                                          │ reproduce │                                ↓
                                          └─ 循环 ────┘            build_params → build → deploy
-                                                                                  ↓         ↓
+                                                                                  ↓
+                                                                    capture_initial_config
+                                                                                  ↓
                                                                     verify_fix → regression → report
                                                                                   ↓
                                                           summary → handoff
@@ -62,6 +64,7 @@ intake → resolve_device → prepare_repo → ┌─ analyze ─┐ → plan_fi
 | `build_params` | 平台 | 查 `picos-build-params` skill，型号 → `./build.sh s5860` 与产物名 |
 | `build` | 平台 | 在编译机上跑 `build_command`；换平台时清跨平台缓存 |
 | `deploy` | 平台 | 默认 `pull`（设备自己拉包）；给了 `upgrade_cmd` 就走刷机 + 等重启 |
+| `capture_initial_config` | 平台 | 抓自测开始前的设备配置（只读 `show \| display set`），进两份报告；失败不拦 run |
 | `verify_fix` / `regression` | 平台 | 跑测试命令，结果必须匹配 pytest 汇总行格式 |
 | `report` | 平台 | 过程报告（复现/门禁/未验证项） |
 | `summary` | 平台 | 交付报告，按 `picos-bug-summary` 的四段式 |

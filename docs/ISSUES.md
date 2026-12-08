@@ -7220,6 +7220,51 @@ ssh 与 `bash -lc`，而 `/etc/profile` 会把 `PATH` 重置成默认值——�
 `docker exec -e MAKEFLAGS=-j40 -e CCACHE_DIR=...` 确认 `-e` 能存活、`bash -lc`
 不会把它吃掉。
 
+## ISSUE-REPORT-INITIAL-CONFIG-1：报告只有自测过程，没有「自测开始前设备是什么样」
+
+| 项 | 内容 |
+| --- | --- |
+| 位置 | `definitions/bug_fix.yaml`（新增 `capture_initial_config`）、`bugfix/engine/engine.py`（`_on_failure` 的 `continue` 分支） |
+| 严重度 | 中（报告读起来像「改完就好了」；现场被 deploy 刷过，事后无法还原基线） |
+| 发现者 | lead（用户 m01529 第 9 条） |
+| 状态 | **已实现**（新增只读节点 + 引擎 `on_exhausted: continue` + 两处渲染） |
+
+**现象**：整条定义里有 16 个节点，**没有任何一个接 `switch.picos`**。报告第五节
+只有「自测过程」，读者只能从过程里的 `show` 反推自测开始前的配置；而 deploy
+已经把设备刷成新镜像，事后不可追溯。
+
+**为什么不是「再加一个能力节点」这么简单**：抓基线失败的原因通常是环境问题
+（设备没填、ssh 不通、重启中），不是缺陷本身。按默认的 `on_exhausted:
+pause_for_human`，一次连不上就把整条 run 停在等人——为了一个「有更好、没有也
+能交付」的产物付出这种代价不合适。所以需要引擎真的支持 `continue`。
+
+**修法**（三处，缺一处就不成立）：
+
+1. `definitions/bug_fix.yaml`：在 `deploy` 与 `verify_fix` 之间插入
+   `capture_initial_config`，`capability: switch.picos`，`on_exhausted: continue`，
+   只发 `show | display set`，`snapshot: false`。`when` 判的是
+   `nodes.resolve_device.output.mgmt_ip != null or inputs.device_host != null`——
+   判 `inputs.device` 会漏掉「只给了地址」的输入，也会让纯解析失败的 run 白连一次。
+2. `bugfix/engine/engine.py` 的 `_on_failure`：`on_exhausted == "continue"` 时
+   **保持节点 FAILED**（报告要能区分「取不到」与「取到了但为空」），只记
+   `node.continued_on_failure` 事件，然后 `_set_current` 按线性顺序前进。不能用
+   `_advance_pc`：该节点若落在循环体末尾，伪造成「循环体走完」会回跳入口
+   （与 `when` 跳过同一个坑，见 `ISSUE-SKIP-ATTEMPT-1`）。
+3. `bugfix/engine/engine.py` 的 `_poll_external`：`_on_failure` 返回 None 有两种
+   含义（「可重试，重投」与「continue 已放行」），必须看指针有没有过本节点来
+   分流。少了这一步，后台节点走 continue 会回头再提交一份，超过 `max_attempts`
+   后无限重投。
+
+渲染侧：`bugfix/capabilities/summary.py` 新增 `_render_initial_config()`
+（`### 初始配置` 排在 `### 自测过程` 之前，超 200 行截断并指向产物）；
+`report/bug_fix.md` 新增 `### 7.1 初始配置`，原 7.1/7.2 顺延为 7.2/7.3。
+取不到时**不**写空白，写「缺失 + 需要补充什么」。
+
+**验证**：`tests/unit/test_continue_on_failure.py`（5 例：run 不被拦住、节点仍是
+FAILED、事件留痕、`when` 为假仍然跳过、后台节点不重复提交；把
+`_poll_external` 的分流改写成 `if False and ...` 后该例立刻失败，证明断言有效）；
+`tests/integration/test_e2e.py` 端到端断言初始配置进了两份报告且排在自测过程前。
+
 ## 仍未处理（记录在案，未纳入本轮）
 
 以下是本轮**确认未动**的项，原因写在各条正文里，不在这里重复：

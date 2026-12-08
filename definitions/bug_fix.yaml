@@ -80,6 +80,7 @@ order:
   - build_params
   - build
   - deploy
+  - capture_initial_config
   - verify_fix
   - regression
   - report
@@ -385,7 +386,34 @@ nodes:
       reconnect_wait_sec: "{{ inputs.reconnect_wait_sec }}"
       reconnect_attempts: "{{ inputs.reconnect_attempts }}"
 
-  # 10. 修复验证。必须过门禁（V1 §4：验证节点不可省）
+  # 10. 抓初始配置：部署完成、自测开始前的设备基线。
+  #
+  # 只读（show | display set），不动设备，所以不需要 dry_run/confirm；
+  # switch.picos 的 dry_run 与端口 up 前置校验都只对写命令生效。
+  #
+  # 失败不拦 run：取不到基线是遗憾，不是缺陷——报告里明写「未取到」，
+  # 人还能补救（补跑本节点或手工贴一份）。为这个卡住整条链，代价远大于收益。
+  capture_initial_config:
+    title: "抓初始配置"
+    type: capability
+    capability: switch.picos
+    timeout_sec: 300
+    max_attempts: 1
+    on_exhausted: continue
+    # 两个地址来源都没有时连不上，跳过并留原因，而不是拿 target 里的占位地址
+    # 去连、然后报一个「认证失败」。
+    when: "nodes.resolve_device.output.mgmt_ip != null or inputs.device_host != null"
+    params:
+      target: device_picos
+      # resolve_device 查过拓扑的地址优先；它被跳过时回落到人填的 device_host。
+      target_host: "{{ nodes.resolve_device.output.mgmt_ip | default(inputs.device_host) }}"
+      target_device: "{{ inputs.device }}"
+      commands:
+        - "show | display set"
+      snapshot: false
+      require_ports_up: false
+
+  # 11. 修复验证。必须过门禁（V1 §4：验证节点不可省）
   #
   # 测试命令在控制机上执行，由测试脚本自己连设备（用户 2026-11-27 的决定）。
   # 所以这里把设备地址通过环境变量交给脚本，而不是靠人把 IP 硬写进命令里——
@@ -407,7 +435,7 @@ nodes:
         BUGFIX_DEVICE: "{{ inputs.device }}"
         BUGFIX_DEVICE_HOST: "{{ nodes.resolve_device.output.mgmt_ip }}"
 
-  # 11. 回归。必须过门禁（V1 §4：回归节点不可省）
+  # 12. 回归。必须过门禁（V1 §4：回归节点不可省）
   regression:
     title: "回归测试"
     type: capability
@@ -422,7 +450,7 @@ nodes:
         BUGFIX_DEVICE: "{{ inputs.device }}"
         BUGFIX_DEVICE_HOST: "{{ nodes.resolve_device.output.mgmt_ip }}"
 
-  # 12. 生成报告
+  # 13. 生成报告
   report:
     title: "生成过程报告"
     type: capability
@@ -439,6 +467,7 @@ nodes:
         deploy: "{{ nodes.deploy.output }}"
         verify: "{{ nodes.verify_fix.output }}"
         regression: "{{ nodes.regression.output }}"
+        initial_config: "{{ nodes.capture_initial_config.output.observed }}"
         repro: "{{ nodes.reproduce.output }}"
         # 模板第 9 节只列「字段缺失」，不列「结论上的不确定」（例如实验室拓扑
         # 复现不出该缺陷时，verify 的 pass 只证明没引入回退）。这类话必须由
@@ -447,9 +476,7 @@ nodes:
         # 这里给的值与缺失项合并后一起渲染。
         unverified: "{{ inputs.unverified }}"
 
-  # 13. 交付：保留修改，不 commit / 不 push / 不 merge（V1 §4、§14）
-  #     这是 noop 节点，它的存在让 _finalize 时 current_node 落在明确的交付点上。
-  # 15. 修复总结（picos-bug-summary 格式）。用户 m14591 要求每轮都出这份。
+  # 14. 修复总结（picos-bug-summary 格式）。用户 m14591 要求每轮都出这份。
   #     与上一步 report.generate 的分工：那个是过程报告（复现/门禁/未验证项），
   #     这个是交付报告（问题描述/根因/影响范围/引入影响），供归档与代码审查。
   summary:
@@ -466,8 +493,9 @@ nodes:
         verify: "{{ nodes.verify_fix.output }}"
         regression: "{{ nodes.regression.output }}"
         repo: "{{ nodes.prepare_repo.output }}"
+        initial_config: "{{ nodes.capture_initial_config.output.observed }}"
 
-  # 16. 交付：把 worktree 路径摆在最后一屏（用户 m14591 第 3 条：好去提交）。
+  # 15. 交付：把 worktree 路径摆在最后一屏（用户 m14591 第 3 条：好去提交）。
   #     仍然是「保留修改、不 commit」，只是把「去哪儿提交」显式写出来。
   handoff:
     title: "交付与收尾"

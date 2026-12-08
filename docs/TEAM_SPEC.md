@@ -178,9 +178,9 @@ cd /mnt/d/dsh-workspace/bug-workflow
 见 `definitions/bug_fix.yaml`。你的能力名必须和里面 `capability:` 字段完全一致，
 否则加载时 `RegistryError`。
 
-**当前是一份 16 节点的定义**（`definitions/bug_fix.yaml`，`nodes:` 下 16 项），
-其中 13 个节点挂了 `capability:`（`test.run` 被 `verify_fix` 与 `regression` 共用，
-所以是不同的 12 个能力名），另有 3 个是纯 Agent 节点（`analyze` / `plan_fix` /
+**当前是一份 17 节点的定义**（`definitions/bug_fix.yaml`，`nodes:` 下 17 项），
+其中 14 个节点挂了 `capability:`（`test.run` 被 `verify_fix` 与 `regression` 共用，
+所以是不同的 13 个能力名），另有 3 个是纯 Agent 节点（`analyze` / `plan_fix` /
 `apply_fix`，靠 `instructions` 交给人或模型，没有 `capability:`）：
 
 | # | 节点 | 能力 | 备注 |
@@ -196,13 +196,14 @@ cd /mnt/d/dsh-workspace/bug-workflow
 | 9 | `build_params` | `build.params` | |
 | 10 | `build` | `build.run` | `background: true`，run 转 `WAITING_FOR_EXTERNAL` |
 | 11 | `deploy` | `deploy.run` | |
-| 12 | `verify_fix` | `test.run` | |
-| 13 | `regression` | `test.run` | |
-| 14 | `report` | `report.generate` | |
-| 15 | `summary` | `report.summary` | |
-| 16 | `handoff` | `handoff.report` | |
+| 12 | `capture_initial_config` | `switch.picos` | 只读抓基线；`on_exhausted: continue` |
+| 13 | `verify_fix` | `test.run` | |
+| 14 | `regression` | `test.run` | |
+| 15 | `report` | `report.generate` | |
+| 16 | `summary` | `report.summary` | |
+| 17 | `handoff` | `handoff.report` | |
 
-所以**必须实现（被当前定义实际调用）的 12 个能力**是：
+所以**必须实现（被当前定义实际调用）的 13 个能力**是：
 
 ```
 intake.normalize
@@ -217,9 +218,10 @@ test.run
 report.generate
 report.summary
 handoff.report
+switch.picos
 ```
 
-注册表里另有 18 个能力没有生产调用方，属于「能力可独立调用」（V1.1 §11-4）的
+注册表里另有 17 个能力没有生产调用方，属于「能力可独立调用」（V1.1 §11-4）的
 示例或留给后续节点用。以 `list_capabilities()` 的实际输出为准（当前共 30 个），
 不要照抄本节快照：
 
@@ -229,7 +231,7 @@ diag.collect          git.list_changed      git.status
 inventory.find        inventory.for_arch    inventory.load
 inventory.validate    net.capture           net.exec
 net.show              switch.configure      switch.gdb
-switch.picos          switch.snapshot       validation.evaluate
+switch.snapshot       validation.evaluate
 ```
 
 查当前值：

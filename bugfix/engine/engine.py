@@ -828,6 +828,15 @@ class Engine:
         if outcome is not None:
             return outcome
 
+        # on_exhausted=continue 也会返回 None（表示「别停」），但它已经把指针
+        # 推过了本节点。若不在这里分流，下面会再开一个 attempt 重提后台任务，
+        # 超过 max_attempts 后无限重投。
+        if self._require_run(run_id)["current_node"] == node.key:
+            self.store.set_run_status(
+                run_id, RunStatus.RUNNING, event_payload={"node_key": node.key}
+            )
+            return self.advance(run_id)
+
         # 可重试：开新的 attempt 行，再提交一次（清掉旧句柄）。
         attempt = int(nr["attempt"]) + 1
         run = self._require_run(run_id)
@@ -1338,7 +1347,18 @@ class Engine:
         return value if value > 0 else 0.0
 
     def _resolve_target(self, run: dict[str, Any], params: dict[str, Any]) -> TargetDef | None:
-        """按 params.target → 节点默认 → 第一个 target 的顺序解析。"""
+        """按 params.target → 节点默认 → 第一个 target 的顺序解析。
+
+        ``target_host`` / ``target_device`` 允许同一个 target 定义连到不同的机器，
+        与 ``verify_host`` / ``verify_device`` 是同一套思路，区别只在**作用于哪条
+        通道**：``verify_*`` 只覆盖 ``__verify_runner__``（deploy 里跑在设备上的那条），
+        ``target_*`` 覆盖主通道 ``__runner__``。
+
+        为什么需要后者：实验室六台同型号机器共用 ``device_picos`` 一份定义（登录
+        方式、账号、login_shell 全一样，只有地址不同）。只读节点（如抓初始配置）
+        既要连对机器、又用不上 deploy 那种「控制机 + 设备」双通道，没有这对参数
+        就只能永远连 target 里写死的那台。
+        """
         key = params.get("target") or (self.wf.defaults or {}).get("target")
         if not key and self.wf.targets:
             key = next(iter(self.wf.targets))
@@ -1346,7 +1366,29 @@ class Engine:
             return None
         if key not in self.wf.targets:
             raise EngineError(f"target {key!r} 未在定义中声明")
-        return self.wf.targets[key]
+        target = self.wf.targets[key]
+
+        host = params.get("target_host")
+        if isinstance(host, str) and host.strip():
+            target = replace(target, host=host.strip())
+
+        device_name = params.get("target_device")
+        if isinstance(device_name, str) and device_name.strip():
+            creds = (target.extra or {}).get("device_credentials")
+            if isinstance(creds, dict) and creds:
+                patch = creds.get(device_name.strip())
+                if not isinstance(patch, dict):
+                    # 与 verify_device 同一取舍：配了按机器区分的凭据表却没这台，
+                    # 静默回落到共享密码就会拿 A 机密码连 B 机。
+                    raise EngineError(
+                        f"target {key!r} 的 extra.device_credentials 里没有"
+                        f"设备 {device_name.strip()!r}（已配置 {sorted(creds)}）；"
+                        "静默回落会拿别的机器的密码去连，报出来的却是认证失败"
+                    )
+                merged = dict(target.extra or {})
+                merged.update(patch)
+                target = replace(target, extra=merged)
+        return target
 
     def _interpolated_params(
         self, run: dict[str, Any], node: NodeDef
@@ -1670,6 +1712,18 @@ class Engine:
                 run_id, node_run_id, "node_failed", message, detail
             )
             return RunOutcome(run_id, RunStatus.WAITING_FOR_HUMAN.value, node.key, message)
+
+        if on_ex == "continue":
+            # 节点状态保持 FAILED（它确实失败了，报告里要能看出这一段是
+            # 「取不到」而不是「取到了但为空」）；只把「已按 continue 放行」
+            # 记成事件，再按线性顺序前进。不走 _advance_pc：该节点若是循环体
+            # 末节点，伪造成「循环走完」会回跳入口。
+            self.store.append_event(
+                run_id, "node.continued_on_failure", detail, node_key=node.key,
+                iteration=iteration,
+            )
+            self._set_current(run_id, node.key)
+            return None
 
         self._fail(run_id, node_run_id, node.key, message, detail)
         return RunOutcome(run_id, RunStatus.FAILED.value, node.key, message)
