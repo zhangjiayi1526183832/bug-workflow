@@ -36,6 +36,35 @@ def _bullets(items: Any, empty: str) -> str:
     return "\n".join(f"- {x}" for x in items)
 
 
+_IMPACT_TEXT = {
+    "none": "无影响",
+    "low": "低",
+    "medium": "中",
+    "high": "高",
+}
+
+
+def _side_effect_bullets(items: Any) -> str:
+    """渲染 plan.side_effects：每条都要带影响判定与理由，空数组当缺失处理。"""
+    if not isinstance(items, (list, tuple)) or not items:
+        return _missing("副作用评估", "重跑 plan_fix 节点，在 side_effects 里逐条评估")
+
+    rendered: list[str] = []
+    for item in items:
+        if isinstance(item, dict):
+            behavior = str(item.get("behavior") or "（未说明波及面）")
+            impact = _IMPACT_TEXT.get(str(item.get("impact") or ""), "未判定")
+            reason = str(item.get("reason") or "（未说明依据）")
+            line = f"- {behavior} · 影响：{impact} — {reason}"
+            check = item.get("check")
+            if check:
+                line += f"（验证：{check}）"
+            rendered.append(line)
+        else:
+            rendered.append(f"- {item}")
+    return "\n".join(rendered)
+
+
 #: 「自测过程」整节最多多少行。一次修 bug 会在设备上敲几十条命令，
 #: 全贴上报告就是几百行，读者找不到「修好没修好」那几行。超出后保留头尾、
 #: 省略中间并注明去哪看全文，不静默丢。
@@ -238,6 +267,7 @@ def render_summary(b: dict[str, Any]) -> str:
 
     scope_bullets = _bullets(plan.get("regression_scope"), "（未给出回归范围）")
     rejected = _bullets(plan.get("alternatives_rejected"), "（未记录否决方案）")
+    side_effects = _side_effect_bullets(plan.get("side_effects"))
 
     verdict = verify.get("verdict") or "未运行"
     reg_verdict = regression.get("verdict") or "未运行"
@@ -308,6 +338,10 @@ def render_summary(b: dict[str, Any]) -> str:
     A("**考虑过但否决的方案**：")
     A("")
     A(rejected)
+    A("")
+    A("**副作用评估**：")
+    A("")
+    A(side_effects)
     A("")
     A("---")
     A("")

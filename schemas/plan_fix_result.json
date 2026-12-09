@@ -1,9 +1,9 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "plan_fix 节点的 Agent 结果",
-  "description": "修复方案的结构化契约。设计要求：每个改动点都要说明依据与影响面（V1 §4：协议行为变化必须给出改前/改后对照）。",
+  "description": "修复方案的结构化契约。设计要求：每个改动点都要说明依据与影响面（V1 §4：协议行为变化必须给出改前/改后对照）；除修掉根因外还必须逐条评估这次改动会波及的其它行为（side_effects），确认无影响也要显式写明依据。",
   "type": "object",
-  "required": ["changes", "rationale"],
+  "required": ["changes", "rationale", "side_effects"],
   "properties": {
     "rationale": {
       "type": "string",
@@ -61,6 +61,37 @@
       "type": "array",
       "items": { "type": "string" },
       "description": "考虑过但否决的方案及否决理由"
+    },
+    "side_effects": {
+      "type": "array",
+      "minItems": 1,
+      "description": "这次改动可能波及的其它行为，逐条列出（共用同一函数/表项/默认值的调用方、相邻协议场景、边界配置）。确认没有其它影响也必须写一条 impact=none 并说明依据——空数组会被 schema 拒绝。",
+      "items": {
+        "type": "object",
+        "required": ["behavior", "impact", "reason"],
+        "properties": {
+          "behavior": {
+            "type": "string",
+            "minLength": 1,
+            "description": "可能被波及的行为/调用方/共用路径（file:line 或协议场景）"
+          },
+          "impact": {
+            "type": "string",
+            "enum": ["none", "low", "medium", "high"],
+            "description": "波及后果的严重度；确认无影响写 none"
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "description": "为什么会被波及 / 为什么判定无影响（依据要能核验）"
+          },
+          "check": {
+            "type": "string",
+            "description": "怎么验证它没被破坏（回归项或命令）"
+          }
+        },
+        "additionalProperties": true
+      }
     }
   },
   "additionalProperties": true

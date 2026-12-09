@@ -185,6 +185,17 @@ Git 实算结果：相对 `{{ diff.since }}` **无改动**。若 Agent 声称改
 **未产生代码改动**{% if applied and applied.reason %}：{{ applied.reason }}{% endif %}。需要补充：确认是否要人工修改。
 {% endif %}
 
+{% if plan.side_effects %}
+### 副作用评估
+
+修复根因之外，这次改动可能波及的其它行为（含「确认无影响」的判断）：
+
+{% for s in plan.side_effects %}
+- **{{ s.behavior }}** · 影响：{{ s.impact }} — {{ s.reason }}{% if s.check %}
+  - 验证：{{ s.check }}{% endif %}
+{% endfor %}
+{% endif %}
+
 ---
 
 ## 7. 验证与回归

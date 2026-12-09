@@ -300,7 +300,7 @@ bugfix_list_artifacts(run_id)           → 报告、补丁、构建产物、拓
 
 ```
 analyze    → {root_cause, confidence, needs_repro, suspected_files, ...}
-plan_fix   → {changes: [{file, intent, before, after}], risk, alternatives_rejected}
+plan_fix   → {changes: [{file, intent, before, after}], risk, alternatives_rejected, side_effects}
 apply_fix  → {applied, files_changed, committed: false}
 ```
 

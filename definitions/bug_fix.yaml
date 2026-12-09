@@ -221,6 +221,10 @@ nodes:
       4. 有更简单但不显然的做法（否决过别的方案）写进 alternatives_rejected，
          并说明否决理由——审查者会看这一段。
       5. 方案要能被下一步的 apply_fix 直接执行，不要把「先调研一下」写进 changes。
+      6. 除了修掉这条 bug，还要逐条说清这次改动会不会碰到别的行为：共用同一函数 /
+         表项 / 默认值的其它调用方、相邻的协议场景、边界配置都要过一遍，写进
+         side_effects，每条给 behavior、impact（确认没影响就写 none）和 reason。
+         不能只写「无影响」三个字——审查者要看的是你想过哪些地方、凭什么判定安全。
     inputs:
       bug: "{{ inputs }}"
       analysis: "{{ nodes.analyze.output }}"
@@ -253,6 +257,9 @@ nodes:
          一处改动配一行说明是上限，改动本身能看懂就不写。
       6. 没改成（比如方案不可行、代码与预期不符）就 applied=false，把原因
          写清楚。**不要为了返回成功而写一个编译不过的改动。**
+      7. 只能动 plan.side_effects 里评估过的行为面。改到一半发现必须扩大改动面
+         （多改一个函数、多动一个默认值、多碰一个配置项），停下来 applied=false
+         说明要扩到哪、为什么——扩面要回到 plan_fix 重新评估，不要自作主张扩。
     inputs:
       plan: "{{ nodes.plan_fix.output }}"
       workspace: "{{ nodes.prepare_repo.output.workspace }}"

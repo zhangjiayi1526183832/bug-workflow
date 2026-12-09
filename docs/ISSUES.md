@@ -7421,6 +7421,66 @@ worktree 的 `git worktree add -b` 已经自带独立分支，但它现在仍然
 `base_ref` 的默认分支起，没有按 bug 名命名——要统一需要在 worktree 里也
 走一遍 `_resolve_branch_base`，等确认 pica8 侧不再强制 `inplace` 之后再改。
 
+## ISSUE-PLAN-SIDE-EFFECTS-1：agent 只盯着这张 bug 单改，没人问「会不会碰坏别的」
+
+| 项 | 内容 |
+| --- | --- |
+| 位置 | `schemas/plan_fix_result.json`、`definitions/bug_fix.yaml`（`plan_fix` / `apply_fix` 的 instructions）、`report/bug_fix.md` §6、`bugfix/capabilities/summary.py` §四、`bugfix/capabilities/report.py`（`_KEY_FIELDS`）、`bugfix/engine/engine.py`（`validate_schema`） |
+| 严重度 | 高（修好一处、弄坏另一处，回归验收只覆盖 bug 单上的场景，破的那处没人看） |
+| 发现者 | lead（用户 m00001） |
+| 状态 | **已实现**（`side_effects` 必填、报告与总结都出该节、18 个单测 + 6 组变异验证） |
+
+**现象**：用户原话（m00001）：「在bugfix工作流中。agent分析并解决问题时。不应只
+关注解决bug单问题。同时也要注意不能引起其他的问题」。原来的流程里，`plan_fix`
+的必填只有 `changes` / `rationale`：agent 只要说清「这个 bug 怎么修」，就能交差。
+有没有想过共用同一函数的其它调用方、相邻的协议场景、边界配置，完全取决于当场
+自觉。`apply_fix` 的任务书虽然写了「只改 plan 里列出的文件」，但 plan 本身没有
+任何「影响面」的字段，等于让 agent 自己给自己划边界。
+
+**根因**：缺的是**机械约束**而不是又一句劝告。`schemas/plan_fix_result.json`
+写没写「要注意副作用」这种话没人校验；`plan_fix` 的 instructions 加两句散文，
+agent 也可以照着写两句散文了事。而 `validate_schema` 当时只支持 `minLength` /
+`maxLength`，不支持 `minItems` / `maxItems`——文档里写着 `changes.minItems: 1`
+其实一直没生效，空数组照样能交。所以「至少评估一条」这条约束即使写进 schema
+也不会拦住谁。
+
+**修法**：
+
+1. `schemas/plan_fix_result.json` 新增必填 `side_effects`（`minItems: 1`），每条
+   `behavior`（被波及的行为/调用方/共用路径）+ `impact`（枚举 none/low/medium/high，
+   确认无影响也必须显式写 none）+ `reason`（为什么被波及 / 凭什么判定无影响）
+   + 可选 `check`（怎么验证没被破坏）。空数组=没评估，直接拒。
+2. `validate_schema` 补上 `minItems` / `maxItems`：没有它，第 1 条只是文档约定。
+3. `plan_fix` 的 instructions 加第 6 条（共用函数/表项/默认值的其它调用方、相邻
+   协议场景、边界配置都要过一遍，不能只写「无影响」三个字）；`apply_fix` 加第
+   7 条（只能动 `plan.side_effects` 评估过的行为面，中途发现要扩面就 applied=false
+   回 `plan_fix` 重新评估，不许自作主张扩）。
+4. `report/bug_fix.md` §6 加「### 副作用评估」小节（§6 就是「修复代码引入的影响范围」，
+   上面是 git 实算的事实，下面紧跟评估过的波及面）；`summary.py` §四加「**副作用
+   评估**」，`impact` 译成人话（none→无影响）而不是把枚举原样印给读者；没有
+   `side_effects` 时走 `_missing`，明确说重跑 `plan_fix`。
+5. `report.py` 的 `_KEY_FIELDS["plan"]` 补 `side_effects`：旧 payload 没有这字段
+   时，报告的「未验证项」第 9 节会把它列成缺失，而不是静默少一节。
+
+**为什么 `minItems: 1` 而不是「字段可空」**：允许空数组等于允许「我看过了，
+没问题」这六个字冒充评估。现实里 agent 会临时扩面（历史记录：`apply_fix` 的
+`notes` 里出现过「禁止直接复用 disable_all_ports 因为它带 pica_hw_exit/
+_bcm_shutdown/soc_shutdown 全套 teardown」），所以约束必须落在数据上。
+
+**验证**：`tests/unit/test_plan_side_effects.py`（18 例：schema 必填与枚举、
+缺字段/空数组/自由文本 impact/缺 reason 四类拒绝、额外字段放行、生产模板真渲染
+含与不含两态、旧 payload 进缺失清单、summary 逐条与缺失分支、任务书两条条款）。
+变异验证：删掉 schema 的 required → 2 failed；模板节改标题 → 2 failed；删
+summary 渲染块 → 2 failed；删 apply_fix 扩面条款 → 1 failed；
+`_KEY_FIELDS` 回退 → 1 failed（第一次变异它没红，补上「旧 payload 进缺失
+清单」这条用例后才捕到）；删掉 `validate_schema` 的 `minItems` → 2 failed；
+还原 18 passed。全量 1287 passed。
+
+**仍未解决**：约束只能保证「每条都有判定和依据」，判断得对不对仍靠人审
+（`impact=none` 写错不会被打回）。另外 `alt` 分支的旧 run 若再 claim `plan_fix`，
+会因缺 `side_effects` 被拒（§5.4 不消耗租约，agent 补字段重提即可）——这是
+预期行为，不是回归。
+
 ## 仍未处理（记录在案，未纳入本轮）
 
 以下是本轮**确认未动**的项，原因写在各条正文里，不在这里重复：

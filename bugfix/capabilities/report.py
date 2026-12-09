@@ -167,7 +167,7 @@ _REQUIRED_BLOCKS: tuple[tuple[str, str], ...] = (
 _KEY_FIELDS: dict[str, tuple[str, ...]] = {
     "inputs": ("bug_id", "title", "component", "version", "device"),
     "analysis": ("root_cause",),
-    "plan": ("rationale",),
+    "plan": ("rationale", "side_effects"),
     "verify": ("verdict",),
     "regression": ("verdict",),
 }

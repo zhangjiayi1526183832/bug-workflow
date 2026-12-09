@@ -121,6 +121,14 @@ ANALYZE_ROUND1: dict[str, Any] = {
 PLAN_FIX: dict[str, Any] = {
     "changes": [{"file": "stp/port.c", "intent": "修正 BPDU 接收判断"}],
     "rationale": "Designated 端口同样必须参与 BPDU 接收，去掉提前返回。",
+    "side_effects": [
+        {
+            "behavior": "stp/port.c:430 的端口角色迁移也复用同一 BPDU 接收判断",
+            "impact": "low",
+            "reason": "角色迁移调用的是处理后路径，不受这次提前返回调整影响",
+            "check": "回归用例 test_stp_role_change 覆盖",
+        }
+    ],
 }
 
 APPLY_FIX: dict[str, Any] = {

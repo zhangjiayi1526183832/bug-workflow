@@ -163,7 +163,7 @@ def validate_schema(value: Any, schema: dict[str, Any], path: str = "$") -> list
 
     支持: type / properties / required / additionalProperties(bool) /
           items / enum / const / oneOf / minimum / maximum /
-          minLength / maxLength
+          minLength / maxLength / minItems / maxItems
     """
     errs: list[str] = []
     if not isinstance(schema, dict) or not schema:
@@ -204,6 +204,10 @@ def validate_schema(value: Any, schema: dict[str, Any], path: str = "$") -> list
         if isinstance(items, dict):
             for i, v in enumerate(value):
                 errs.extend(validate_schema(v, items, f"{path}[{i}]"))
+        if "minItems" in schema and len(value) < schema["minItems"]:
+            errs.append(f"{path}: 元素个数 {len(value)} 少于下限 {schema['minItems']}")
+        if "maxItems" in schema and len(value) > schema["maxItems"]:
+            errs.append(f"{path}: 元素个数 {len(value)} 超过上限 {schema['maxItems']}")
 
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         if "minimum" in schema and value < schema["minimum"]:
