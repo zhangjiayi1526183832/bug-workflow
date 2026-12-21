@@ -37,7 +37,7 @@ def parse_field_id(html: str, field_id: str) -> str:
 
 def parse_comment_text(html: str, comment_num: int) -> str:
     """提取指定编号的评论内容（纯文本）。"""
-    p = rf'id="comment_text_{comment_num}"[^>]*>(.*?)</pre>'
+    p = rf'id="comment_text_{comment_num}"[^>]*>(.*?)(?:</pre>|</div>)'
     m = re.search(p, html, re.DOTALL)
     if not m:
         return ""
@@ -81,7 +81,7 @@ def parse_reported_modified(html: str) -> dict:
 def parse_comments_with_authors(html: str) -> list:
     """提取带作者和时间的评论列表。"""
     comments = []
-    p = r'<div[^>]*class="bz_comment[^"]*"[^>]*>(.*?)(?=<div[^>]*class="bz_comment|\Z)'
+    p = r'<div[^>]*class="bz_comment(?=[\s"])[^>]*>(.*?)(?=<div[^>]*class="bz_comment(?=[\s"])|\Z)'
     for i, m in enumerate(re.finditer(p, html, re.DOTALL)):
         div = m.group(1)
 
@@ -91,7 +91,7 @@ def parse_comments_with_authors(html: str) -> list:
         tm = re.search(r'<span[^>]*class="[^"]*bz_comment_time[^"]*"[^>]*>\s*(.*?)\s*</span>', div, re.DOTALL)
         time_str = re.sub(r"<[^>]+>", "", tm.group(1)).strip() if tm else ""
 
-        text_m = re.search(r'<pre[^>]*id="comment_text_\d+"[^>]*>(.*?)</pre>', div, re.DOTALL)
+        text_m = re.search(r'<(?:pre|div)[^>]*id="comment_text_\d+"[^>]*>(.*?)(?:</pre>|</div>)', div, re.DOTALL)
         text = text_m.group(1) if text_m else ""
         text = text.replace("&quot;", '"').replace("&amp;", "&")
         text = text.replace("&lt;", "<").replace("&gt;", ">")
