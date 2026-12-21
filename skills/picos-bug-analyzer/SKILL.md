@@ -40,8 +40,7 @@ description: >
 
 编写"代码定位指引"章节时，参考以下文件：
 
-- `references/owned-modules-map.md` — **负责模块专用定位映射**。命中 Recovery Procedures、CLI/aes256、Ping、L2 trace、NQM、MPLS 时必须优先使用；未命中时继续使用通用 `references/codebase-map.md`。
-- `references/codebase-map.md` — **代码结构档案**（由代码 agent 生成），包含组件→路径映射、架构层次、命名约定。**未命中上述六模块时，编写"代码定位指引"必须继续优先参考此文件，不要凭空猜测路径。**
+- `references/codebase-map.md` — **代码结构档案**（由代码 agent 生成），包含组件→路径映射、架构层次、命名约定。编写"代码定位指引"时优先参考此文件，不要凭空猜测路径。
 - `references/bugzilla-components.md` — 完整 Bugzilla Component 列表
 - `references/bugzilla-parsing.md` — Bugzilla HTML 解析指南
 - `references/code-structure-prompt.md` — 给代码 agent 的提示词，用于更新代码结构档案
@@ -70,14 +69,6 @@ python <skill-path>/scripts/parse_bugzilla.py --bug-id <BUG_ID> --output-json
 **这是最重要的一步。** 必须仔细阅读 bug 描述、评论、复现步骤中的所有信息，
 然后产出以下分析内容：
 
-#### 负责模块路由与范围收敛
-
-- 联合 Bugzilla Component、标题、描述、评论、CLI 命令和日志识别模块，不按单个关键词判断。
-- Recovery Procedures 需识别 `rollback`、`commit confirmed`、`config history` 等配置恢复信号，不能因 `recovery` 误入 ERPS；L2 trace 同时识别 `tracemac`/`l2trace`；明确区分 Ping 与 NQM；MPLS 先区分 control plane/data plane。
-- 命中 Recovery Procedures、CLI/aes256、Ping、L2 trace、NQM、MPLS 时，从 `references/owned-modules-map.md` 按主症状只选一条完整主链；默认 1 个主假设，证据确有歧义时最多增加 2 个备选假设。
-- 输出 2–6 个按 bullet 或编号计数的优先代码点；每项只列一个主文件、类、函数、field、XRL 或 CLI node，并说明其链路角色。相邻模块只有满足专用映射中的扩大条件才列出，并说明原因；信息不足时列证据缺口，不以扩大目录代替证据。
-- 未命中上述六模块时，回退现有 `references/codebase-map.md` 通用分析，行为不变。
-
 #### 2.1 问题概述
 
 用 2-3 句话描述 bug 的本质：
@@ -101,12 +92,12 @@ python <skill-path>/scripts/parse_bugzilla.py --bug-id <BUG_ID> --output-json
 
 #### 2.4 根因推断（Hypothesis）
 
-基于可用的证据，推断可能的原因。负责模块默认给出 1 个主假设，证据确有歧义时最多增加 2 个备选假设；其他模块仍可给出 1-3 个假设，均按可能性排序：
+基于可用的证据，推断可能的原因。给出 1-3 个假设，按可能性排序：
 
 对每个假设说明：
 - **假设描述**: 一句话说明
 - **证据支撑**: 哪些观察支持这个假设
-- **可疑模块/文件**: 给出来源猜想（如 `lcmgr_rtl` 组件、`system-diag` 脚本等）；负责模块必须具体到 `references/owned-modules-map.md` 中的精确代码点，避免指向整个大目录
+- **可疑模块/文件**: 给出来源猜想（如 `lcmgr_rtl` 组件、`system-diag` 脚本等）
 - **可能性评级**: 高/中/低
 
 #### 2.5 代码定位指引
@@ -114,7 +105,6 @@ python <skill-path>/scripts/parse_bugzilla.py --bug-id <BUG_ID> --output-json
 根据推断，给出具体的方向供后续结合代码仓库排查：
 
 - **关键组件/模块**: Bugzilla 中记录的 Component、从描述中推断的相关模块
-- **精确代码点（负责模块）**: 按专用映射定位到具体主文件、类、函数、field、XRL 或 CLI node，不得仅列整个大目录
 - **可疑入口点**: 命令行入口、API 入口、配置加载点等
 - **相关数据结构**: 涉及的配置项、状态字段、数据表等
 - **搜索关键词**: 帮你在代码仓库中 grep 的关键词列表
